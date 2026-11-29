@@ -1355,8 +1355,8 @@ void Start() {
     CancelDreamRemark();
     weather_changes = weather::Changes{};
     r = Runtime{};
-    static const bool gaze_enabled_at_boot = (esp_random() & 1) != 0;
-    r.gaze_enabled = gaze_enabled_at_boot;
+    // 会話中の首そらしは起動時の有効化を0%にする。
+    r.gaze_enabled = false;
     ESP_LOGI(LOG_TAG, "[GAZE] boot neck glance=%s", r.gaze_enabled ? "enabled" : "disabled");
     speech_effects = SpeechEffectsRuntime{};
     speech_tracking_paused.store(false);
