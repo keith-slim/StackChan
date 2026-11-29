@@ -192,7 +192,9 @@ bool TickMonologue(const Settings& config, Phase phase, bool eligible, uint32_t 
         monologue_paused = false;
         monologue_remaining = 0;
     }
-    if (!config.monologue_enabled || !config.monologue_prompt[0]) {
+    // 小芝居と同じく、睡眠に入ったら期限を破棄し、起床後に新しい間隔を設定する。
+    const bool timer_active = phase == Phase::Awake || phase == Phase::Theatre;
+    if (!timer_active || !config.monologue_enabled || !config.monologue_prompt[0]) {
         next_monologue_at = 0;
         monologue_paused = false;
         monologue_remaining = 0;
