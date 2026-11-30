@@ -217,7 +217,8 @@ public:
         MaintainNapSchedule(in.ms, in.minute, in.clock_valid, in.random,
                             !in.standby || in.activity || in.voice_busy ||
                             in.linked_event_pending || in.nap_blocked);
-        if ((!in.standby || in.activity) && phase_ != Phase::NapWake) {
+        // 昼寝はタイマーか RequestWake() で起こす。待機状態の揺れでは中断しない。
+        if ((!in.standby || in.activity) && phase_ != Phase::NapSleep && phase_ != Phase::NapWake) {
             if (phase_ != Phase::Awake) Enter(Phase::Awake, in.ms);
             idle_due_ = 0;
             return Snapshot(in.ms, day);

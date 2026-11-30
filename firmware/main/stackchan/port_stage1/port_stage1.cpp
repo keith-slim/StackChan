@@ -1893,7 +1893,8 @@ void Update(StackChan& sc) {
         queued_cue.store(-1);
     }
     if (manual_led.exchange(false)) r.led_held = true;
-    if (event && (r.own_face || r.cue_active)) {
+    // 昼寝中は一般の割り込みでシーンを破棄しない。起床要求は上で処理済み。
+    if (event && r.schedule.CurrentPhase() != Phase::NapSleep && (r.own_face || r.cue_active)) {
         if (IsSleepSceneActive() || r.phase == Phase::NightTemporary || r.phase == Phase::NightPending)
             ESP_LOGW(LOG_TAG, "[SLEEP_DIAG] reset source=interrupt phase=%d standby=%d wake_bits=%u",
                      static_cast<int>(r.phase), idle.load(), static_cast<unsigned>(wake_bits));

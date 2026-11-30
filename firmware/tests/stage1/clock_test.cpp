@@ -122,10 +122,20 @@ int main()
     s = step(naps, 626502, 500);
     assert(s.phase == Phase::NapYawn && s.nap_draw == NapDraw::None);
     assert(step(naps, 630002, 500).phase == Phase::NapSleep);
+    Config nap_with_theatre = nap;
+    nap_with_theatre.theatre = true;
+    nap_with_theatre.theatre_min_seconds = nap_with_theatre.theatre_max_seconds = 10;
+    assert(naps.SetConfig(nap_with_theatre));
+    assert(step(naps, 631000, 500, false).phase == Phase::NapSleep);
+    assert(step(naps, 632000, 500, true, true).phase == Phase::NapSleep);
     assert(step(naps, 689999, 500).phase == Phase::NapSleep);
     s = step(naps, 690002, 500);
     assert(s.phase == Phase::NapWake && s.wake_reason == WakeReason::Timer);
     assert(step(naps, 692802, 500).phase == Phase::Awake);
+    assert(step(naps, 692803, 500).phase == Phase::Awake);
+    assert(step(naps, 702802, 500).phase == Phase::Awake);
+    assert(step(naps, 702803, 500).phase == Phase::Theatre);
+    assert(naps.SetConfig(nap));
 
     // A failed draw is reported once and rearms the existing idle timer.
     Clock missed;
