@@ -568,21 +568,17 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
     DisplayLockGuard lock(this);
     if (stackchan::low_battery::Active()) return true;
 
+    // Preserve the sleeping scene until an explicit wake animation owns it.
+    if (stackchan::stage1::IsNapSleepActive() && !stackchan::stage1::IsWakeSequenceActive()) {
+        return true;
+    }
+
     // CONNECTING/LISTENING each emit a normal neutral UI callback.
     // Consume only that callback; subsequent LLM emotions (even neutral)
     // end the temporary greeting before the normal speech emotion is saved.
     const bool wake_ui_neutral = wake_face_waiting_neutral_ && strcmp(emotion, "neutral") == 0;
     wake_face_waiting_neutral_ = false;
     if (!wake_ui_neutral) EndWakeFaceSmile();
-
-    // A failed snore/sleep-talk announcement can report an error emotion after
-    // the announcement has already been cleared. That error is not a wake
-    // request: leave NapSleep, its face, and the sleep timer untouched.
-    if (strcmp(emotion, "cancel") == 0 &&
-        stackchan::stage1::IsNapSleepActive()) {
-        ESP_LOGI(TAG, "[SLEEP_DIAG] ignored sleep audio error emotion=cancel");
-        return true;
-    }
 
     // Audio can enter idle and start a queued sleep scene before its final
     // neutral display callback arrives. Protect ALL shared sleep preparation
@@ -591,8 +587,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
     // conversation status transitions and non-neutral emotions take precedence.
     if (strcmp(emotion, "neutral") == 0 &&
         !stackchan::stage1::IsWakeSequenceActive() &&
-        (stackchan::stage1::IsNapSleepActive() ||
-         stackchan::stage1::IsNightBedtimeMessageActive() ||
+        (stackchan::stage1::IsNightBedtimeMessageActive() ||
          (Application::GetInstance().GetDeviceState() == kDeviceStateIdle &&
           stackchan::stage1::IsSleepSceneActive()))) {
         ESP_LOGI(TAG, "[SLEEP_DIAG] ignored sleep trailing neutral");
@@ -1244,10 +1239,6 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         return;
     }
 
-    speech_conversation_running_ =
-        strcmp(status, Lang::Strings::LISTENING) == 0 ||
-        strcmp(status, Lang::Strings::SPEAKING) == 0;
-
     // Xiaozhi's wake-word path enters CONNECTING before LISTENING. Capture
     // either event while asleep; S3 wake visuals then finish independently
     // of the existing audio connection/microphone processing.
@@ -1264,6 +1255,14 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     const bool wake_handoff = may_be_word && !standalone_speech &&
                               stackchan::stage1::RequestWakeWord();
     const bool wake_visual = wake_handoff || stackchan::stage1::IsWakeSequenceActive();
+    if (stackchan::stage1::IsNapSleepActive() && !wake_visual && !standalone_speech &&
+        strcmp(status, Lang::Strings::STANDBY) != 0) {
+        ESP_LOGI(TAG, "[SLEEP_DIAG] ignored status during nap: %s", status);
+        return;
+    }
+    speech_conversation_running_ =
+        strcmp(status, Lang::Strings::LISTENING) == 0 ||
+        strcmp(status, Lang::Strings::SPEAKING) == 0;
     // CONNECTING is only a transport state for touch-wake speech: do not
     // display a "connecting" bubble before audio-synced subtitles arrive.
     const bool preserve_touch_caption =

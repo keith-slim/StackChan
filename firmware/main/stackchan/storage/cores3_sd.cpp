@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cJSON.h>
 #include <driver/gpio.h>
@@ -30,6 +31,7 @@ namespace {
 constexpr char kTag[] = "CoreS3-SD";
 constexpr char kMount[] = "/sdcard";
 constexpr char kConfig[] = "/sdcard/config.json";
+constexpr char kRollback[] = "/sdcard/config.json.rollback";
 constexpr char kPrevious[] = "/sdcard/Backup/config.json";
 constexpr char kPreviousStage[] = "/sdcard/Backup/config.json.rotate";
 constexpr char kBackupDir[] = "/sdcard/Backup";
@@ -82,7 +84,7 @@ bool verified_write(const std::string& path, const std::string& data) {
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
     bool ok = (data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size()) &&
-              std::fflush(f) == 0;
+              std::fflush(f) == 0 && fsync(fileno(f)) == 0;
     if (std::fclose(f) != 0) ok = false;
     if (!ok) return false;
     std::string check;
@@ -220,6 +222,44 @@ private:
     sdmmc_card_t* card_ = nullptr;
 };
 
+bool ConfigFileExists(const char* path, bool& exists) {
+    struct stat info{};
+    exists = stat(path, &info) == 0;
+    return exists ? S_ISREG(info.st_mode) : errno == ENOENT;
+}
+
+bool RemoveConfigFile(const char* path) {
+    return std::remove(path) == 0 || errno == ENOENT;
+}
+
+// Complete a previously interrupted rotation before accepting an unchanged
+// snapshot or overwriting its rollback file. Both rename steps are retryable.
+bool FinishConfigRotation() {
+    bool has_rollback, has_previous, has_rotated;
+    if (!ConfigFileExists(kRollback, has_rollback) ||
+        !ConfigFileExists(kPrevious, has_previous) ||
+        !ConfigFileExists(kPreviousStage, has_rotated)) return false;
+
+    if (has_rollback) {
+        std::string old;
+        if (!read_locked(kRollback, old)) return false;
+        if (!is_json_object(old)) {
+            if (!RemoveConfigFile(kRollback)) return false;
+        } else {
+            if (has_previous) {
+                if (has_rotated && !RemoveConfigFile(kPreviousStage)) return false;
+                if (std::rename(kPrevious, kPreviousStage) != 0) return false;
+                has_rotated = true;
+            }
+            if (std::rename(kRollback, kPrevious) != 0) return false;
+            has_previous = true;
+        }
+    }
+    if (!has_rotated) return true;
+    if (has_previous) return RemoveConfigFile(kPreviousStage);
+    return std::rename(kPreviousStage, kPrevious) == 0;
+}
+
 bool write_config_locked(const std::string& text) {
     if (!is_json_object(text) || text.size() > kMaxFileBytes) return false;
     // A blank, mounted SD must be usable on the FIRST settings snapshot.
@@ -235,7 +275,6 @@ bool write_config_locked(const std::string& text) {
         return false;
     }
     const std::string stage = std::string(kConfig) + ".stage";
-    const std::string rollback = std::string(kConfig) + ".rollback";
     if (!verified_write(stage, text)) {
         std::remove(stage.c_str());
         return false;
@@ -252,67 +291,55 @@ bool write_config_locked(const std::string& text) {
         }
     }
     const bool original_valid = has_original && is_json_object(current);
-    // Only these flags are needed below. Free the old JSON before reading
-    // the new generation back for verification, avoiding duplicate buffers.
     std::string().swap(current);
-    if (has_original) {
-        if (std::remove(rollback.c_str()) != 0 && errno != ENOENT) {
+    if (original_valid && !FinishConfigRotation()) {
+        std::remove(stage.c_str());
+        return false;
+    }
+    if (!original_valid) {
+        bool has_rollback;
+        if (!ConfigFileExists(kRollback, has_rollback) ||
+            (has_rollback && !read_locked(kRollback, current))) {
             std::remove(stage.c_str());
             return false;
         }
-        if (std::rename(kConfig, rollback.c_str()) != 0) {
+        // If recovery selected the old current generation, move it back
+        // instead of duplicating it over the actual previous generation.
+        if (has_rollback && current == text) {
+            if (has_original && !RemoveConfigFile(kConfig)) {
+                std::remove(stage.c_str());
+                return false;
+            }
+            std::remove(stage.c_str());
+            return std::rename(kRollback, kConfig) == 0 && FinishConfigRotation();
+        }
+        // A valid rollback is newer than older backups, even if the current
+        // file is corrupt. Preserve it before replacing a corrupt current.
+        if (has_original && has_rollback && !FinishConfigRotation()) {
+            std::remove(stage.c_str());
+            return false;
+        }
+        std::string().swap(current);
+    }
+    if (has_original) {
+        if (std::rename(kConfig, kRollback) != 0) {
             std::remove(stage.c_str());
             return false;
         }
     }
     if (std::rename(stage.c_str(), kConfig) != 0) {
-        if (has_original) std::rename(rollback.c_str(), kConfig);
+        if (has_original) std::rename(kRollback, kConfig);
         return false;
     }
 
     std::string confirmed;
     if (!read_locked(kConfig, confirmed) || confirmed != text) {
         std::remove(kConfig);
-        if (has_original) std::rename(rollback.c_str(), kConfig);
+        if (has_original) std::rename(kRollback, kConfig);
         return false;
     }
 
-    // Preserve an existing valid backup until the new previous generation
-    // has been installed. A failed rename must never silently report success.
-    if (has_original && original_valid) {
-        struct stat previous_info{};
-        const bool has_previous = stat(kPrevious, &previous_info) == 0;
-        if (!has_previous && errno != ENOENT) {
-            ESP_LOGE(kTag, "Cannot inspect previous backup; retaining rollback");
-            return false;
-        }
-        if (has_previous) {
-            // A leftover rotation file means an earlier interrupted update.
-            // Do not overwrite it: both generations remain recoverable.
-            struct stat rotation_info{};
-            if (stat(kPreviousStage, &rotation_info) == 0 || errno != ENOENT) {
-                ESP_LOGE(kTag, "Previous backup rotation pending; retaining rollback");
-                return false;
-            }
-            if (std::rename(kPrevious, kPreviousStage) != 0) {
-                ESP_LOGE(kTag, "Cannot preserve existing backup; retaining rollback");
-                return false;
-            }
-        }
-        if (std::rename(rollback.c_str(), kPrevious) != 0) {
-            ESP_LOGE(kTag, "Cannot install new backup; restoring prior backup");
-            if (has_previous && std::rename(kPreviousStage, kPrevious) != 0) {
-                ESP_LOGE(kTag, "Prior backup remains at %s", kPreviousStage);
-            }
-            return false;
-        }
-        if (has_previous && std::remove(kPreviousStage) != 0) {
-            ESP_LOGW(kTag, "Old backup remains at %s", kPreviousStage);
-        }
-    } else if (has_original) {
-        std::remove(rollback.c_str());
-    }
-    return true;
+    return FinishConfigRotation();
 }
 } // namespace
 
@@ -363,8 +390,7 @@ ConfigRead read_config_locked(std::string& data, bool& recovered, bool strict) {
     recovered = false;
     bool invalid = false;
     bool io_error = false;
-    for (const char* path : {kConfig, kPrevious, kPreviousStage,
-                            "/sdcard/config.json.rollback", "/sdcard/config.json.bak"}) {
+    for (const char* path : {kConfig, kRollback, kPrevious, kPreviousStage, "/sdcard/config.json.bak"}) {
         struct stat info{};
         if (stat(path, &info) != 0) {
             if (errno == ENOENT) continue;
@@ -426,8 +452,10 @@ ConfigSyncResult SyncConfig(const std::string& data,
             ESP_LOGW(kTag, "Existing SD config belongs to another format or is invalid; retaining files");
             return ConfigSyncResult::Failed;
         }
-        if (!recovered && previous == data)
-            return access.Close() ? ConfigSyncResult::Unchanged : ConfigSyncResult::Failed;
+        if (!recovered && previous == data) {
+            const bool rotated = FinishConfigRotation();
+            return access.Close() && rotated ? ConfigSyncResult::Unchanged : ConfigSyncResult::Failed;
+        }
     }
     std::string().swap(previous);
     const bool ok = write_config_locked(data);

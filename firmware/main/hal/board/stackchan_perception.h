@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 class StackChanCamera;
@@ -38,7 +39,9 @@ private:
     StackChanAvatarDisplay* display_ = nullptr;
     int16_t* audio_ring_     = nullptr;
     std::atomic<uint64_t> written_frames_{0};
-    std::atomic<uint64_t> snapshot_end_{0};
-    std::atomic<bool> worker_running_{false};
+    std::mutex worker_mutex_;
+    uint64_t snapshot_end_ = 0; // guarded by worker_mutex_
+    bool worker_running_ = false;
+    bool restart_requested_ = false;
     std::atomic<bool> stop_requested_{false};
 };

@@ -34,7 +34,6 @@ constexpr int kDoaTimeoutMs           = 1800;
 constexpr int kVisionTimeoutMs        = 5000;
 constexpr int kTrackingIntervalMs     = 250;
 constexpr int kTrackingStartGraceMs   = 3000;
-constexpr int kTrackingMaxMs          = 5 * 60 * 1000;
 constexpr float kMinimumDoaConfidence = 0.04f;
 constexpr float kMinimumFaceScore     = 0.55f;
 constexpr float kMinimumBodyScore     = 0.50f;
@@ -123,28 +122,36 @@ void StackChanPerception::OnAudioInputFrame(const int16_t* samples, size_t frame
 void StackChanPerception::OnWakeWordDetected()
 {
     if (!audio_ring_ || !camera_) return;
-    bool expected = false;
-    if (!worker_running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    if (worker_running_ && !stop_requested_.load(std::memory_order_acquire)) {
         ESP_LOGI(kTag, "Wake perception already running; keeping conversation path unblocked");
         return;
     }
-    stop_requested_.store(false, std::memory_order_release);
-    stackchan::stage1::RequestWakeSearchPitch();
     // Only an actual wake from idle can start a pre-conversation greeting.
     if (display_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle)
         display_->ArmWakeFaceSmile();
-    snapshot_end_.store(written_frames_.load(std::memory_order_acquire), std::memory_order_release);
+    snapshot_end_ = written_frames_.load(std::memory_order_acquire);
+    if (worker_running_) {
+        // 前のHTTP要求が戻り次第、新しいウェイクワードの追従を開始する。
+        restart_requested_ = true;
+        ESP_LOGI(kTag, "Queued new wake while previous tracking exits");
+        return;
+    }
+    stop_requested_.store(false, std::memory_order_release);
+    worker_running_ = true;
     TaskHandle_t task = nullptr;
     if (xTaskCreateWithCaps(WorkerEntry, "perception", 12288, this, 2, &task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
         pdPASS) {
-        worker_running_.store(false, std::memory_order_release);
+        worker_running_ = false;
         ESP_LOGW(kTag, "Could not start PSRAM perception worker");
     }
 }
 
 void StackChanPerception::OnConversationEnded()
 {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
     stop_requested_.store(true, std::memory_order_release);
+    restart_requested_ = false;
     stackchan::stage1::StopPersonSearch();
     ESP_LOGI(kTag, "Conversation ended; stopping face tracking");
 }
@@ -152,8 +159,28 @@ void StackChanPerception::OnConversationEnded()
 void StackChanPerception::WorkerEntry(void* context)
 {
     auto* self = static_cast<StackChanPerception*>(context);
-    self->RunWorker(self->snapshot_end_.load(std::memory_order_acquire));
-    self->worker_running_.store(false, std::memory_order_release);
+    while (true) {
+        uint64_t snapshot;
+        {
+            std::lock_guard<std::mutex> lock(self->worker_mutex_);
+            if (self->restart_requested_) {
+                self->restart_requested_ = false;
+                self->stop_requested_.store(false, std::memory_order_release);
+            }
+            if (self->stop_requested_.load(std::memory_order_acquire)) {
+                self->worker_running_ = false;
+                break;
+            }
+            snapshot = self->snapshot_end_;
+            stackchan::stage1::RequestWakeSearchPitch();
+        }
+        self->RunWorker(snapshot);
+        std::lock_guard<std::mutex> lock(self->worker_mutex_);
+        if (!self->restart_requested_) {
+            self->worker_running_ = false;
+            break;
+        }
+    }
     vTaskDeleteWithCaps(nullptr);
 }
 
@@ -168,7 +195,11 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     set_log_phase("started");
     const size_t available = static_cast<size_t>(std::min<uint64_t>(snapshot_end, kSnapshotFrames));
     int16_t* snapshot      = nullptr;
-    if (available >= 256) {
+    const uint64_t current_end = written_frames_.load(std::memory_order_acquire);
+    constexpr size_t kSnapshotCopyMargin = 1024;
+    // A queued wake can outlive the stereo ring while the old HTTP call exits.
+    // Skip DOA for a stale snapshot and continue with live camera tracking.
+    if (available >= 256 && current_end - snapshot_end + available + kSnapshotCopyMargin < kRingFrames) {
         snapshot = static_cast<int16_t*>(
             heap_caps_malloc(available * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     }
@@ -184,7 +215,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         if (PostAudio(snapshot, available, angle, confidence)) {
             ESP_LOGI(kTag, "DOA angle=%.1f confidence=%.3f frames=%u", angle, confidence,
                      static_cast<unsigned>(available));
-            if (confidence >= kMinimumDoaConfidence) {
+            std::lock_guard<std::mutex> lock(worker_mutex_);
+            if (!stop_requested_.load(std::memory_order_acquire) && confidence >= kMinimumDoaConfidence) {
                 const int yaw_delta = static_cast<int>(std::clamp(angle, -70.0f, 70.0f) * 10.0f);
                 stackchan::stage1::StartPersonSearch(yaw_delta);
             }
@@ -215,8 +247,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     float monitor_band = 0.0f;
     int monitor_yaw = 0, monitor_pitch = 0;
     ESP_LOGI(kTag, "Realtime face tracking started");
-    while (!stop_requested_.load(std::memory_order_acquire) &&
-           (esp_timer_get_time() - tracking_started_us) / 1000 < kTrackingMaxMs) {
+    while (!stop_requested_.load(std::memory_order_acquire)) {
         const int64_t frame_started_us = esp_timer_get_time();
         auto& app = Application::GetInstance();
         const bool wake_handoff = app.IsWakeWordHandoffPending();
