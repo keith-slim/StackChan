@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -172,7 +173,6 @@ void StackChanPerception::WorkerEntry(void* context)
                 break;
             }
             snapshot = self->snapshot_end_;
-            stackchan::stage1::RequestWakeSearchPitch();
         }
         self->RunWorker(snapshot);
         std::lock_guard<std::mutex> lock(self->worker_mutex_);
@@ -194,14 +194,14 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     };
     set_log_phase("started");
     const size_t available = static_cast<size_t>(std::min<uint64_t>(snapshot_end, kSnapshotFrames));
-    int16_t* snapshot      = nullptr;
+    std::unique_ptr<int16_t[], decltype(&heap_caps_free)> snapshot(nullptr, heap_caps_free);
     const uint64_t current_end = written_frames_.load(std::memory_order_acquire);
     constexpr size_t kSnapshotCopyMargin = 1024;
     // A queued wake can outlive the stereo ring while the old HTTP call exits.
     // Skip DOA for a stale snapshot and continue with live camera tracking.
     if (available >= 256 && current_end - snapshot_end + available + kSnapshotCopyMargin < kRingFrames) {
-        snapshot = static_cast<int16_t*>(
-            heap_caps_malloc(available * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        snapshot.reset(static_cast<int16_t*>(
+            heap_caps_malloc(available * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
     }
     if (snapshot) {
         const uint64_t first = snapshot_end - available;
@@ -210,21 +210,10 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             snapshot[frame * 2]     = audio_ring_[source];
             snapshot[frame * 2 + 1] = audio_ring_[source + 1];
         }
-        float angle      = 0.0f;
-        float confidence = 0.0f;
-        if (PostAudio(snapshot, available, angle, confidence)) {
-            ESP_LOGI(kTag, "DOA angle=%.1f confidence=%.3f frames=%u", angle, confidence,
-                     static_cast<unsigned>(available));
-            std::lock_guard<std::mutex> lock(worker_mutex_);
-            if (!stop_requested_.load(std::memory_order_acquire) && confidence >= kMinimumDoaConfidence) {
-                const int yaw_delta = static_cast<int>(std::clamp(angle, -70.0f, 70.0f) * 10.0f);
-                stackchan::stage1::StartPersonSearch(yaw_delta);
-            }
-        }
-        heap_caps_free(snapshot);
-    } else {
-        ESP_LOGW(kTag, "No dual-mic wake snapshot available");
     }
+
+    bool initial_view_pending = true;
+    int wake_yaw_delta = 0;
 
     const int64_t tracking_started_us = esp_timer_get_time();
     bool conversation_seen            = false;
@@ -355,6 +344,39 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             continue;
         }
         const bool tracking_face = face_detected && score >= kMinimumFaceScore;
+        const bool tracking_body = body_score >= kMinimumBodyScore;
+        if (initial_view_pending) {
+            // 最初に有効な画像を得るまで首の探索を始めない。すでに見えている
+            // 人物には、通常の顔・身体追従をそのまま適用する。
+            if (tracking_face || tracking_body) {
+                initial_view_pending = false;
+                snapshot.reset();
+                ESP_LOGI(kTag, "[PERSON_SEARCH] initial view found %s", tracking_face ? "face" : "body");
+            } else {
+                if (snapshot) {
+                    float angle = 0.0f;
+                    float confidence = 0.0f;
+                    if (PostAudio(snapshot.get(), available, angle, confidence)) {
+                        ESP_LOGI(kTag, "DOA angle=%.1f confidence=%.3f frames=%u", angle, confidence,
+                                 static_cast<unsigned>(available));
+                        if (confidence >= kMinimumDoaConfidence)
+                            wake_yaw_delta = static_cast<int>(std::clamp(angle, -70.0f, 70.0f) * 10.0f);
+                    }
+                    snapshot.reset();
+                }
+
+                std::lock_guard<std::mutex> lock(worker_mutex_);
+                if (stop_requested_.load(std::memory_order_acquire)) break;
+                if (app.GetDeviceState() == kDeviceStateSpeaking || stackchan::stage1::IsSpeechTrackingPaused())
+                    continue; // 発話後の新しい画像で探索の要否を判定し直す。
+                initial_view_pending = false;
+                ESP_LOGI(kTag, "[PERSON_SEARCH] initial view empty; starting sweep yaw=%d", wake_yaw_delta);
+                stackchan::stage1::RequestWakeSearchPitch();
+                stackchan::stage1::StartPersonSearch(wake_yaw_delta);
+                continue;
+            }
+        }
+
         if (!tracking_face || !request_gaze || Application::GetInstance().GetDeviceState() != kDeviceStateListening) {
             stackchan::stage1::NoteEyeContact(false, 0);
         } else if (gaze != Gaze::Unknown) {
@@ -423,7 +445,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             set_log_phase("search");
             // Keep acquiring faces while pitch sweeps; don't replace the sweep
             // with a zero/deadband body correction or a transient missing frame.
-        } else if (body_score >= kMinimumBodyScore) {
+        } else if (tracking_body) {
             person_missing_logged = false;
             person_acquired = true;
             person_missing_frames = 0;
