@@ -912,8 +912,11 @@ struct Runtime {
             nap_doze_step = 2;
             pitch.moveWithDuration(nap_doze_pitch, 270, now);
             sc.avatar().setEmotion(avatar::Emotion::Surprise);
-            if (const auto* config = voice::Current(); config && !voice::IsBusy())
+            constexpr unsigned kDrowsyReplyChancePercent = 20;
+            if (const auto* config = voice::Current();
+                config && !voice::IsBusy() && esp_random() % 100 < kDrowsyReplyChancePercent) {
                 voice::Request(*config, "drowsy_reply", "……起きてるよ。");
+            }
         } else if (nap_doze_step >= 2 && nap_doze_step < 4 && elapsed >= 11400) {
             nap_doze_step = 4;
             sc.avatar().setEmotion(avatar::Emotion::Sleepy);
