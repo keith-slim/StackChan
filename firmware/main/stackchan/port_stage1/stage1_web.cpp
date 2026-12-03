@@ -1,3 +1,4 @@
+#include "../http_request_body.h"
 // Local Stage-1 settings page; independent of the Xiaozhi WebSocket.
 #include "stage1_web.h"
 #include "event_log.h"
@@ -1312,21 +1313,6 @@ void Reply(httpd_req_t* req, const char* status, const char* body) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_sendstr(req, body);
 }
-// A partial JSON request must not occupy the HTTPD worker indefinitely.
-// This deadline covers the complete body rather than restarting per chunk.
-bool ReadBody(httpd_req_t* req, char* body, int length) {
-    constexpr int64_t kBodyReadDeadlineUs = 10000000;
-    const int64_t deadline = esp_timer_get_time() + kBodyReadDeadlineUs;
-    int received = 0;
-    while (received < length) {
-        if (esp_timer_get_time() >= deadline) return false;
-        const int count = httpd_req_recv(req, body + received, length - received);
-        if (count == HTTPD_SOCK_ERR_TIMEOUT) continue;
-        if (count <= 0) return false;
-        received += count;
-    }
-    return true;
-}
 esp_err_t Page(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1540,9 +1526,7 @@ esp_err_t ReadEnvironment(httpd_req_t* req) {
     return ESP_OK;
 }
 esp_err_t WriteEnvironment(httpd_req_t* req) {
-    char content_type[64]{};
-    if (httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK ||
-        std::strncmp(content_type, "application/json", 16) != 0) {
+    if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}");
         return ESP_OK;
     }
@@ -1551,7 +1535,7 @@ esp_err_t WriteEnvironment(httpd_req_t* req) {
         return ESP_OK;
     }
     char body[513]{};
-    if (!ReadBody(req, body, req->content_len)) {
+    if (!stackchan::web::ReadBody(req, body, sizeof(body))) {
         Reply(req, "408 Request Timeout", "{\"error\":\"request body timeout\"}");
         return ESP_OK;
     }
@@ -1628,9 +1612,7 @@ bool VoiceText(const cJSON* json, const char* name, char* dest, size_t capacity)
     return true;
 }
 esp_err_t WriteVoice(httpd_req_t* req) {
-    char type[64]{};
-    if (httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
-        std::strncmp(type, "application/json", 16) != 0) {
+    if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req,"415 Unsupported Media Type","{\"error\":\"JSON required\"}"); return ESP_OK;
     }
     if (req->content_len <= 0 || req->content_len > 8192) {
@@ -1644,12 +1626,10 @@ esp_err_t WriteVoice(httpd_req_t* req) {
         Reply(req,"503 Service Unavailable","{\"error\":\"PSRAM unavailable\"}"); return ESP_OK;
     }
     auto* draft = new(memory) voice::Settings();
-    if (!ReadBody(req, buf, req->content_len)) {
+    if (!stackchan::web::ReadBody(req, buf, req->content_len + 1)) {
         heap_caps_free(memory); heap_caps_free(buf);
         Reply(req,"408 Request Timeout","{\"error\":\"request body timeout\"}"); return ESP_OK;
     }
-    const int got = req->content_len;
-    buf[got] = 0;
     cJSON* root = cJSON_Parse(buf);
     heap_caps_free(buf);
     // Slider-only save reuses this endpoint and the existing SD mirror.
@@ -1727,22 +1707,15 @@ bool QuietTime(const cJSON* root, const char* key, uint16_t& minute) {
     minute=h*60+m;return true;
 }
 esp_err_t WriteQuiet(httpd_req_t* req) {
-    char content_type[64]{};
-    if (httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK ||
-        std::strncmp(content_type, "application/json", 16) != 0) {
+    if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req,"415 Unsupported Media Type","{\"error\":\"JSON required\"}");return ESP_OK;
     }
     if(req->content_len<1||req->content_len>256){
         Reply(req,"400 Bad Request","{\"error\":\"invalid quiet request\"}");return ESP_OK;
     }
     char body[257]{};
-    int received=0;
-    while(received<req->content_len){
-        const int n=httpd_req_recv(req,body+received,req->content_len-received);
-        if(n<=0)return ESP_FAIL;
-        received+=n;
-    }
-    cJSON* root=cJSON_ParseWithLength(body,received);
+    if (!stackchan::web::ReadBody(req, body, sizeof(body))) return ESP_FAIL;
+    cJSON* root=cJSON_ParseWithLength(body,req->content_len);
     using namespace quiet_mode;
     Request request;
     bool valid=cJSON_IsObject(root);
@@ -1772,9 +1745,7 @@ esp_err_t WriteQuiet(httpd_req_t* req) {
     return ESP_OK;
 }
 esp_err_t WriteConfig(httpd_req_t* req) {
-    char content_type[64]{};
-    if (httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK ||
-        std::strncmp(content_type, "application/json", 16) != 0) {
+    if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}");
         return ESP_OK;
     }
@@ -1783,7 +1754,7 @@ esp_err_t WriteConfig(httpd_req_t* req) {
         return ESP_OK;
     }
     char buf[513]{};
-    if (!ReadBody(req, buf, req->content_len)) {
+    if (!stackchan::web::ReadBody(req, buf, sizeof(buf))) {
         Reply(req,"408 Request Timeout","{\"error\":\"request body timeout\"}"); return ESP_OK;
     }
     cJSON* root = cJSON_Parse(buf);
@@ -1832,9 +1803,7 @@ esp_err_t WriteConfig(httpd_req_t* req) {
 }
 
 esp_err_t TriggerAction(httpd_req_t* req) {
-    char content_type[64]{};
-    if (httpd_req_get_hdr_value_str(req, "Content-Type", content_type, sizeof(content_type)) != ESP_OK ||
-        std::strncmp(content_type, "application/json", 16) != 0) {
+    if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}");
         return ESP_OK;
     }
@@ -1843,7 +1812,7 @@ esp_err_t TriggerAction(httpd_req_t* req) {
         return ESP_OK;
     }
     char body[97]{};
-    if (!ReadBody(req, body, req->content_len)) {
+    if (!stackchan::web::ReadBody(req, body, sizeof(body))) {
         Reply(req,"408 Request Timeout","{\"error\":\"request body timeout\"}"); return ESP_OK;
     }
     cJSON* request = cJSON_Parse(body);
@@ -1877,9 +1846,7 @@ esp_err_t TriggerAction(httpd_req_t* req) {
 }
 
 esp_err_t TriggerVoiceTest(httpd_req_t* req) {
-    char type[64]{};
-    if (httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
-        std::strncmp(type, "application/json", 16) != 0) {
+    if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}");
         return ESP_OK;
     }
@@ -1893,7 +1860,7 @@ esp_err_t TriggerVoiceTest(httpd_req_t* req) {
         Reply(req, "503 Service Unavailable", "{\"error\":\"PSRAM unavailable\"}");
         return ESP_OK;
     }
-    if (!ReadBody(req, body, req->content_len)) {
+    if (!stackchan::web::ReadBody(req, body, req->content_len + 1)) {
         heap_caps_free(body);
         Reply(req,"408 Request Timeout","{\"error\":\"request body timeout\"}"); return ESP_OK;
     }

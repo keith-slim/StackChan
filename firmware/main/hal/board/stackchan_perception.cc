@@ -17,6 +17,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -33,6 +34,8 @@ namespace {
 constexpr char kTag[]                 = "Perception";
 constexpr int kDoaTimeoutMs           = 1800;
 constexpr int kVisionTimeoutMs        = 5000;
+constexpr size_t kDoaResponseLimit    = 8 * 1024;
+constexpr size_t kVisionResponseLimit = 128 * 1024;
 constexpr int kTrackingIntervalMs     = 250;
 constexpr int kTrackingStartGraceMs   = 3000;
 constexpr float kMinimumDoaConfidence = 0.04f;
@@ -48,7 +51,8 @@ std::string Endpoint(const char* path)
 }
 
 bool Post(const std::string& endpoint, const char* content_type, const void* body, size_t body_size, int timeout_ms,
-          const std::initializer_list<std::pair<const char*, const char*>>& headers, std::string& response)
+          size_t response_limit, const std::initializer_list<std::pair<const char*, const char*>>& headers,
+          std::string& response)
 {
     response.clear();
     auto network = Board::GetInstance().GetNetwork();
@@ -74,17 +78,42 @@ bool Post(const std::string& endpoint, const char* content_type, const void* bod
         http->Close();
         return false;
     }
-    response = http->ReadAll();
+    const size_t declared = http->GetBodyLength();
+    if (declared > response_limit) {
+        http->Close();
+        return false;
+    }
+    char chunk[1024];
+    while (true) {
+        // The bound also applies to bodies with no Content-Length header.
+        const size_t room = response_limit - response.size();
+        const size_t capacity = std::min(sizeof(chunk), room + 1);
+        const auto read = http->Read(chunk, capacity);
+        if (!read || *read < 0 || static_cast<size_t>(*read) > std::min(room, capacity)) {
+            http->Close();
+            response.clear();
+            return false;
+        }
+        if (*read == 0) break;
+        response.append(chunk, static_cast<size_t>(*read));
+    }
     http->Close();
-    return !response.empty();
+    return !response.empty() && (!declared || response.size() == declared);
 }
 
-bool JsonNumber(cJSON* object, const char* name, float& value)
+bool JsonNumber(const cJSON* item, double min, double max, float& value)
 {
-    cJSON* item = cJSON_GetObjectItemCaseSensitive(object, name);
-    if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble)) return false;
+    if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) ||
+        item->valuedouble < min || item->valuedouble > max) return false;
     value = static_cast<float>(item->valuedouble);
     return true;
+}
+
+bool JsonPoint(const cJSON* point, float& x, float& y)
+{
+    return cJSON_IsArray(point) &&
+           JsonNumber(cJSON_GetArrayItem(point, 0), 0, 1, x) &&
+           JsonNumber(cJSON_GetArrayItem(point, 1), 0, 1, y);
 }
 }  // namespace
 
@@ -110,6 +139,9 @@ void StackChanPerception::OnAudioInputFrame(const int16_t* samples, size_t frame
                                             size_t microphone_channels)
 {
     if (!audio_ring_ || !samples || channels < 2 || microphone_channels < 2) return;
+    // This is side-channel DOA history. The audio task never waits for a copy.
+    std::unique_lock<std::mutex> lock(audio_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return;
     const uint64_t begin = written_frames_.load(std::memory_order_relaxed);
     for (size_t frame = 0; frame < frames; ++frame) {
         const size_t destination     = static_cast<size_t>((begin + frame) % kRingFrames) * 2;
@@ -195,20 +227,26 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     set_log_phase("started");
     const size_t available = static_cast<size_t>(std::min<uint64_t>(snapshot_end, kSnapshotFrames));
     std::unique_ptr<int16_t[], decltype(&heap_caps_free)> snapshot(nullptr, heap_caps_free);
-    const uint64_t current_end = written_frames_.load(std::memory_order_acquire);
-    constexpr size_t kSnapshotCopyMargin = 1024;
-    // A queued wake can outlive the stereo ring while the old HTTP call exits.
-    // Skip DOA for a stale snapshot and continue with live camera tracking.
-    if (available >= 256 && current_end - snapshot_end + available + kSnapshotCopyMargin < kRingFrames) {
+    const uint64_t first = snapshot_end - available;
+    const auto fresh = [&] {
+        return written_frames_.load(std::memory_order_acquire) - first <= kRingFrames;
+    };
+    if (available >= 256 && fresh()) {
         snapshot.reset(static_cast<int16_t*>(
             heap_caps_malloc(available * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
     }
     if (snapshot) {
-        const uint64_t first = snapshot_end - available;
-        for (size_t frame = 0; frame < available; ++frame) {
-            const size_t source     = static_cast<size_t>((first + frame) % kRingFrames) * 2;
-            snapshot[frame * 2]     = audio_ring_[source];
-            snapshot[frame * 2 + 1] = audio_ring_[source + 1];
+        // The worker may have been delayed by task scheduling or allocation.
+        // Recheck against the committed ring position while it cannot change.
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        if (!fresh()) {
+            snapshot.reset();
+        } else {
+            const size_t offset = static_cast<size_t>(first % kRingFrames);
+            const size_t before_wrap = std::min(available, kRingFrames - offset);
+            constexpr size_t frame_bytes = 2 * sizeof(int16_t);
+            std::memcpy(snapshot.get(), audio_ring_ + offset * 2, before_wrap * frame_bytes);
+            std::memcpy(snapshot.get() + before_wrap * 2, audio_ring_, (available - before_wrap) * frame_bytes);
         }
     }
 
@@ -514,11 +552,15 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
 bool StackChanPerception::PostAudio(const int16_t* pcm, size_t frames, float& angle_deg, float& confidence)
 {
     std::string response;
-    if (!Post(Endpoint("/v1/audio/doa"), "application/octet-stream", pcm, frames * 2 * sizeof(int16_t), kDoaTimeoutMs,
+    if (!Post(Endpoint("/v1/audio/doa"), "application/octet-stream", pcm, frames * 2 * sizeof(int16_t), kDoaTimeoutMs, kDoaResponseLimit,
               {{"X-Sample-Rate", "16000"}, {"X-Channels", "2"}}, response))
         return false;
     cJSON* root   = cJSON_ParseWithLength(response.data(), response.size());
-    const bool ok = root && JsonNumber(root, "angle_deg", angle_deg) && JsonNumber(root, "confidence", confidence);
+    // Preserve the server's configured sign/offset; the existing servo path clamps yaw.
+    constexpr double max_float = std::numeric_limits<float>::max();
+    const bool ok = cJSON_IsObject(root) &&
+        JsonNumber(cJSON_GetObjectItemCaseSensitive(root, "angle_deg"), -max_float, max_float, angle_deg) &&
+        JsonNumber(cJSON_GetObjectItemCaseSensitive(root, "confidence"), 0, 1, confidence);
     cJSON_Delete(root);
     return ok;
 }
@@ -533,7 +575,7 @@ bool StackChanPerception::PostVision(const char* monitor, bool request_gaze, flo
     if (!camera_->CaptureJpeg(&jpeg, &jpeg_size, 55) || !jpeg || jpeg_size == 0) return false;
     std::string response;
     const bool posted =
-        Post(Endpoint("/v1/vision/detect"), "image/jpeg", jpeg, jpeg_size, kVisionTimeoutMs,
+        Post(Endpoint("/v1/vision/detect"), "image/jpeg", jpeg, jpeg_size, kVisionTimeoutMs, kVisionResponseLimit,
              {{"X-StackChan-Monitor", monitor}, {"X-StackChan-Gaze", request_gaze ? "1" : "0"}}, response);
     heap_caps_free(jpeg);
     if (!posted) return false;
@@ -548,24 +590,14 @@ bool StackChanPerception::PostVision(const char* monitor, bool request_gaze, flo
         cJSON_ArrayForEach(face, faces)
         {
             float candidate = 0.0f;
-            if (JsonNumber(face, "score", candidate) && candidate > best_score) {
+            if (JsonNumber(cJSON_GetObjectItemCaseSensitive(face, "score"), 0, 1, candidate) && candidate > best_score) {
                 best       = face;
                 best_score = candidate;
             }
         }
     }
-    bool ok       = false;
-    cJSON* center = best ? cJSON_GetObjectItemCaseSensitive(best, "center") : nullptr;
-    if (cJSON_IsArray(center) && cJSON_GetArraySize(center) >= 2) {
-        cJSON* x = cJSON_GetArrayItem(center, 0);
-        cJSON* y = cJSON_GetArrayItem(center, 1);
-        if (cJSON_IsNumber(x) && cJSON_IsNumber(y)) {
-            center_x = static_cast<float>(x->valuedouble);
-            center_y = static_cast<float>(y->valuedouble);
-            score    = best_score;
-            ok       = std::isfinite(center_x) && std::isfinite(center_y);
-        }
-    }
+    const bool ok = best && JsonPoint(cJSON_GetObjectItemCaseSensitive(best, "center"), center_x, center_y);
+    if (ok) score = best_score;
     float image_height = 0.0f;
     if (ok && request_gaze) {
         const auto* result = cJSON_GetObjectItemCaseSensitive(best, "gaze");
@@ -573,13 +605,14 @@ bool StackChanPerception::PostVision(const char* monitor, bool request_gaze, flo
         if (state && std::strcmp(state, "contact") == 0) gaze = Gaze::Contact;
         else if (state && std::strcmp(state, "away") == 0) gaze = Gaze::Away;
     }
-    if (ok && JsonNumber(root, "height", image_height)) {
+    constexpr double max_float = std::numeric_limits<float>::max();
+    if (ok && JsonNumber(cJSON_GetObjectItemCaseSensitive(root, "height"), 1, max_float, image_height)) {
         cJSON* box = cJSON_GetObjectItemCaseSensitive(best, "bbox");
         if (cJSON_IsArray(box)) {
-            cJSON* top = cJSON_GetArrayItem(box, 1);
-            cJSON* bottom = cJSON_GetArrayItem(box, 3);
-            if (cJSON_IsNumber(top) && cJSON_IsNumber(bottom))
-                face_height = stackchan::stage1::NormalizedFaceHeight(top->valuedouble, bottom->valuedouble, image_height);
+            float top = 0.0f, bottom = 0.0f;
+            if (JsonNumber(cJSON_GetArrayItem(box, 1), -max_float, max_float, top) &&
+                JsonNumber(cJSON_GetArrayItem(box, 3), -max_float, max_float, bottom))
+                face_height = stackchan::stage1::NormalizedFaceHeight(top, bottom, image_height);
         }
     }
     if (!ok || score < kMinimumFaceScore) {
@@ -591,23 +624,14 @@ bool StackChanPerception::PostVision(const char* monitor, bool request_gaze, flo
             cJSON_ArrayForEach(candidate_body, bodies)
             {
                 float candidate_score = 0.0f;
-                if (JsonNumber(candidate_body, "score", candidate_score) && candidate_score > best_body_score) {
+                if (JsonNumber(cJSON_GetObjectItemCaseSensitive(candidate_body, "score"), 0, 1, candidate_score) && candidate_score > best_body_score) {
                     body            = candidate_body;
                     best_body_score = candidate_score;
                 }
             }
         }
-        cJSON* head_hint = body ? cJSON_GetObjectItemCaseSensitive(body, "head_hint") : nullptr;
-        if (cJSON_IsArray(head_hint) && cJSON_GetArraySize(head_hint) >= 2) {
-            cJSON* x = cJSON_GetArrayItem(head_hint, 0);
-            cJSON* y = cJSON_GetArrayItem(head_hint, 1);
-            if (cJSON_IsNumber(x) && std::isfinite(x->valuedouble) &&
-                cJSON_IsNumber(y) && std::isfinite(y->valuedouble)) {
-                body_target_x = static_cast<float>(x->valuedouble);
-                body_target_y = static_cast<float>(y->valuedouble);
-                body_score    = best_body_score;
-            }
-        }
+        if (body && JsonPoint(cJSON_GetObjectItemCaseSensitive(body, "head_hint"), body_target_x, body_target_y))
+            body_score = best_body_score;
     }
     cJSON_Delete(root);
     return ok;

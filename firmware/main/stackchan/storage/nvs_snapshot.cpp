@@ -25,6 +25,9 @@ namespace stackchan::sd {
 namespace {
 constexpr char kTag[] = "NVS-SD";
 constexpr char kFormat[] = "stackchan-nvs-v1";
+constexpr char kRestoreNamespace[] = "sc_restore";
+constexpr char kRestoreKey[] = "pending";
+constexpr size_t kChecksumSize = 17;
 constexpr size_t kMaxItems = 512;
 constexpr size_t kMaxValue = 32768;
 struct Item {
@@ -184,7 +187,8 @@ std::string Checksum(const char* data) {
     std::snprintf(text,sizeof(text),"%016llx",static_cast<unsigned long long>(hash));
     return text;
 }
-bool ParseSnapshot(const std::string& text,std::vector<Item>& items);
+bool ParseSnapshot(const std::string& text, std::vector<Item>& items,
+                   std::string* checksum_out = nullptr, bool* foreign = nullptr);
 bool BuildSnapshot(std::string& out) {
     std::vector<Item> items;
     nvs_iterator_t it=nullptr;
@@ -192,6 +196,10 @@ bool BuildSnapshot(std::string& out) {
     while(err==ESP_OK) {
         nvs_entry_info_t info={};
         if(nvs_entry_info(it,&info)!=ESP_OK){err=ESP_FAIL;break;}
+        if (std::strcmp(info.namespace_name, kRestoreNamespace) == 0) {
+            err = nvs_entry_next(&it);
+            continue;
+        }
         nvs_handle_t handle=0;
         if(nvs_open(info.namespace_name,NVS_READONLY,&handle)!=ESP_OK){err=ESP_FAIL;break;}
         Item item{info.namespace_name,info.key,{},info.type};
@@ -240,14 +248,19 @@ bool BuildSnapshot(std::string& out) {
     std::vector<Item> confirmed;
     return ParseSnapshot(out,confirmed) && confirmed.size()==expected_items;
 }
-bool ParseSnapshot(const std::string& text,std::vector<Item>& items) {
+bool ParseSnapshot(const std::string& text, std::vector<Item>& items,
+                   std::string* checksum_out, bool* foreign) {
+    items.clear();
+    if (foreign) *foreign = false;
     cJSON* root=cJSON_ParseWithLength(text.data(),text.size());
     if(!root)return false;
     const auto* format=cJSON_GetObjectItemCaseSensitive(root,"format");
+    const bool matches_format = cJSON_IsString(format) && std::strcmp(format->valuestring,kFormat)==0;
+    if (foreign) *foreign = cJSON_IsObject(root) && !matches_format;
     const auto* version=cJSON_GetObjectItemCaseSensitive(root,"version");
     const auto* checksum=cJSON_GetObjectItemCaseSensitive(root,"checksum");
     const auto* entries=cJSON_GetObjectItemCaseSensitive(root,"entries");
-    bool ok=cJSON_IsString(format) && std::strcmp(format->valuestring,kFormat)==0 &&
+    bool ok=matches_format &&
         cJSON_IsNumber(version) && version->valueint==1 && cJSON_IsString(checksum) &&
         cJSON_IsArray(entries) && cJSON_GetArraySize(entries)>0 &&
         static_cast<size_t>(cJSON_GetArraySize(entries))<=kMaxItems;
@@ -267,7 +280,7 @@ bool ParseSnapshot(const std::string& text,std::vector<Item>& items) {
                !cJSON_IsNumber(type)||!cJSON_IsString(value)) {ok=false;break;}
             Item item{ns->valuestring,key->valuestring,value->valuestring,
                       static_cast<nvs_type_t>(type->valueint)};
-            if(!ValidName(item.ns)||!ValidName(item.key)||!ValidValue(item)) {ok=false;break;}
+            if(!ValidName(item.ns)||item.ns==kRestoreNamespace||!ValidName(item.key)||!ValidValue(item)) {ok=false;break;}
             items.push_back(std::move(item));
         }
     }
@@ -290,10 +303,49 @@ bool ParseSnapshot(const std::string& text,std::vector<Item>& items) {
             }
         }
     }
+    if (ok && checksum_out) *checksum_out = checksum->valuestring;
     cJSON_Delete(root);
     if(!ok)items.clear();
     return ok;
 }
+
+ConfigValidity ValidateSnapshot(const std::string& text) {
+    std::vector<Item> items;
+    bool foreign = false;
+    if (ParseSnapshot(text, items, nullptr, &foreign)) return ConfigValidity::Valid;
+    return foreign ? ConfigValidity::Foreign : ConfigValidity::Invalid;
+}
+
+esp_err_t ReadRestoreMarker(char (&checksum)[kChecksumSize]) {
+    checksum[0] = '\0';
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kRestoreNamespace, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err != ESP_OK) return err;
+    size_t size = sizeof(checksum);
+    err = nvs_get_str(handle, kRestoreKey, checksum, &size);
+    nvs_close(handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err != ESP_OK) return err;
+    if (size != sizeof(checksum)) return ESP_ERR_INVALID_SIZE;
+    for (size_t i = 0; i + 1 < size; ++i) {
+        if (HexDigit(checksum[i]) < 0) return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_OK;
+}
+
+// Commit before the first restored key. Leave the marker behind on any
+// failure so the exact same typed entries can be replayed after restart.
+esp_err_t WriteRestoreMarker(const char* checksum) {
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kRestoreNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = checksum ? nvs_set_str(handle, kRestoreKey, checksum) : nvs_erase_key(handle, kRestoreKey);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
 bool IsNvsEmpty(bool& empty) {
     nvs_iterator_t it=nullptr;
     const esp_err_t err=nvs_entry_find(NVS_DEFAULT_PART_NAME,nullptr,NVS_TYPE_ANY,&it);
@@ -305,18 +357,35 @@ bool IsNvsEmpty(bool& empty) {
 } // namespace
 
 bool RestoreNvsIfEmpty() {
-    bool empty=false;
-    if(!IsNvsEmpty(empty)||!empty)return false;
-    std::string text;
-    if(!ReadConfig(text))return false;
-    std::vector<Item> items;
-    if(!ParseSnapshot(text,items)) {
-        ESP_LOGW(kTag,"SD config is not a valid StackChan NVS snapshot; leaving NVS unchanged");
+    char pending[kChecksumSize]{};
+    esp_err_t err = ReadRestoreMarker(pending);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "NVS restoration marker unreadable: %s", esp_err_to_name(err));
         return false;
     }
-    // Validate every value before writing ANY NVS entry. Commit per namespace.
+    if (!pending[0]) {
+        bool empty = false;
+        if (!IsNvsEmpty(empty) || !empty) return false;
+    }
+
+    std::string text, checksum;
+    std::vector<Item> items;
+    if (!ReadConfig(text, [&](const std::string& candidate) {
+        bool foreign = false;
+        if (!ParseSnapshot(candidate, items, &checksum, &foreign))
+            return foreign ? ConfigValidity::Foreign : ConfigValidity::Invalid;
+        return !pending[0] || checksum == pending ? ConfigValidity::Valid : ConfigValidity::Invalid;
+    })) {
+        ESP_LOGW(kTag, "No valid SD snapshot for NVS restoration%s", pending[0] ? " resume" : "");
+        return false;
+    }
+    std::string().swap(text);
+    if (!pending[0] && (err = WriteRestoreMarker(checksum.c_str())) != ESP_OK) {
+        ESP_LOGE(kTag, "NVS restoration could not start: %s", esp_err_to_name(err));
+        return false;
+    }
+
     std::vector<std::pair<std::string,nvs_handle_t>> handles;
-    esp_err_t err=ESP_OK;
     for(const auto& item:items) {
         auto found=std::find_if(handles.begin(),handles.end(),[&](const auto& h){return h.first==item.ns;});
         if(found==handles.end()) {
@@ -333,22 +402,20 @@ bool RestoreNvsIfEmpty() {
         err=nvs_commit(entry.second);
         if(err!=ESP_OK)break;
     }
-    if(err!=ESP_OK) {
-        // NVS had no keys before this operation. Roll back the keys written by
-        // this attempt and never allow a partial recovery to be called success.
-        ESP_LOGE(kTag,"NVS restoration failed: %s",esp_err_to_name(err));
-        for(const auto& entry:handles) {
-            nvs_erase_all(entry.second);
-            nvs_commit(entry.second);
-        }
+    for (const auto& entry : handles) nvs_close(entry.second);
+    if (err == ESP_OK) err = WriteRestoreMarker(nullptr);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "NVS restoration incomplete; will retry the same SD snapshot: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(kTag, "Restored %u NVS entries from SD; reboot required", static_cast<unsigned>(items.size()));
     }
-    for(const auto& entry:handles)nvs_close(entry.second);
-    if(err==ESP_OK)ESP_LOGI(kTag,"Restored %u NVS entries from SD; reboot required",
-                           static_cast<unsigned>(items.size()));
     return err==ESP_OK;
 }
 
 bool BackupNvsIfChanged() {
+    // A partial NVS image must never replace its own recovery source on SD.
+    char pending[kChecksumSize]{};
+    if (ReadRestoreMarker(pending) != ESP_OK || pending[0]) return false;
     static std::string last_confirmed;
     static int64_t last_failure_us=0;
     std::string text;
@@ -356,10 +423,7 @@ bool BackupNvsIfChanged() {
     if(text==last_confirmed)return true; // Avoid repeated SD mounts when nothing changed.
     const int64_t now_us=esp_timer_get_time();
     if(last_failure_us && now_us-last_failure_us<60000000LL)return false; // Missing SD: retry at most once a minute.
-    const auto result=SyncConfig(text, [](const std::string& previous) {
-        std::vector<Item> items;
-        return ParseSnapshot(previous,items);
-    });
+    const auto result=SyncConfig(text, ValidateSnapshot);
     if(result==ConfigSyncResult::Failed) {
         last_failure_us=esp_timer_get_time();
         return false;

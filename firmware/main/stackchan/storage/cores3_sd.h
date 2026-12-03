@@ -2,6 +2,7 @@
 #include <esp_lcd_panel_io.h>
 #include <string>
 #include <mutex>
+#include <functional>
 
 namespace stackchan::sd {
 // CoreS3 LCD and SD share SPI3 (SCLK=36, MOSI=37) and GPIO35
@@ -23,12 +24,14 @@ bool ReadFile(const char* relative_path, std::string& contents);
 bool WriteFile(const char* relative_path, const std::string& contents);
 // One previous valid generation, using the S3-stackchan stage/rollback scheme.
 // Primary: /sdcard/config.json; backup: /sdcard/Backup/config.json.
-bool ReadConfig(std::string& contents, bool* recovered = nullptr);
+enum class ConfigValidity { Valid, Invalid, Foreign };
+using ConfigValidator = std::function<ConfigValidity(const std::string&)>;
+// Search primary and backups for a semantically valid candidate without writing SD.
+bool ReadConfig(std::string& contents, const ConfigValidator& validate);
 bool WriteConfig(const std::string& contents);
 // Compare and, if necessary, replace the snapshot in one mounted session.
 // A mount/read error is not an absent file. Validate an existing generation
 // before any write or recovery; never overwrite another configuration format.
 enum class ConfigSyncResult { Failed, Unchanged, Updated };
-ConfigSyncResult SyncConfig(const std::string& contents,
-                            bool (*validate_existing)(const std::string&));
+ConfigSyncResult SyncConfig(const std::string& contents, const ConfigValidator& validate);
 } // namespace stackchan::sd

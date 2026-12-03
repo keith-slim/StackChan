@@ -38,6 +38,7 @@ private:
     StackChanCamera* camera_ = nullptr;
     StackChanAvatarDisplay* display_ = nullptr;
     int16_t* audio_ring_     = nullptr;
+    std::mutex audio_mutex_; // protects ring samples, never held by HTTP code
     std::atomic<uint64_t> written_frames_{0};
     std::mutex worker_mutex_;
     uint64_t snapshot_end_ = 0; // guarded by worker_mutex_

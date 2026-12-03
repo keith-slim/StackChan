@@ -1,3 +1,4 @@
+#include "../http_request_body.h"
 // Web access to the existing SETUP application's settings.
 // Never initialize or erase NVS, and never perform reset/OTA actions here.
 #include "setup_web.h"
@@ -281,24 +282,16 @@ esp_err_t Read(httpd_req_t* request) {
 }
 
 esp_err_t Write(httpd_req_t* request) {
-    char type[48]{};
-    if (httpd_req_get_hdr_value_str(request, "Content-Type", type, sizeof(type)) != ESP_OK ||
-        std::strncmp(type, "application/json", 16) != 0)
+    if (!stackchan::web::HasJsonContentType(request))
         return Reply(request, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}");
     if (request->content_len <= 0 ||
         static_cast<size_t>(request->content_len) > kMaxBody)
         return Reply(request, "413 Payload Too Large", "{\"error\":\"invalid size\"}");
     char body[kMaxBody + 1]{};
-    size_t received = 0;
-    while (received < static_cast<size_t>(request->content_len)) {
-        const int n = httpd_req_recv(request, body + received,
-                                    request->content_len - received);
-        if (n <= 0)
-            return Reply(request, "400 Bad Request", "{\"error\":\"incomplete request\"}");
-        received += static_cast<size_t>(n);
-    }
+    if (!stackchan::web::ReadBody(request, body, sizeof(body)))
+        return Reply(request, "400 Bad Request", "{\"error\":\"incomplete request\"}");
 
-    cJSON* root = cJSON_ParseWithLength(body, received);
+    cJSON* root = cJSON_ParseWithLength(body, request->content_len);
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
         return Reply(request, "400 Bad Request", "{\"error\":\"invalid JSON\"}");

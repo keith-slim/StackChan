@@ -1,3 +1,4 @@
+#include "../http_request_body.h"
 #include "wifi_web.h"
 #include "ip_store.h"
 
@@ -169,21 +170,14 @@ esp_err_t ReadSettings(httpd_req_t* req) {
 
 esp_err_t WriteSettings(httpd_req_t* req) {
     if (Busy()) return Reply(req,"409 Conflict","{\"error\":\"conversation busy\"}");
-    char type[48]{};
-    if (httpd_req_get_hdr_value_str(req,"Content-Type",type,sizeof(type)) != ESP_OK ||
-        std::strncmp(type,"application/json",16) != 0)
+    if (!stackchan::web::HasJsonContentType(req))
         return Reply(req,"415 Unsupported Media Type","{\"error\":\"JSON required\"}");
     if (req->content_len <= 0 || static_cast<size_t>(req->content_len) > kMaxBody)
         return Reply(req,"413 Payload Too Large","{\"error\":\"invalid size\"}");
     char input[kMaxBody + 1]{};
-    size_t received = 0;
-    while (received < static_cast<size_t>(req->content_len)) {
-        const int size = httpd_req_recv(req, input + received,
-                                       req->content_len - received);
-        if (size <= 0) return Reply(req,"400 Bad Request","{\"error\":\"incomplete payload\"}");
-        received += static_cast<size_t>(size);
-    }
-    cJSON* obj = cJSON_ParseWithLength(input, received);
+    if (!stackchan::web::ReadBody(req, input, sizeof(input)))
+        return Reply(req,"400 Bad Request","{\"error\":\"incomplete payload\"}");
+    cJSON* obj = cJSON_ParseWithLength(input, req->content_len);
     if (!cJSON_IsObject(obj)) {
         cJSON_Delete(obj);
         return Reply(req,"400 Bad Request","{\"error\":\"invalid JSON\"}");

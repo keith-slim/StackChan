@@ -234,7 +234,11 @@ bool RemoveConfigFile(const char* path) {
 
 // Complete a previously interrupted rotation before accepting an unchanged
 // snapshot or overwriting its rollback file. Both rename steps are retryable.
-bool FinishConfigRotation() {
+ConfigValidity ValidateJsonObject(const std::string& text) {
+    return is_json_object(text) ? ConfigValidity::Valid : ConfigValidity::Invalid;
+}
+
+bool FinishConfigRotation(const ConfigValidator& validate) {
     bool has_rollback, has_previous, has_rotated;
     if (!ConfigFileExists(kRollback, has_rollback) ||
         !ConfigFileExists(kPrevious, has_previous) ||
@@ -243,7 +247,9 @@ bool FinishConfigRotation() {
     if (has_rollback) {
         std::string old;
         if (!read_locked(kRollback, old)) return false;
-        if (!is_json_object(old)) {
+        const auto validity = validate(old);
+        if (validity == ConfigValidity::Foreign) return false;
+        if (validity == ConfigValidity::Invalid) {
             if (!RemoveConfigFile(kRollback)) return false;
         } else {
             if (has_previous) {
@@ -260,7 +266,7 @@ bool FinishConfigRotation() {
     return std::rename(kPreviousStage, kPrevious) == 0;
 }
 
-bool write_config_locked(const std::string& text) {
+bool write_config_locked(const std::string& text, const ConfigValidator& validate) {
     if (!is_json_object(text) || text.size() > kMaxFileBytes) return false;
     // A blank, mounted SD must be usable on the FIRST settings snapshot.
     // Build the backup directory even when no earlier config generation exists.
@@ -290,9 +296,14 @@ bool write_config_locked(const std::string& text) {
             return false;
         }
     }
-    const bool original_valid = has_original && is_json_object(current);
+    const auto original = has_original ? validate(current) : ConfigValidity::Invalid;
+    if (original == ConfigValidity::Foreign) {
+        std::remove(stage.c_str());
+        return false;
+    }
+    const bool original_valid = original == ConfigValidity::Valid;
     std::string().swap(current);
-    if (original_valid && !FinishConfigRotation()) {
+    if (original_valid && !FinishConfigRotation(validate)) {
         std::remove(stage.c_str());
         return false;
     }
@@ -305,17 +316,17 @@ bool write_config_locked(const std::string& text) {
         }
         // If recovery selected the old current generation, move it back
         // instead of duplicating it over the actual previous generation.
-        if (has_rollback && current == text) {
+        if (has_rollback && current == text && validate(current) == ConfigValidity::Valid) {
             if (has_original && !RemoveConfigFile(kConfig)) {
                 std::remove(stage.c_str());
                 return false;
             }
             std::remove(stage.c_str());
-            return std::rename(kRollback, kConfig) == 0 && FinishConfigRotation();
+            return std::rename(kRollback, kConfig) == 0 && FinishConfigRotation(validate);
         }
         // A valid rollback is newer than older backups, even if the current
         // file is corrupt. Preserve it before replacing a corrupt current.
-        if (has_original && has_rollback && !FinishConfigRotation()) {
+        if (has_original && has_rollback && !FinishConfigRotation(validate)) {
             std::remove(stage.c_str());
             return false;
         }
@@ -339,7 +350,7 @@ bool write_config_locked(const std::string& text) {
         return false;
     }
 
-    return FinishConfigRotation();
+    return FinishConfigRotation(validate);
 }
 } // namespace
 
@@ -385,7 +396,8 @@ bool WriteFile(const char* relative, const std::string& data) {
 }
 namespace {
 enum class ConfigRead { Missing, Found, Invalid, Error };
-ConfigRead read_config_locked(std::string& data, bool& recovered, bool strict) {
+ConfigRead read_config_locked(std::string& data, bool& recovered, bool strict,
+                              const ConfigValidator& validate) {
     data.clear();
     recovered = false;
     bool invalid = false;
@@ -403,7 +415,9 @@ ConfigRead read_config_locked(std::string& data, bool& recovered, bool strict) {
             if (strict) return ConfigRead::Error;
             continue;
         }
-        if (is_json_object(data)) {
+        const auto validity = validate(data);
+        if (validity == ConfigValidity::Foreign && strict) return ConfigRead::Invalid;
+        if (validity == ConfigValidity::Valid) {
             recovered = std::strcmp(path, kConfig) != 0;
             return ConfigRead::Found;
         }
@@ -415,50 +429,44 @@ ConfigRead read_config_locked(std::string& data, bool& recovered, bool strict) {
 }
 } // namespace
 
-bool ReadConfig(std::string& data, bool* recovered) {
+bool ReadConfig(std::string& data, const ConfigValidator& validate) {
     data.clear();
-    if (recovered) *recovered = false;
+    if (!validate) return false;
     Access access;
     if (!access.ready()) return false;
     bool from_backup = false;
-    if (read_config_locked(data, from_backup, false) != ConfigRead::Found) return false;
-    if (recovered) *recovered = from_backup;
-    if (from_backup && !write_config_locked(data))
-        ESP_LOGW(kTag, "Restored config in memory; SD self-repair deferred");
-    return true;
+    // The caller can also match a restoration journal checksum. Do not
+    // modify generations while selecting a snapshot for a restore.
+    return read_config_locked(data, from_backup, false, validate) == ConfigRead::Found;
 }
+
 bool WriteConfig(const std::string& data) {
     Access access;
     if (!access.ready()) return false;
-    const bool ok = write_config_locked(data);
+    const bool ok = write_config_locked(data, ValidateJsonObject);
     return access.Close() && ok;
 }
 
-ConfigSyncResult SyncConfig(const std::string& data,
-                            bool (*validate_existing)(const std::string&)) {
-    if (!validate_existing || !is_json_object(data) || data.size() > kMaxFileBytes)
+ConfigSyncResult SyncConfig(const std::string& data, const ConfigValidator& validate) {
+    if (!validate || !is_json_object(data) || data.size() > kMaxFileBytes)
         return ConfigSyncResult::Failed;
     Access access;
     if (!access.ready()) return ConfigSyncResult::Failed;
     std::string previous;
     bool recovered = false;
-    const auto read = read_config_locked(previous, recovered, true);
+    const auto read = read_config_locked(previous, recovered, true, validate);
     if (read == ConfigRead::Error || read == ConfigRead::Invalid) {
         ESP_LOGW(kTag, "Existing SD configuration unreadable or invalid; retaining files");
         return ConfigSyncResult::Failed;
     }
     if (read == ConfigRead::Found) {
-        if (!validate_existing(previous)) {
-            ESP_LOGW(kTag, "Existing SD config belongs to another format or is invalid; retaining files");
-            return ConfigSyncResult::Failed;
-        }
         if (!recovered && previous == data) {
-            const bool rotated = FinishConfigRotation();
+            const bool rotated = FinishConfigRotation(validate);
             return access.Close() && rotated ? ConfigSyncResult::Unchanged : ConfigSyncResult::Failed;
         }
     }
     std::string().swap(previous);
-    const bool ok = write_config_locked(data);
+    const bool ok = write_config_locked(data, validate);
     return access.Close() && ok ? ConfigSyncResult::Updated : ConfigSyncResult::Failed;
 }
 } // namespace stackchan::sd

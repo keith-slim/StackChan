@@ -1,6 +1,6 @@
 #pragma once
 namespace stackchan::sd {
-// Restore only when the default NVS partition contains no stored keys.
+// Restore an empty NVS partition or resume a previously journaled restore.
 // The caller must reboot after a successful restoration, before application setup.
 bool RestoreNvsIfEmpty();
 // Copy every committed key, namespace and value type to the S3-style
