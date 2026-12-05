@@ -1,4 +1,5 @@
 #include "voice_settings.h"
+#include "application.h"
 #include <stackchan/speech_mouth.h>
 #include <nvs.h>
 #include <esp_heap_caps.h>
@@ -24,6 +25,7 @@ bool Valid(const Settings& s) {
            std::memchr(s.bedtime, 0, sizeof(s.bedtime)) &&
            std::memchr(s.touch, 0, sizeof(s.touch)) &&
            std::memchr(s.wake_word, 0, sizeof(s.wake_word)) &&
+           std::memchr(s.wake_reply, 0, sizeof(s.wake_reply)) &&
            std::memchr(s.timer, 0, sizeof(s.timer)) &&
            std::memchr(s.snore, 0, sizeof(s.snore)) &&
            std::memchr(s.sleep_talk_prompt, 0, sizeof(s.sleep_talk_prompt)) &&
@@ -44,6 +46,7 @@ bool Init() {
         {"bedtime",current->bedtime,sizeof(current->bedtime)},
         {"touch",current->touch,sizeof(current->touch)},
         {"wakeword",current->wake_word,sizeof(current->wake_word)},
+        {"wakereply",current->wake_reply,sizeof(current->wake_reply)},
         {"timer",current->timer,sizeof(current->timer)},
         {"snore",current->snore,sizeof(current->snore)},
         {"talkprompt",current->sleep_talk_prompt,sizeof(current->sleep_talk_prompt)},
@@ -81,6 +84,7 @@ bool Save(const Settings& s) {
     const struct {const char* key;const char* text;} strings[]={
         {"morning",s.morning},{"bedtime",s.bedtime},
         {"touch",s.touch},{"wakeword",s.wake_word},{"timer",s.timer},
+        {"wakereply",s.wake_reply},
         {"snore",s.snore},{"talkprompt",s.sleep_talk_prompt},
         {"monoprompt",s.monologue_prompt},
     };
@@ -97,6 +101,7 @@ bool Save(const Settings& s) {
     nvs_close(h);
     if(err==ESP_OK) {
         *current=s;
+        Application::GetInstance().ConfigureWakeReply(s.wake_reply);
         speech_mouth::SetPercent(s.mouth_percent);
         stackchan_nvs_commit_observer();
     }

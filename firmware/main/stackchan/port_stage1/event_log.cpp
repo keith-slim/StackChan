@@ -48,6 +48,7 @@ constexpr Rule kRules[] = {
     {"State: %s -> %s", Group::Events, Category::Conversation},
     {"Wake word detected:", Group::Events, Category::Conversation},
     {"[SPEECH] kind=", Group::Events, Category::Speech},
+    {"[WAKE_REPLY] phase=", Group::Events, Category::Speech},
     {"[SPEECH] wake_groggy=", Group::Events, Category::Speech},
     {"[THEATRE] ", Group::Events, Category::Theatre},
     {"[EMOTION] ", Group::Events, Category::Speech},

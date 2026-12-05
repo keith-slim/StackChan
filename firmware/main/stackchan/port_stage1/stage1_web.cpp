@@ -131,6 +131,9 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <form id="voiceSettings">
 <section id="voice" class="card"><h2>Gemini Live発話・文言（既存WebSocket 12800）</h2>
 <small>音声は既存の会話サーバーと接続設定を共有します。別の発話用サーバー・ポート設定は不要です。</small></section>
+<section class="card"><h2>呼びかけへの返事</h2>
+<label>通常のウェイクワード受信時<textarea name="wake_reply" rows="2"></textarea></label>
+<small>最大128バイト。空欄は返事なし。保存後の空き時間に音声を一度生成してSDへ保存します。以後は保存済み音声を再生してから通常会話を開始します。生成・読込失敗時や生成中は返事を省略して会話を優先します。未生成の場合は設定の再保存または再起動で再準備します。昼寝からの起床文言とは別設定です。</small></section>
 <section class="card"><h2>朝・夜の文言</h2><div class="fields">
 <label>朝の定時起床<textarea name="morning" rows="2"></textarea></label>
 <label>夜の就寝案内<textarea name="bedtime" rows="2"></textarea></label>
@@ -431,7 +434,7 @@ rgbActions.addEventListener('click',async e=>{
  finally{buttons.forEach(b=>b.disabled=false);}
 });
 const voiceForm=document.getElementById('voiceSettings'),v=voiceForm.elements;
- const voiceStatus=document.getElementById('voiceStatus'),voiceFields=['morning','bedtime','touch','wake_word','timer','snore','sleep_talk_prompt','snore_min','snore_max','talk_min','talk_max','monologue_enabled','monologue_prompt','monologue_min','monologue_max','mouth_percent'];
+ const voiceStatus=document.getElementById('voiceStatus'),voiceFields=['morning','bedtime','touch','wake_word','wake_reply','timer','snore','sleep_talk_prompt','snore_min','snore_max','talk_min','talk_max','monologue_enabled','monologue_prompt','monologue_min','monologue_max','mouth_percent'];
 async function loadVoice(){
  try{
   const r=await fetch('/api/stage1/voice',{cache:'no-store'});
@@ -468,8 +471,8 @@ voiceForm.addEventListener('submit',async e=>{
   if(Number(v[low].value)>Number(v[high].value)){voiceStatus.textContent='最短間隔は最長以下にしてください';return;}
  }
  const enc=new TextEncoder();
-  for(const field of ['morning','bedtime','touch','wake_word','timer','snore','sleep_talk_prompt','monologue_prompt']){
-   const max=(field==='snore'||field==='sleep_talk_prompt')?256:512;
+  for(const field of ['morning','bedtime','touch','wake_word','wake_reply','timer','snore','sleep_talk_prompt','monologue_prompt']){
+   const max=field==='wake_reply'?128:(field==='snore'||field==='sleep_talk_prompt')?256:512;
   if(enc.encode(v[field].value).length>max){voiceStatus.textContent=field+'は'+max+'バイト以内にしてください';return;}
  }
   const data={};for(const field of voiceFields)data[field]=field==='monologue_enabled'?v[field].checked:
@@ -968,7 +971,7 @@ const logStatus=document.getElementById('logStatus'),logStorage=document.getElem
 const logDownload=document.getElementById('logDownload');
 const logGroups=[...logPage.querySelectorAll('[data-log-group]')];
 const speechNames={monologue:'自動発話',sleep_talk:'寝言',snore:'いびき',startup:'起動時の案内',test:'読み上げテスト',
- morning:'起床時の挨拶',bedtime:'就寝時の挨拶',wake_word:'ウェイク時の挨拶',touch:'操作時の発話',timer:'タイマー',
+ morning:'起床時の挨拶',bedtime:'就寝時の挨拶',wake_word:'ウェイク時の挨拶',wake_reply:'呼びかけへの返事',touch:'操作時の発話',timer:'タイマー',
  dream_remark:'夢の話',conversation_remark:'さっきの話のひと言',drowsy_reply:'昼寝前の発話',
  interrupt_reply:'割り込み時の発話',low_battery:'電池残量の案内'};
 const speechResults={playback_completed:'完了',transport_closed:'切断',error:'失敗',server_error:'失敗',
@@ -988,6 +991,7 @@ function logGroupRow(event,label='',kind=''){
 function groupNormalLogs(events){
  const groups=[],finishedSpeech=new Map();
  let active=null,theatre=null,scheduled=null,boot=null,tail=null,nap=null,napSchedule=null,gazeConversation=null;
+ let replyCache=null,wakeReplyLocal=false;
  const push=(event,label,kind)=>{const group=logGroupRow(event,label,kind);groups.push(group);return group;};
  const merge=(from,into)=>{into.events.unshift(...from.events);from.merged=true;};
  const closeAt=(group,eventTime)=>{group.closedAt=eventTime;tail=group;};
@@ -1065,6 +1069,16 @@ function groupNormalLogs(events){
    }
    continue;
   }
+  const cachePhase=text.match(/^\[WAKE_REPLY\] phase=(\w+)/)?.[1];
+  if(cachePhase){
+   if(cachePhase==='started'||!replyCache)replyCache=push(event,'呼びかけ返事キャッシュ','wake_reply_cache');
+   else replyCache.events.push(event);
+   if(cachePhase!=='started'){
+    replyCache.result=({saved:'保存完了',loaded:'読込完了',canceled:'中断',failed:'失敗'})[cachePhase]||cachePhase;
+    closeAt(replyCache,event.uptime_ms);replyCache=null;
+   }
+   continue;
+  }
   const speech=text.match(/^\[SPEECH\] kind=(\w+) phase=(\w+)/);
   if(speech){
    const [,kind,phase]=speech;
@@ -1076,6 +1090,13 @@ function groupNormalLogs(events){
    if(skippedSpeech.has(phase)){
     const skipped=push(event,label,kind);skipped.result='見送り';
     if(kind==='monologue'&&!manual&&scheduled){merge(scheduled,skipped);scheduled=null;}
+    continue;
+   }
+   if(kind==='wake_reply'){
+    if(active?.kind!=='conversation'){
+     finish('終了',event.uptime_ms);active=push(event,'会話（表示分）','conversation');
+    }else active.events.push(event);
+    if(phase==='queued')wakeReplyLocal=true;
     continue;
    }
    if(active?.kind==='conversation'&&(kind==='wake_word'||kind==='interrupt_reply')){
@@ -1106,6 +1127,11 @@ function groupNormalLogs(events){
   const transition=text.match(/^State: (\w+) -> (\w+)/);
   if(transition){
    const [,from,to]=transition;
+   if(wakeReplyLocal&&active?.kind==='conversation'){
+    active.events.push(event);
+    if(to==='idle')wakeReplyLocal=false;
+    continue;
+   }
    if(!active&&liveStates.has(to)&&(from==='idle'||liveStates.has(from))){
     active=push(event,from==='idle'?'会話':'会話（表示分）','conversation');
    }else if(active)active.events.push(event);
@@ -1577,6 +1603,7 @@ esp_err_t ReadVoice(httpd_req_t* req) {
             cJSON_AddStringToObject(json, "bedtime", c->bedtime);
             cJSON_AddStringToObject(json, "touch", c->touch);
             cJSON_AddStringToObject(json, "wake_word", c->wake_word);
+            cJSON_AddStringToObject(json, "wake_reply", c->wake_reply);
             cJSON_AddStringToObject(json, "timer", c->timer);
             cJSON_AddStringToObject(json, "snore", c->snore);
             cJSON_AddStringToObject(json, "sleep_talk_prompt", c->sleep_talk_prompt);
@@ -1653,6 +1680,7 @@ esp_err_t WriteVoice(httpd_req_t* req) {
     int snore_lo=0, snore_hi=0, talk_lo=0, talk_hi=0, monologue_lo=0, monologue_hi=0;
     int mouth_percent=100;
     const auto* mouth_size=cJSON_GetObjectItemCaseSensitive(c,"mouth_percent");
+    const auto* wake_reply=cJSON_GetObjectItemCaseSensitive(c,"wake_reply");
     const auto* monologue_enabled = cJSON_IsObject(c) ?
         cJSON_GetObjectItemCaseSensitive(c, "monologue_enabled") : nullptr;
     const bool valid = cJSON_IsObject(c) &&
@@ -1660,6 +1688,7 @@ esp_err_t WriteVoice(httpd_req_t* req) {
         VoiceText(c,"bedtime",draft->bedtime,sizeof(draft->bedtime)) &&
         VoiceText(c,"touch",draft->touch,sizeof(draft->touch)) &&
         VoiceText(c,"wake_word",draft->wake_word,sizeof(draft->wake_word)) &&
+        (!wake_reply || VoiceText(c,"wake_reply",draft->wake_reply,sizeof(draft->wake_reply))) &&
         VoiceText(c,"timer",draft->timer,sizeof(draft->timer)) &&
         VoiceText(c,"snore",draft->snore,sizeof(draft->snore)) &&
         VoiceText(c,"sleep_talk_prompt",draft->sleep_talk_prompt,sizeof(draft->sleep_talk_prompt)) &&
@@ -1679,6 +1708,8 @@ esp_err_t WriteVoice(httpd_req_t* req) {
         LvglLockGuard lock;
         // Older Web clients omit the field; keep the current saved size.
         if (!mouth_size && voice::Current()) mouth_percent=voice::Current()->mouth_percent;
+        if (!wake_reply && voice::Current())
+            std::memcpy(draft->wake_reply, voice::Current()->wake_reply, sizeof(draft->wake_reply));
         draft->mouth_percent=static_cast<uint8_t>(mouth_percent);
         if (voice::Valid(*draft)) saved=voice::Save(*draft);
     }

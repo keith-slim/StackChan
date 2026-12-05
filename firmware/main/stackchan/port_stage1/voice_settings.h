@@ -10,6 +10,7 @@ struct Settings {
     char bedtime[513] = "そろそろ寝るね。おやすみなさい。";
     char touch[513] = "びっくりした。起きたよ。";
     char wake_word[513] = "あ、呼んだ？ 聞いてるよ。";
+    char wake_reply[129] = "よんだ？"; // Normal wake word, separate from sleep wake.
     char timer[513] = "よく寝た。そろそろ起きるね。";
     char snore[257] = "グゥ～　グゥ～";
     char sleep_talk_prompt[257] = "寝言っぽい一言";

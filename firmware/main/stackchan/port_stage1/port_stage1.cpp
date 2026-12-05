@@ -181,6 +181,8 @@ FacePitchSearch face_pitch_search;
 // LVGL is owned by Update(). Head pad/voice tasks only set these flags.
 std::atomic<uint8_t> wake_intents{0}; // touch=1, wake word=2
 std::atomic<bool> sleep_wake_eligible{false};
+std::atomic<bool> wake_reply_prepare_allowed{false};
+std::atomic<bool> wake_reply_play_allowed{false};
 std::atomic<bool> wake_sequence_active{false};
 constexpr const char* LOG_TAG = "STAGE1";
 constexpr const char* CONFIG_NS = "sc_stage1";
@@ -1353,6 +1355,7 @@ void Start() {
     // Start after the StackChanAvatarDisplay has attached its avatar.
     quiet_mode::Init();
     voice::Init();
+    Application::GetInstance().ConfigureWakeReply(voice::Current() ? voice::Current()->wake_reply : "");
     environment::Init();
     voice::Reset();
     CancelDreamRemark();
@@ -1386,6 +1389,8 @@ void Start() {
     manual_sleep_requested.store(false);
     // Re-enable stage-1 runtime for the controlled audio/WebSocket A/B test.
     // Keep the scene redraw rate limit in place.
+    wake_reply_prepare_allowed.store(false);
+    wake_reply_play_allowed.store(false);
     enabled.store(true);
     // Called from the Xiaozhi main event task before regular wake-word audio.
     // One atomic wake intent drives the existing avatar action; the callback
@@ -1413,6 +1418,9 @@ void Stop() {
     perception_looks.Invalidate();
     environment::SetIdle(false);
     Application::GetInstance().SetWakeWordAnnouncementProvider({});
+    Application::GetInstance().ConfigureWakeReply("");
+    wake_reply_prepare_allowed.store(false);
+    wake_reply_play_allowed.store(false);
     voice::Cancel();
     voice::Reset();
     voice::Stop();
@@ -1486,6 +1494,15 @@ bool RequestWakeWord() {
     if (!sleep_wake_eligible.load()) return false;
     wake_intents.fetch_or(2);
     return true;
+}
+extern "C" bool stackchan_wake_reply_prepare_allowed() {
+    return enabled.load() && idle.load() && wake_reply_prepare_allowed.load() &&
+        !quiet_mode::Active() && !low_battery::Active() &&
+        !wake_sequence_active.load() && !wake_intents.load();
+}
+extern "C" bool stackchan_wake_reply_play_allowed() {
+    return enabled.load() && wake_reply_play_allowed.load() && !low_battery::Active() &&
+        !sleep_wake_eligible.load() && !wake_sequence_active.load() && !wake_intents.load();
 }
 bool IsWakeSequenceActive() {
     return wake_sequence_active.load() || wake_intents.load() != 0;
@@ -2299,6 +2316,8 @@ void Update(StackChan& sc) {
     if (Runtime::SleepYawn(state.phase)) r.TickSleepYawn(sc, state.phase_elapsed_ms, now);
     if (state.phase == Phase::NapDrowsy && standby)
         r.TickNapDoze(sc, state.phase_elapsed_ms, now);
+    wake_reply_prepare_allowed.store(state.phase == Phase::Awake);
+    wake_reply_play_allowed.store(state.phase == Phase::Awake || state.phase == Phase::Theatre);
     sleep_wake_eligible.store(state.phase == Phase::NapSleep ||
                               state.phase == Phase::NightSleep ||
                               state.phase == Phase::NapYawn ||
