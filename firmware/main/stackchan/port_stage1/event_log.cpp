@@ -43,11 +43,13 @@ struct Rule {
     Category category;
 };
 
-// COM2へ出るログのうち、発話本文・接続情報・APIキーを持たない固定書式だけを記録する。
+// 固定書式だけを記録する。通常会話の本文・接続情報・APIキーは収集しない。
+// 天気発話だけは独立イベントの定型文と生成された字幕を記録する。
 constexpr Rule kRules[] = {
     {"State: %s -> %s", Group::Events, Category::Conversation},
     {"Wake word detected:", Group::Events, Category::Conversation},
     {"[SPEECH] kind=", Group::Events, Category::Speech},
+    {"[WEATHER_CHANGE] phase=", Group::Events, Category::Speech},
     {"[WAKE_REPLY] phase=", Group::Events, Category::Speech},
     {"[SPEECH] wake_groggy=", Group::Events, Category::Speech},
     {"[THEATRE] ", Group::Events, Category::Theatre},

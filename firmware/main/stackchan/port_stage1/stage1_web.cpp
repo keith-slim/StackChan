@@ -970,7 +970,7 @@ const logScroll=document.getElementById('logScroll');
 const logStatus=document.getElementById('logStatus'),logStorage=document.getElementById('logStorage');
 const logDownload=document.getElementById('logDownload');
 const logGroups=[...logPage.querySelectorAll('[data-log-group]')];
-const speechNames={monologue:'自動発話',sleep_talk:'寝言',snore:'いびき',startup:'起動時の案内',test:'読み上げテスト',
+const speechNames={conversation:'会話',weather_change:'天気変化',monologue:'自動発話',sleep_talk:'寝言',snore:'いびき',startup:'起動時の案内',test:'読み上げテスト',
  morning:'起床時の挨拶',bedtime:'就寝時の挨拶',wake_word:'ウェイク時の挨拶',wake_reply:'呼びかけへの返事',touch:'操作時の発話',timer:'タイマー',
  dream_remark:'夢の話',conversation_remark:'さっきの話のひと言',drowsy_reply:'昼寝前の発話',
  interrupt_reply:'割り込み時の発話',low_battery:'電池残量の案内'};
@@ -991,7 +991,7 @@ function logGroupRow(event,label='',kind=''){
 function groupNormalLogs(events){
  const groups=[],finishedSpeech=new Map();
  let active=null,theatre=null,scheduled=null,boot=null,tail=null,nap=null,napSchedule=null,gazeConversation=null;
- let replyCache=null,wakeReplyLocal=false;
+ let replyCache=null,wakePrelude=false,pendingWake=null;
  const push=(event,label,kind)=>{const group=logGroupRow(event,label,kind);groups.push(group);return group;};
  const merge=(from,into)=>{into.events.unshift(...from.events);from.merged=true;};
  const closeAt=(group,eventTime)=>{group.closedAt=eventTime;tail=group;};
@@ -1011,6 +1011,9 @@ function groupNormalLogs(events){
    if(nap){nap.result='終了記録なし';nap=null;}
    if(napSchedule){napSchedule.result='再起動';napSchedule=null;}
    gazeConversation=null;
+   if(pendingWake){pendingWake.result='再起動';pendingWake=null;}
+   wakePrelude=false;
+   if(replyCache){replyCache.result='再起動';replyCache=null;}
    finish('終了',event.uptime_ms);
    boot=active=push(event,'起動','boot');
    continue;
@@ -1079,6 +1082,15 @@ function groupNormalLogs(events){
    }
    continue;
   }
+  if(text.startsWith('[WEATHER_CHANGE] phase=')){
+   const owner=active?.kind==='weather_change'?active:finishedSpeech.get('weather_change');
+   if(owner&&(owner===active||follows(event,owner)))owner.events.push(event);
+   else{
+    const partial=push(event,'天気変化（表示分）','weather_change');
+    partial.result='発話要求';closeAt(partial,event.uptime_ms);
+   }
+   continue;
+  }
   const speech=text.match(/^\[SPEECH\] kind=(\w+) phase=(\w+)/);
   if(speech){
    const [,kind,phase]=speech;
@@ -1092,18 +1104,27 @@ function groupNormalLogs(events){
     if(kind==='monologue'&&!manual&&scheduled){merge(scheduled,skipped);scheduled=null;}
     continue;
    }
-   if(kind==='wake_reply'){
-    if(active?.kind!=='conversation'){
-     finish('終了',event.uptime_ms);active=push(event,'会話（表示分）','conversation');
-    }else active.events.push(event);
-    if(phase==='queued')wakeReplyLocal=true;
-    continue;
-   }
-   if(active?.kind==='conversation'&&(kind==='wake_word'||kind==='interrupt_reply')){
-    active.events.push(event);continue;
+   if(kind==='wake_reply'||kind==='wake_word'||kind==='interrupt_reply'){
+    if(pendingWake){
+     if(phase==='interrupt_sleep_sound'&&active&&active.kind!=='conversation'){
+      pendingWake.events.push(event);continue;
+     }
+     finish('中断',event.uptime_ms);active=pendingWake;pendingWake=null;
+    }
+    if(active?.kind==='conversation'||kind==='wake_reply'){
+     if(active?.kind!=='conversation'){
+      finish('終了',event.uptime_ms);active=push(event,'会話（表示分）','conversation');
+     }else active.events.push(event);
+     if(phase==='queued'||phase==='queued_before_listening'||phase==='queued_after_interruption'||
+        phase==='interrupt_sleep_sound')wakePrelude=true;
+     // A standalone greeting ends at IDLE; that is not the end of the
+     // conversation. Keep the whole wake-to-listen handoff in this group.
+     if(phase==='handoff_to_listening'||(kind==='wake_reply'&&phase==='canceled_state_changed'))wakePrelude=false;
+     continue;
+    }
    }
    const previous=finishedSpeech.get(kind);
-   if(phase==='server_stream_completed'&&active?.kind!==kind&&follows(event,previous)){
+   if(active?.kind!==kind&&phase!=='queued'&&phase!=='scheduled'&&follows(event,previous)){
     previous.events.push(event);continue;
    }
    if(active?.kind!==kind||(phase==='queued'&&(active.queued||active.result))){
@@ -1121,15 +1142,25 @@ function groupNormalLogs(events){
   }
   if(text.startsWith('Wake word detected:')){
    if(active?.kind==='conversation')active.events.push(event);
-   else{finish(active?.kind==='boot'?'完了':'中断',event.uptime_ms);active=push(event,'会話','conversation');}
+   else if(pendingWake)pendingWake.events.push(event);
+   else if(active&&active.kind!=='boot'&&!active.result){
+    // A wake word interrupts standalone speech. Finish that speech's own
+    // record before attaching the next greeting/connection to the conversation.
+    pendingWake=push(event,'会話','conversation');
+   }else{
+    finish(active?.kind==='boot'?'完了':'中断',event.uptime_ms);
+    active=push(event,'会話','conversation');
+   }
    continue;
   }
   const transition=text.match(/^State: (\w+) -> (\w+)/);
   if(transition){
    const [,from,to]=transition;
-   if(wakeReplyLocal&&active?.kind==='conversation'){
+   if(pendingWake&&from==='idle'&&liveStates.has(to)){
+    finish('中断',event.uptime_ms);active=pendingWake;pendingWake=null;
+   }
+   if(wakePrelude&&active?.kind==='conversation'){
     active.events.push(event);
-    if(to==='idle')wakeReplyLocal=false;
     continue;
    }
    if(!active&&liveStates.has(to)&&(from==='idle'||liveStates.has(from))){
@@ -1140,7 +1171,10 @@ function groupNormalLogs(events){
    else continue;
    if(!active)continue;
    if(active.kind==='conversation'&&to==='speaking')++active.turns;
-   if(to==='idle'||to==='wifi_configuring')finish(active.kind==='boot'?'完了':'終了',event.uptime_ms);
+   if(to==='idle'||to==='wifi_configuring'){
+    finish(active.kind==='boot'?'完了':'終了',event.uptime_ms);
+    wakePrelude=false;
+   }
    continue;
   }
   if(sessionCategories.has(event.category)){
@@ -1151,7 +1185,21 @@ function groupNormalLogs(events){
    push(event);
   }
  }
+ if(pendingWake&&pendingWake.events.length)pendingWake.result='会話開始待ち';
  return groups.filter(group=>!group.merged);
+}
+// Keep the full chronological records in SD and the API. In the browser,
+// routine transport/PCM internals are a second level of detail, not separate
+// events or a wall of repeated progress lines. Failures remain directly visible.
+function normalLogDiagnostic(entry){
+ const message=entry.message;
+ if(/^\[TTS_(?:PCM_)?DIAG\]/.test(message))
+  return /\bphase=(?:completed|playback_drained|tts_stop)\b/.test(message)&&
+   !/\b(?:drop|outside|fail|stale)=[1-9]\d*/.test(message);
+ if(/^\[SPEECH\] kind=\w+ phase=(?:sent|tts_start|tts_stop|server_stream_completed)\b/.test(message))return true;
+ if(/^\[SPEECH\] kind=\w+ phase=requested trigger=automatic transport=ws12800$/.test(message))return true;
+ if(/^WebSocket handshake done,|^Websocket disconnected \(requested\)/.test(message))return true;
+ return false;
 }
 function groupServoLogs(events){
  const groups=[];
@@ -1263,7 +1311,9 @@ function renderLogEntries(events,group){
    details.dataset.key=row.dataset.key;details.open=open.get(details.dataset.key)??!item.result;
    const next=first.message.match(/phase=scheduled delay_minutes=(\d+)/)?.[1];
    const dream=item.kind==='sleep_talk'&&item.events.map(entry=>entry.message.match(/\bdream=([^ ]+)/)?.[1]).find(Boolean);
-   const parentText=next?'次回は'+next+'分後':dream?'夢：'+dream:first.category==='起動'?first.message:'';
+   const weatherText=item.kind==='weather_change'&&item.events.map(entry=>
+    entry.message.match(/^\[WEATHER_CHANGE\] phase=requested transport=monologue text=(.*)$/)?.[1]).find(Boolean);
+   const parentText=next?'次回は'+next+'分後':dream?'夢：'+dream:weatherText|| (first.category==='起動'?first.message:'');
    if(parentText){
     const parent=document.createElement('div');parent.className='log-parent';parent.textContent=parentText;content.append(parent);
    }
@@ -1275,6 +1325,19 @@ function renderLogEntries(events,group){
      const heading=document.createElement('div');heading.className='log-phase';
      heading.textContent=trackingNames[section.phase]+'　'+logTime(section.events[0]);details.append(heading);
      for(const entry of section.events)details.append(logDetail(entry));
+    }
+   }else if(group==='events'){
+    const diagnostics=[];
+    for(const entry of item.events){
+     if(normalLogDiagnostic(entry))diagnostics.push(entry);
+     else details.append(logDetail(entry));
+    }
+    if(diagnostics.length){
+     const debug=document.createElement('details'),heading=document.createElement('summary');
+     heading.textContent='接続・音声の詳細（'+diagnostics.length+'件）';
+     debug.append(heading);
+     for(const entry of diagnostics)debug.append(logDetail(entry));
+     details.append(debug);
     }
    }else for(const entry of item.events)details.append(logDetail(entry));
    content.append(details);

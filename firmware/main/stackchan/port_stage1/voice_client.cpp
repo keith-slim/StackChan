@@ -81,6 +81,7 @@ bool Request(const Settings& config, const char* kind, const char* text, bool ma
                             std::strcmp(kind, "sleep_talk") == 0 ||
                             std::strcmp(kind, "dream_remark") == 0 ||
                             std::strcmp(kind, "monologue") == 0 ||
+                            std::strcmp(kind, "weather_change") == 0 ||
                             std::strcmp(kind, "conversation_remark") == 0 ||
                             std::strcmp(kind, "drowsy_reply") == 0 ||
                             std::strcmp(kind, "timer") == 0;
@@ -89,8 +90,11 @@ bool Request(const Settings& config, const char* kind, const char* text, bool ma
         return false;
     }
     const bool queued = Application::GetInstance().RequestAnnouncement(kind, text, manual);
-    ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s trigger=%s transport=ws12800",
-             kind, queued ? "requested" : "busy_or_unavailable", manual ? "manual" : "automatic");
+    // A weather event has its own accepted phrase log at the caller.
+    // Busy retries are not utterances; avoid filling the log with them.
+    if (std::strcmp(kind, "weather_change") != 0)
+        ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s trigger=%s transport=ws12800",
+                 kind, queued ? "requested" : "busy_or_unavailable", manual ? "manual" : "automatic");
     return queued;
 }
 void Reset() {

@@ -1888,9 +1888,9 @@ void Update(StackChan& sc) {
         weather_changes.Observe(environment::ReadAppearance(), time_us, active);
         if (!available || !weather_changes.Ready(time_us)) return false;
         const auto* config = voice::Current();
-        // The existing monologue transport already honors quiet-mode and
-        // playback exclusion in both Stage1 and Xiaozhi.
-        if (!config || !voice::Request(*config, "monologue", weather_changes.Text()))
+        // Distinct local log identity; Xiaozhi sends the unchanged
+        // monologue request over the existing transport.
+        if (!config || !voice::Request(*config, "weather_change", weather_changes.Text()))
             return false;
         weather_changes.Accepted(time_us);
         ESP_LOGI(LOG_TAG, "[WEATHER_CHANGE] phase=requested transport=monologue text=%s",
