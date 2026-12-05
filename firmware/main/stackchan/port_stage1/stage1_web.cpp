@@ -436,12 +436,18 @@ rgbActions.addEventListener('click',async e=>{
 const voiceForm=document.getElementById('voiceSettings'),v=voiceForm.elements;
  const voiceStatus=document.getElementById('voiceStatus'),voiceFields=['morning','bedtime','touch','wake_word','wake_reply','timer','snore','sleep_talk_prompt','snore_min','snore_max','talk_min','talk_max','monologue_enabled','monologue_prompt','monologue_min','monologue_max','mouth_percent'];
 const wakeReplyStatus=document.getElementById('wakeReplyStatus');
-const wakeReplyLabels={disabled:'返事なし',waiting:'音源作成待ち（待機状態になり次第開始）',preparing:'音源作成・準備中…',ready:'音源準備完了（再生可能）',failed:'音源作成失敗（再保存してください）',canceled:'音源作成中断（再保存してください）'};
+const wakeReplyLabels={disabled:'返事なし',waiting:'音源作成待ち（開始要求受付済み）',
+ waiting_power:'音源作成待ち（低電力保護中）',waiting_startup:'音源作成待ち（起動処理中）',
+ waiting_network:'音源作成待ち（ネットワーク・通信準備）',waiting_conversation:'音源作成待ち（会話・発話の終了待ち）',
+ waiting_mode:'音源作成待ち（現在の動作状態）',waiting_error:'音源作成待ち（前回の通信エラー）',
+ waiting_audio:'音源作成待ち（音声再生の終了待ち）',waiting_transport:'音源作成待ち（通信接続の終了待ち）',
+ waiting_storage:'音源作成待ち（SD処理の終了待ち）',preparing:'音源作成・準備中…',
+ ready:'音源準備完了（再生可能）',failed:'音源作成失敗（再保存してください）',canceled:'音源作成中断（再保存してください）'};
 let wakeReplyPoll=0;
 function showWakeReplyStatus(state){
  const revision=++wakeReplyPoll;
  wakeReplyStatus.textContent=wakeReplyLabels[state]||'音源状態不明';
- if(state!=='waiting'&&state!=='preparing')return;
+ if(state!=='preparing'&&!(typeof state==='string'&&state.startsWith('waiting')))return;
  const poll=async()=>{
   if(revision!==wakeReplyPoll)return;
   if(document.hidden){setTimeout(poll,2000);return;}
@@ -1165,11 +1171,17 @@ function groupNormalLogs(events){
      }else active.events.push(event);
      if(phase==='queued'||phase==='queued_before_listening'||phase==='queued_after_interruption'||
         phase==='interrupt_sleep_sound')wakePrelude=true;
-     // A standalone greeting ends at IDLE; that is not the end of the
-     // conversation. Keep the whole wake-to-listen handoff in this group.
-     if(phase==='handoff_to_listening'||(kind==='wake_reply'&&phase==='canceled_state_changed'))wakePrelude=false;
+     // Local wake reply is a conversation prelude, not a response turn.
+     // Older firmware's IDLE handoff is still supported in saved logs.
+     if(phase==='handoff_to_listening'||(kind==='wake_reply'&&(phase.startsWith('canceled')||phase==='timeout')))wakePrelude=false;
+     if(kind==='wake_reply'&&phase==='playback_completed')active.wakeReplyPlayed=true;
      continue;
     }
+   }
+   if(kind==='conversation'&&phase==='wake_connected'){
+    if(active?.kind==='conversation')active.events.push(event);
+    else if(pendingWake)pendingWake.events.push(event);
+    continue;
    }
    const previous=finishedSpeech.get(kind);
    if(active?.kind!==kind&&phase!=='queued'&&phase!=='scheduled'&&follows(event,previous)){
@@ -1366,7 +1378,7 @@ function renderLogEntries(events,group){
    if(parentText){
     const parent=document.createElement('div');parent.className='log-parent';parent.textContent=parentText;content.append(parent);
    }
-   summary.textContent=[next?'独り言':item.label,item.turns?item.turns+'ターン':'',
+   summary.textContent=[next?'独り言':item.label,item.wakeReplyPlayed?'返事あり':'',item.turns?item.turns+'ターン':'',
     item.result||'進行中',(item.events.length+(item.cacheGroups||[]).reduce((n,g)=>n+g.events.length,0))+'件'].filter(Boolean).join(' ／ ');
    details.append(summary);
    if(item.sections){
@@ -1377,10 +1389,12 @@ function renderLogEntries(events,group){
     }
    }else if(group==='events'){
     for(const cache of item.cacheGroups||[]){
-     const heading=document.createElement('div');heading.className='log-phase';
-     heading.textContent='呼びかけ返事キャッシュ ／ '+(cache.result||'進行中');
-     details.append(heading);
-     for(const entry of cache.events)details.append(logDetail(entry));
+     const preparation=document.createElement('details');
+     const label=document.createElement('summary');
+     label.textContent='音源準備 ／ '+(cache.result||'進行中');
+     preparation.append(label);
+     for(const entry of cache.events)preparation.append(logDetail(entry));
+     details.append(preparation);
     }
     const diagnostics=[];
     for(const entry of item.events){

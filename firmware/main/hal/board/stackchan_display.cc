@@ -44,7 +44,7 @@ static std::atomic_bool _is_xiaozhi_idle{false};
 stackchan::idle_lifecycle::State CurrentIdleState(bool device_idle, bool explicit_sleep)
 {
     return {device_idle,
-            Application::GetInstance().IsAnnouncementActive(),
+            Application::GetInstance().IsStandaloneSpeechActive(),
             stackchan::stage1::IsAutonomousSceneActive(),
             stackchan::stage1::IsConversationFaceActive(),
             stackchan::stage1::IsWakeSequenceActive(),
@@ -1244,7 +1244,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     // of the existing audio connection/microphone processing.
     const bool may_be_word = strcmp(status, Lang::Strings::CONNECTING) == 0 ||
                              strcmp(status, Lang::Strings::LISTENING) == 0;
-    const bool standalone_speech = Application::GetInstance().IsAnnouncementActive();
+    const bool standalone_speech = Application::GetInstance().IsStandaloneSpeechActive();
     // The initial smile belongs only to the pre-response wake conversation.
     // Do not let a late camera result replace speech, errors or standby.
     if (!may_be_word || standalone_speech) {

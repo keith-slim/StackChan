@@ -279,7 +279,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         auto& app = Application::GetInstance();
         const bool wake_handoff = app.IsWakeWordHandoffPending();
         const auto state = app.GetDeviceState();
-        const bool conversation_active = !app.IsAnnouncementActive() &&
+        const bool conversation_active = !app.IsStandaloneSpeechActive() &&
             (state == kDeviceStateConnecting || state == kDeviceStateListening ||
              state == kDeviceStateSpeaking || state == kDeviceStateNotifying);
         conversation_seen = conversation_seen || conversation_active;

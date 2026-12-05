@@ -1500,6 +1500,13 @@ extern "C" bool stackchan_wake_reply_prepare_allowed() {
         !quiet_mode::Active() && !low_battery::Active() &&
         !wake_sequence_active.load() && !wake_intents.load();
 }
+extern "C" bool stackchan_wake_reply_manual_prepare_allowed() {
+    // Explicit web saves do not emit sound: allow quiet and theatre modes.
+    // Keep the existing sleep/wake and low-battery exclusion.
+    return enabled.load() && idle.load() && wake_reply_play_allowed.load() &&
+        !low_battery::Active() && !sleep_wake_eligible.load() &&
+        !wake_sequence_active.load() && !wake_intents.load();
+}
 extern "C" bool stackchan_wake_reply_play_allowed() {
     return enabled.load() && wake_reply_play_allowed.load() && !low_battery::Active() &&
         !sleep_wake_eligible.load() && !wake_sequence_active.load() && !wake_intents.load();
