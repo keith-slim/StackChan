@@ -76,7 +76,7 @@ bool Init() {
 }
 void Stop() { if(current){current->~Settings();heap_caps_free(current);current=nullptr;} }
 const Settings* Current() {return current;}
-bool Save(const Settings& s) {
+bool Save(const Settings& s, bool explicit_wake_reply_save) {
     if(!current||!Valid(s))return false;
     nvs_handle_t h;
     if(nvs_open(NS,NVS_READWRITE,&h)!=ESP_OK)return false;
@@ -101,7 +101,7 @@ bool Save(const Settings& s) {
     nvs_close(h);
     if(err==ESP_OK) {
         *current=s;
-        Application::GetInstance().ConfigureWakeReply(s.wake_reply);
+        Application::GetInstance().ConfigureWakeReply(s.wake_reply, explicit_wake_reply_save);
         speech_mouth::SetPercent(s.mouth_percent);
         stackchan_nvs_commit_observer();
     }

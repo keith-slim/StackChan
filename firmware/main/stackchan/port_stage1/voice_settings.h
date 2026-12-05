@@ -24,7 +24,7 @@ struct Settings {
 bool Init();   // Lazily allocate persistent settings in SPIRAM.
 void Stop();   // Not safe while async voice task is running.
 const Settings* Current(); // Caller holds Stage-1 LVGL lock.
-bool Save(const Settings& value); // Persist atomically before applying.
+bool Save(const Settings& value, bool explicit_wake_reply_save = false); // Persist atomically before applying.
 bool SaveMouthPercent(uint8_t value); // Slider-only NVS update.
 bool Valid(const Settings& value);
 }

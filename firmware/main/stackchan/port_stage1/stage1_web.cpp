@@ -133,7 +133,7 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <small>音声は既存の会話サーバーと接続設定を共有します。別の発話用サーバー・ポート設定は不要です。</small></section>
 <section class="card"><h2>呼びかけへの返事</h2>
 <label>通常のウェイクワード受信時<textarea name="wake_reply" rows="2"></textarea></label>
-<small>最大128バイト。空欄は返事なし。保存後の空き時間に音声を一度生成してSDへ保存します。以後は保存済み音声を再生してから通常会話を開始します。生成・読込失敗時や生成中は返事を省略して会話を優先します。未生成の場合は設定の再保存または再起動で再準備します。昼寝からの起床文言とは別設定です。</small></section>
+<small>最大128バイト。空欄は返事なし。文言を変更して音声設定を保存すると音源を作成します。会話中などは終了まで保留し、作成完了後すぐに使用できます。SDへの保存は空き時間に行います。作成失敗・中断時は設定を再保存してください。</small><p id="wakeReplyStatus" class="status" role="status">音源状態を確認中…</p></section>
 <section class="card"><h2>朝・夜の文言</h2><div class="fields">
 <label>朝の定時起床<textarea name="morning" rows="2"></textarea></label>
 <label>夜の就寝案内<textarea name="bedtime" rows="2"></textarea></label>
@@ -435,6 +435,29 @@ rgbActions.addEventListener('click',async e=>{
 });
 const voiceForm=document.getElementById('voiceSettings'),v=voiceForm.elements;
  const voiceStatus=document.getElementById('voiceStatus'),voiceFields=['morning','bedtime','touch','wake_word','wake_reply','timer','snore','sleep_talk_prompt','snore_min','snore_max','talk_min','talk_max','monologue_enabled','monologue_prompt','monologue_min','monologue_max','mouth_percent'];
+const wakeReplyStatus=document.getElementById('wakeReplyStatus');
+const wakeReplyLabels={disabled:'返事なし',waiting:'音源作成待ち（待機状態になり次第開始）',preparing:'音源作成・準備中…',ready:'音源準備完了（再生可能）',failed:'音源作成失敗（再保存してください）',canceled:'音源作成中断（再保存してください）'};
+let wakeReplyPoll=0;
+function showWakeReplyStatus(state){
+ const revision=++wakeReplyPoll;
+ wakeReplyStatus.textContent=wakeReplyLabels[state]||'音源状態不明';
+ if(state!=='waiting'&&state!=='preparing')return;
+ const poll=async()=>{
+  if(revision!==wakeReplyPoll)return;
+  if(document.hidden){setTimeout(poll,2000);return;}
+  try{
+   const r=await fetch('/api/stage1/voice?wake_reply_status=1',{cache:'no-store'});
+   if(!r.ok)throw Error('HTTP '+r.status);
+   const data=await r.json();
+   if(revision===wakeReplyPoll)showWakeReplyStatus(data.wake_reply_status);
+  }catch(e){
+   if(revision!==wakeReplyPoll)return;
+   wakeReplyStatus.textContent='音源状態の取得失敗（再確認中）';
+   setTimeout(poll,2000);
+  }
+ };
+ setTimeout(poll,1000);
+}
 async function loadVoice(){
  try{
   const r=await fetch('/api/stage1/voice',{cache:'no-store'});
@@ -444,6 +467,7 @@ async function loadVoice(){
    }
   document.getElementById('mouthValue').textContent=v.mouth_percent.value+'%';
   voiceStatus.textContent='読み込み完了';
+  showWakeReplyStatus(data.wake_reply_status);
  }catch(e){voiceStatus.textContent='読み込み失敗: '+e.message;}
 }
 // Commit on completed slider changes, not on every input tick.
@@ -477,13 +501,22 @@ voiceForm.addEventListener('submit',async e=>{
  }
   const data={};for(const field of voiceFields)data[field]=field==='monologue_enabled'?v[field].checked:
    ['snore_min','snore_max','talk_min','talk_max','monologue_min','monologue_max','mouth_percent'].includes(field)?Number(v[field].value):v[field].value;
+ const submit=voiceForm.querySelector('button[type="submit"]');
+ submit.disabled=true;
+ ++wakeReplyPoll;
  voiceStatus.textContent='保存中…';
+ wakeReplyStatus.textContent='設定保存中…';
  try{
   const r=await fetch('/api/stage1/voice',{method:'POST',
    headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
   if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());
-  voiceStatus.textContent='保存して反映しました';
- }catch(error){voiceStatus.textContent='保存失敗: '+error.message;}
+  const result=await r.json();
+  voiceStatus.textContent='設定を保存しました';
+  showWakeReplyStatus(result.wake_reply_status);
+ }catch(error){
+  voiceStatus.textContent='保存失敗: '+error.message;
+  wakeReplyStatus.textContent='音源状態未確認（設定を再保存してください）';
+ }finally{submit.disabled=false;}
 });
 const testSpeech=document.getElementById('testSpeech');
 testSpeech.addEventListener('click',async()=>{
@@ -1678,6 +1711,16 @@ esp_err_t WriteEnvironment(httpd_req_t* req) {
 // scheduler request. Temporary objects live in PSRAM to protect internal RAM.
 bool Uint(const cJSON* root, const char* key, int min, int max, int step, int& value);
 esp_err_t ReadVoice(httpd_req_t* req) {
+    char query[40]{};
+    if (httpd_req_get_url_query_len(req) &&
+        httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        std::strcmp(query, "wake_reply_status=1") == 0) {
+        char response[80]{};
+        std::snprintf(response, sizeof(response), "{\"wake_reply_status\":\"%s\"}",
+                      Application::GetInstance().WakeReplyStatus());
+        Reply(req, "200 OK", response);
+        return ESP_OK;
+    }
     cJSON* json = cJSON_CreateObject();
     if (!json) { Reply(req, "503 Service Unavailable", "{\"error\":\"low memory\"}"); return ESP_OK; }
     {
@@ -1689,6 +1732,7 @@ esp_err_t ReadVoice(httpd_req_t* req) {
             cJSON_AddStringToObject(json, "touch", c->touch);
             cJSON_AddStringToObject(json, "wake_word", c->wake_word);
             cJSON_AddStringToObject(json, "wake_reply", c->wake_reply);
+            cJSON_AddStringToObject(json, "wake_reply_status", Application::GetInstance().WakeReplyStatus());
             cJSON_AddStringToObject(json, "timer", c->timer);
             cJSON_AddStringToObject(json, "snore", c->snore);
             cJSON_AddStringToObject(json, "sleep_talk_prompt", c->sleep_talk_prompt);
@@ -1796,13 +1840,16 @@ esp_err_t WriteVoice(httpd_req_t* req) {
         if (!wake_reply && voice::Current())
             std::memcpy(draft->wake_reply, voice::Current()->wake_reply, sizeof(draft->wake_reply));
         draft->mouth_percent=static_cast<uint8_t>(mouth_percent);
-        if (voice::Valid(*draft)) saved=voice::Save(*draft);
+        if (voice::Valid(*draft)) saved=voice::Save(*draft, wake_reply != nullptr);
     }
     cJSON_Delete(root);
     heap_caps_free(memory);
+    char response[96]{};
+    std::snprintf(response, sizeof(response), "{\"ok\":true,\"wake_reply_status\":\"%s\"}",
+                  Application::GetInstance().WakeReplyStatus());
     Reply(req, !valid?"400 Bad Request":!saved?"500 Internal Server Error":"200 OK",
         !valid?"{\"error\":\"invalid voice settings\"}":
-        !saved?"{\"error\":\"NVS save failed\"}":"{\"ok\":true}");
+        !saved?"{\"error\":\"NVS save failed\"}":response);
     return ESP_OK;
 }
 bool Uint(const cJSON* root, const char* key, int min, int max, int step, int& value) {
