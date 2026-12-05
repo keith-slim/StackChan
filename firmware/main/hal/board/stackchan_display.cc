@@ -41,6 +41,14 @@ namespace {
 // Read by the StackChan update task and written under the display lock.
 static std::atomic_bool _is_xiaozhi_idle{false};
 
+// The cached wake reply is local PCM in the opening conversation, not
+// the first model response. Preserve the wake-face arm until listening.
+bool IsLocalWakeReply()
+{
+    auto& app = Application::GetInstance();
+    return app.IsAnnouncementActive() && !app.IsStandaloneSpeechActive();
+}
+
 stackchan::idle_lifecycle::State CurrentIdleState(bool device_idle, bool explicit_sleep)
 {
     return {device_idle,
@@ -573,6 +581,11 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
         return true;
     }
 
+    // A local wake reply has no model emotion. Its neutral UI updates
+    // must not consume the face-discovery greeting before listening.
+    if (IsLocalWakeReply() && strcmp(emotion, "neutral") == 0)
+        return true;
+
     // CONNECTING/LISTENING each emit a normal neutral UI callback.
     // Consume only that callback; subsequent LLM emotions (even neutral)
     // end the temporary greeting before the normal speech emotion is saved.
@@ -909,7 +922,9 @@ void StackChanAvatarDisplay::SetChatMessage(
 
     } else if (strcmp(role, "assistant") == 0) {
         if (content[0] == '\0') return;
-        EndWakeFaceSmile();
+        // The cached reply subtitle is part of the wake prelude, not a
+        // model answer that ends the face-discovery greeting.
+        if (!IsLocalWakeReply()) EndWakeFaceSmile();
 
         // The existing protocol can stream TTS sentence text without an
         // llm.emotion packet. Match S3's conservative speech heuristics,
@@ -1245,12 +1260,13 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     const bool may_be_word = strcmp(status, Lang::Strings::CONNECTING) == 0 ||
                              strcmp(status, Lang::Strings::LISTENING) == 0;
     const bool standalone_speech = Application::GetInstance().IsStandaloneSpeechActive();
-    // The initial smile belongs only to the pre-response wake conversation.
-    // Do not let a late camera result replace speech, errors or standby.
-    if (!may_be_word || standalone_speech) {
-        EndWakeFaceSmile();
-    } else {
+    // Keep the original wake-face arm during local reply playback and
+    // through connecting/listening. End it for normal speech or standby.
+    const bool local_reply = strcmp(status, Lang::Strings::SPEAKING) == 0 && IsLocalWakeReply();
+    if (may_be_word && !standalone_speech) {
         wake_face_waiting_neutral_ = wake_face_armed_.load();
+    } else if (!local_reply) {
+        EndWakeFaceSmile();
     }
     const bool wake_handoff = may_be_word && !standalone_speech &&
                               stackchan::stage1::RequestWakeWord();
