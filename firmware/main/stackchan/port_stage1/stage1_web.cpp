@@ -992,6 +992,13 @@ function groupNormalLogs(events){
  const groups=[],finishedSpeech=new Map();
  let active=null,theatre=null,scheduled=null,boot=null,tail=null,nap=null,napSchedule=null,gazeConversation=null;
  let replyCache=null,wakePrelude=false,pendingWake=null;
+ let pendingReplyCaches=[];
+ const attachReplyCaches=group=>{
+  if(!group||!pendingReplyCaches.length)return;
+  (group.cacheGroups??=[]).push(...pendingReplyCaches);
+  for(const cache of pendingReplyCaches)cache.merged=true;
+  pendingReplyCaches=[];
+ };
  const push=(event,label,kind)=>{const group=logGroupRow(event,label,kind);groups.push(group);return group;};
  const merge=(from,into)=>{into.events.unshift(...from.events);from.merged=true;};
  const closeAt=(group,eventTime)=>{group.closedAt=eventTime;tail=group;};
@@ -1014,6 +1021,7 @@ function groupNormalLogs(events){
    if(pendingWake){pendingWake.result='再起動';pendingWake=null;}
    wakePrelude=false;
    if(replyCache){replyCache.result='再起動';replyCache=null;}
+   pendingReplyCaches=[];
    finish('終了',event.uptime_ms);
    boot=active=push(event,'起動','boot');
    continue;
@@ -1074,11 +1082,18 @@ function groupNormalLogs(events){
   }
   const cachePhase=text.match(/^\[WAKE_REPLY\] phase=(\w+)/)?.[1];
   if(cachePhase){
-   if(cachePhase==='started'||!replyCache)replyCache=push(event,'呼びかけ返事キャッシュ','wake_reply_cache');
-   else replyCache.events.push(event);
-   if(cachePhase!=='started'){
-    replyCache.result=({saved:'保存完了',loaded:'読込完了',canceled:'中断',failed:'失敗'})[cachePhase]||cachePhase;
-    closeAt(replyCache,event.uptime_ms);replyCache=null;
+   const begin=cachePhase==='started'||cachePhase==='save_started';
+   if(begin||!replyCache){
+    if(replyCache)replyCache.result='終了記録なし';
+    replyCache=push(event,'呼びかけ返事キャッシュ','wake_reply_cache');
+    pendingReplyCaches.push(replyCache);
+   }else replyCache.events.push(event);
+   if(!begin){
+    replyCache.result=({generated:'PSRAM生成完了・SD保存待ち',saved:'SD保存完了',loaded:'読込完了',
+     canceled:'生成中断',failed:'生成失敗',save_failed:'SD保存失敗・音源保持',save_deferred:'SD保存保留'})[cachePhase]||cachePhase;
+    if(text.includes(' superseded=1'))replyCache.result+='（旧設定）';
+    replyCache.closedAt=event.uptime_ms;
+    replyCache=null;
    }
    continue;
   }
@@ -1151,6 +1166,7 @@ function groupNormalLogs(events){
     finish(active?.kind==='boot'?'完了':'中断',event.uptime_ms);
     active=push(event,'会話','conversation');
    }
+   attachReplyCaches(pendingWake||active);
    continue;
   }
   const transition=text.match(/^State: (\w+) -> (\w+)/);
@@ -1318,7 +1334,7 @@ function renderLogEntries(events,group){
     const parent=document.createElement('div');parent.className='log-parent';parent.textContent=parentText;content.append(parent);
    }
    summary.textContent=[next?'独り言':item.label,item.turns?item.turns+'ターン':'',
-    item.result||'進行中',item.events.length+'件'].filter(Boolean).join(' ／ ');
+    item.result||'進行中',(item.events.length+(item.cacheGroups||[]).reduce((n,g)=>n+g.events.length,0))+'件'].filter(Boolean).join(' ／ ');
    details.append(summary);
    if(item.sections){
     for(const section of item.sections){
@@ -1327,6 +1343,12 @@ function renderLogEntries(events,group){
      for(const entry of section.events)details.append(logDetail(entry));
     }
    }else if(group==='events'){
+    for(const cache of item.cacheGroups||[]){
+     const heading=document.createElement('div');heading.className='log-phase';
+     heading.textContent='呼びかけ返事キャッシュ ／ '+(cache.result||'進行中');
+     details.append(heading);
+     for(const entry of cache.events)details.append(logDetail(entry));
+    }
     const diagnostics=[];
     for(const entry of item.events){
      if(normalLogDiagnostic(entry))diagnostics.push(entry);

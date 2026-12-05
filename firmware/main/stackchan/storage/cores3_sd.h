@@ -16,7 +16,8 @@ struct Config {
 };
 void Configure(const Config& config);
 // Run one local file operation while the shared bus is mounted.
-bool WithMountedCard(bool (*operation)(const char* root, void*), void* context);
+// Deferred background writes can decline a busy storage/display lock.
+bool WithMountedCard(bool (*operation)(const char* root, void*), void* context, bool try_only = false);
 // Execute the final PMIC command only when no SD transaction owns the bus.
 bool TryWhenIdle(bool (*callback)(void*), void* context);
 // Relative paths only; no absolute paths, traversal, or arbitrary mounts.

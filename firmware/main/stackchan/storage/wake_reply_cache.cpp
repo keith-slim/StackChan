@@ -142,5 +142,5 @@ extern "C" bool stackchan_wake_reply_save(const char* text, const Pcm& pcm) {
     return stackchan::sd::WithMountedCard([](const char* root, void* context) {
         const auto& j = *static_cast<const Job*>(context);
         return Save(root, j.text, *j.pcm);
-    }, &job);
+    }, &job, true);
 }

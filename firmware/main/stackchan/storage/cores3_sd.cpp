@@ -95,7 +95,10 @@ bool verified_write(const std::string& path, const std::string& data) {
 // file transaction, including FAT metadata writes and unmount.
 class Access {
 public:
-    Access() : guard_(storage_mutex) {
+    explicit Access(bool try_only = false) : guard_(storage_mutex, std::defer_lock) {
+        if (try_only) {
+            if (!guard_.try_lock()) return;
+        } else guard_.lock();
         if (stackchan::low_battery::Active()) return;
         log_sd_memory("before_sd_access");
         if (!config.display_io || !config.set_power) return;
@@ -104,7 +107,7 @@ public:
             if (!camera_guard_.owns_lock()) return; // Do not interrupt an active capture.
         }
         // No new LVGL flush can be submitted while this lock is held.
-        if (!lvgl_port_lock(5000)) return;
+        if (!lvgl_port_lock(try_only ? 20 : 5000)) return;
         display_locked_ = true;
         // The SPI LCD implementation drains all queued DMA transfers when
         // tx_param(-1, nullptr, 0) is called (no command is emitted).
@@ -364,8 +367,8 @@ void Configure(const Config& next) {
     config = next;
 }
 
-bool WithMountedCard(bool (*operation)(const char*, void*), void* context) {
-    Access access;
+bool WithMountedCard(bool (*operation)(const char*, void*), void* context, bool try_only) {
+    Access access(try_only);
     if (!access.ready()) return false;
     const bool success = operation(kMount, context);
     return access.Close() && success;
