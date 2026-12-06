@@ -57,6 +57,7 @@ private:
             }
             return new_idle_expression || now - idle_non_neutral_since_ >= 15000;
         }
+        bool WakeFaceActive() const { return wake_face_active_; }
         void ArmWakeFace() { wake_face_armed_.store(true); }
         void WaitWakeNeutral() { wake_face_waiting_neutral_ = wake_face_armed_.load(); }
         bool ConsumeWakeNeutral(bool neutral) {

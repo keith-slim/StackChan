@@ -837,6 +837,12 @@ struct SpeechEffectsRuntime {
         pitch_revision = sc.motion().pitchServo().getCommandRevision();
     }
 
+    bool SearchHasPriority() const {
+        auto& app = Application::GetInstance();
+        const bool conversation_speaking = app.GetDeviceState() == kDeviceStateSpeaking && !app.IsStandaloneSpeechActive();
+        return tracking_controller.SpeechNeckMustYield(conversation_speaking, app.IsAnnouncementActive() && !app.IsStandaloneSpeechActive());
+    }
+
     bool SceneAvailable() const {
         return enabled.load() && !IsSleepSceneActive() && !IsWakeSequenceActive() &&
                !r.own_face;
@@ -863,7 +869,7 @@ struct SpeechEffectsRuntime {
         // command still owned by this speech, then wait for both axes.
         auto& sc = GetStackChan();
         if (neck_event == context.token) {
-            if (owns_neck && !at_origin && CanCommand(sc))
+            if (owns_neck && !at_origin && !SearchHasPriority() && CanCommand(sc))
                 IssueTarget(sc, 0, 0, 200, context.now);
             neck_event = {};
             owns_neck = neck_pending = false;
@@ -886,7 +892,7 @@ struct SpeechEffectsRuntime {
         return !motion_blocked;
     }
     bool StartNeck(StackChan& sc, uint32_t now) {
-        if (!MotionAvailable(sc)) return false;
+        if (SearchHasPriority() || !MotionAvailable(sc)) return false;
         auto& manager = event_runtime.manager;
         auto& gesture = event_runtime.controllers.gesture;
         if (!manager.ResourcesAvailable(GestureEvent::kNeck)) return false;
@@ -947,8 +953,13 @@ struct SpeechEffectsRuntime {
     void Tick(StackChan& sc, uint32_t now) {
         if (!active || (!owns_neck && !neck_pending) || !MotionAvailable(sc)) return;
         const auto elapsed = now - changed_at;
+        // Search may have been requested after the gesture acquired its axes.
+        // Yield without issuing a competing return-to-origin command.
+        if (owns_neck && SearchHasPriority()) {
+            StopNeck(now, events::Result::Canceled);
+            return;
+        }
         // Release the tracking hold as soon as the finite gesture is done.
-        // The perception worker still avoids HTTP while audio is playing.
         const uint32_t finish_ms = preset.shake ? 2400 : preset.happy_sway ? 1250 :
             preset.nods ? preset.nods * 2 * preset.step_ms + 400 : 1200;
         if (elapsed >= finish_ms) {
@@ -1294,7 +1305,9 @@ void StartSpeechEffects(StackChan& sc, avatar::Emotion emotion) {
     gaze_controller.EndListening();
     gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
     if (speech_effects.active) return;
-    tracking_controller.PauseAll(sc);
+    auto& app = Application::GetInstance();
+    if (!ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()))
+        tracking_controller.PauseAll(sc);
     if (!speech_effects.armed) speech_effects.Arm(sc);
     speech_effects.active = true;
     speech_effects.Set(sc, emotion, GetHAL().millis());
@@ -1360,6 +1373,7 @@ bool RequestCue(const char* id) {
 }
 
 bool IsSpeechTrackingPaused() { return low_battery::Active() || tracking_controller.SpeechPaused(); }
+void SetPerceptionInitialViewPending(bool pending) { tracking_controller.SetInitialViewPending(pending); }
 void RequestWakeSearchPitch() {
     if (low_battery::Active()) return;
     tracking_controller.RequestWakePitch();

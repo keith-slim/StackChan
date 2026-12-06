@@ -1,5 +1,6 @@
 #include "stackchan_perception.h"
 #include <stackchan/port_stage1/perception_mailbox.h>
+#include <stackchan/port_stage1/conversation_perception_policy.h>
 #include <stackchan/port_stage1/face_filter_guard.h>
 
 #include "sdkconfig.h"
@@ -163,6 +164,7 @@ void StackChanPerception::OnWakeWordDetected()
     // Only an actual wake from idle can start a pre-conversation greeting.
     if (display_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle)
         display_->ArmWakeFaceSmile();
+    stackchan::stage1::SetPerceptionInitialViewPending(true);
     snapshot_end_ = written_frames_.load(std::memory_order_acquire);
     if (worker_running_) {
         // 前のHTTP要求が戻り次第、新しいウェイクワードの追従を開始する。
@@ -176,6 +178,7 @@ void StackChanPerception::OnWakeWordDetected()
     if (xTaskCreateWithCaps(WorkerEntry, "perception", 12288, this, 2, &task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
         pdPASS) {
         worker_running_ = false;
+        stackchan::stage1::SetPerceptionInitialViewPending(false);
         ESP_LOGW(kTag, "Could not start PSRAM perception worker");
     }
 }
@@ -202,6 +205,7 @@ void StackChanPerception::WorkerEntry(void* context)
             }
             if (self->stop_requested_.load(std::memory_order_acquire)) {
                 self->worker_running_ = false;
+                stackchan::stage1::SetPerceptionInitialViewPending(false);
                 break;
             }
             snapshot = self->snapshot_end_;
@@ -210,6 +214,7 @@ void StackChanPerception::WorkerEntry(void* context)
         std::lock_guard<std::mutex> lock(self->worker_mutex_);
         if (!self->restart_requested_) {
             self->worker_running_ = false;
+            stackchan::stage1::SetPerceptionInitialViewPending(false);
             break;
         }
     }
@@ -279,9 +284,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         auto& app = Application::GetInstance();
         const bool wake_handoff = app.IsWakeWordHandoffPending();
         const auto state = app.GetDeviceState();
-        const bool conversation_active = !app.IsStandaloneSpeechActive() &&
-            (state == kDeviceStateConnecting || state == kDeviceStateListening ||
-             state == kDeviceStateSpeaking || state == kDeviceStateNotifying);
+        const bool conversation_active =
+            stackchan::stage1::ConversationPerceptionAllowed(state, app.IsStandaloneSpeechActive());
         conversation_seen = conversation_seen || conversation_active;
         const int64_t tracking_elapsed_ms = (frame_started_us - tracking_started_us) / 1000;
         if (!wake_handoff && ((conversation_seen && state == kDeviceStateIdle) ||
@@ -294,9 +298,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             continue;
         }
 
-        // Keep audio transport bandwidth available during playback and
-        // avoid tracking a deliberately moving expression pose.
-        if (state == kDeviceStateSpeaking || stackchan::stage1::IsSpeechTrackingPaused()) {
+        // Local wake PCM and model speech can overlap vision. Standalone
+        // announcements and an actual conflicting neck gesture still pause it.
+        if (!conversation_active || stackchan::stage1::IsSpeechTrackingPaused()) {
             set_log_phase("paused");
             stackchan::stage1::NoteEyeContact(false, 0);
             face_filter_initialized = false;
@@ -330,8 +334,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         Gaze gaze = Gaze::Unknown;
         const bool face_detected = PostVision(monitor_header, request_gaze, center_x, center_y, score, face_height,
                                              body_target_x, body_target_y, body_score, valid_frame, gaze);
-        // A request already in flight may complete after speech starts.
-        if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking ||
+        // Reject frames from an ended/standalone conversation or a real
+        // conflicting motion, not merely because the model started speaking.
+        if (!stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()) ||
             stackchan::stage1::IsSpeechTrackingPaused()) {
             stackchan::stage1::NoteEyeContact(false, 0);
             face_pitch.Reset();
@@ -364,6 +369,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                     face_sweep_attempted = true;
                 }
                 ESP_LOGI(kTag, "[PERSON_SEARCH] found %s", found_face ? "face" : "body");
+                if (found_face && !wake_face_smile_shown && display_ &&
+                    !stop_requested_.load(std::memory_order_acquire))
+                    wake_face_smile_shown = display_->ShowWakeFaceSmile();
                 face_filter_initialized = false;
                 face_center_locked = false;
                 centered_frames = 0;
@@ -388,6 +396,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             // 人物には、通常の顔・身体追従をそのまま適用する。
             if (tracking_face || tracking_body) {
                 initial_view_pending = false;
+                stackchan::stage1::SetPerceptionInitialViewPending(false);
                 snapshot.reset();
                 ESP_LOGI(kTag, "[PERSON_SEARCH] initial view found %s", tracking_face ? "face" : "body");
             } else {
@@ -405,12 +414,14 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
 
                 std::lock_guard<std::mutex> lock(worker_mutex_);
                 if (stop_requested_.load(std::memory_order_acquire)) break;
-                if (app.GetDeviceState() == kDeviceStateSpeaking || stackchan::stage1::IsSpeechTrackingPaused())
-                    continue; // 発話後の新しい画像で探索の要否を判定し直す。
+                if (!stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()) ||
+                    stackchan::stage1::IsSpeechTrackingPaused())
+                    continue; // 状態・競合動作が解消してから新しい画像で判定。
                 initial_view_pending = false;
                 ESP_LOGI(kTag, "[PERSON_SEARCH] initial view empty; starting sweep yaw=%d", wake_yaw_delta);
                 stackchan::stage1::RequestWakeSearchPitch();
                 stackchan::stage1::StartPersonSearch(wake_yaw_delta);
+                stackchan::stage1::SetPerceptionInitialViewPending(false);
                 continue;
             }
         }
@@ -527,7 +538,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             if (valid_frame && person_acquired) {
                 stackchan::stage1::RequestPerceptionLook(0, 0, false, captured, generation);
                 if (++person_missing_frames >= 4 && !stop_requested_.load(std::memory_order_acquire) &&
-                    Application::GetInstance().GetDeviceState() == kDeviceStateListening) {
+                    stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive())) {
                     person_acquired = false; // one bounded sweep per loss, not endless retries
                     person_missing_frames = 0;
                     set_log_phase("search");

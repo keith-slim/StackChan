@@ -1,6 +1,7 @@
 #pragma once
 #include <cstring>
 #include "perception_mailbox.h"
+#include "conversation_perception_policy.h"
 #include "port_stage1.h"
 #include "../events/core/controller_events.h"
 #include <stackchan/stackchan.h>
@@ -143,6 +144,11 @@ public:
     bool Active() const { return search_active.load(); }
     bool Stopping() const { return search_cancel.load(); }
     bool PitchRequested() const { return face_pitch_requested.load(); }
+    void SetInitialViewPending(bool pending) { initial_view_pending_.store(pending); }
+    bool SpeechNeckMustYield(bool conversation_speaking, bool local_reply) const {
+        return SpeechNeckYieldsToSearch(conversation_speaking, local_reply, initial_view_pending_.load(),
+                                      Active(), Stopping(), PitchRequested(), wake_pitch_pending.load());
+    }
     void Reset() {
         speech_tracking_paused.store(false);
         if (!person_event_) person_search = PersonSearch{};
@@ -296,6 +302,7 @@ private:
     PerceptionMailbox perception_looks;
     std::atomic<uint32_t> eye_contact_at{0};
     std::atomic<bool> speech_tracking_paused{false};
+    std::atomic<bool> initial_view_pending_{false};
     // Worker publishes requests/results; only the existing Stage1 update owns servos.
     std::atomic<uint32_t> search_start_epoch{0};
     std::atomic<int> search_start{0}; // signed DOA or a reserved search request
@@ -480,8 +487,10 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
     const int search_margin = std::min(200, (search_limits.y - search_limits.x) / 2);
     const int sweep_left = search_limits.x + search_margin;
     const int sweep_right = search_limits.y - search_margin;
-    const auto device_state = Application::GetInstance().GetDeviceState();
-    const bool search_blocked = device_state == kDeviceStateSpeaking || speech_tracking_paused.load() ||
+    auto& app = Application::GetInstance();
+    const auto device_state = app.GetDeviceState();
+    const bool search_blocked = (device_state == kDeviceStateSpeaking &&
+        !ConversationPerceptionAllowed(device_state, app.IsStandaloneSpeechActive())) || speech_tracking_paused.load() ||
         scene_blocked || search_motion.isModifyLocked() || sc.avatar().isModifyLocked();
     const bool can_glance = device_state == kDeviceStateListening && !search_blocked &&
         !motion_interrupted && !ps.running && !search_start.load() && !search_cancel.load() &&

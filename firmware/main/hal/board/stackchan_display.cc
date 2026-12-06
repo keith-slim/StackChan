@@ -12,6 +12,7 @@
 #include <stackchan/modifiers/idle_lifecycle.h>
 #include <stackchan/speech_mouth.h>
 #include <stackchan/port_stage1/speech_emotion.h>
+#include <stackchan/port_stage1/conversation_perception_policy.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_err.h>
@@ -411,14 +412,16 @@ bool StackChanAvatarDisplay::ExpressionController::ShowWakeFaceSmile(StackChanAv
 {
     if (stackchan::low_battery::Active()) return false;
     // Called by the existing perception worker, never the audio feed task.
-    if (!wake_face_armed_.load() || Application::GetInstance().GetDeviceState() != kDeviceStateListening)
+    auto& app = Application::GetInstance();
+    if (!wake_face_armed_.load() ||
+        !stackchan::stage1::WakeFaceMayShow(app.GetDeviceState(), app.IsStandaloneSpeechActive()))
         return false;
     if (!display.Lock(10)) return false;
     auto& sc = GetStackChan();
     bool shown = false;
     if (wake_face_armed_.load() && !wake_face_active_ && !wake_face_waiting_neutral_ &&
-        sc.hasAvatar() && Application::GetInstance().GetDeviceState() == kDeviceStateListening &&
-        !Application::GetInstance().IsAnnouncementActive() && !display.is_sleeping_ &&
+        sc.hasAvatar() && stackchan::stage1::WakeFaceMayShow(app.GetDeviceState(), app.IsStandaloneSpeechActive()) &&
+        !display.is_sleeping_ &&
         !stackchan::stage1::IsSleepSceneActive() && !stackchan::stage1::IsWakeSequenceActive()) {
         // The listening pose otherwise redraws neutral eye/mouth geometry on every update.
         stackchan::stage1::SetConversationPose(sc, stackchan::stage1::ConversationPose::None);
@@ -481,6 +484,11 @@ void StackChanAvatarDisplay::FinishSpeakingAnimation()
         if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_)))
             blink->resyncEyeWeights();
         ESP_LOGI(TAG, "[SLEEP_DIAG] restored nap face after speech");
+    } else if (face && expressions_.WakeFaceActive()) {
+        // A local reply finishing is not a new emotion. Keep the smile.
+        avatar.setEmotion(Emotion::Happy);
+        if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_)))
+            blink->resyncEyeWeights();
     } else if (face && expressions_.Active()) {
         avatar.setEmotion(expressions_.Before());
         if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_)))
@@ -601,6 +609,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
     // Consume only that callback; subsequent LLM emotions (even neutral)
     // end the temporary greeting before the normal speech emotion is saved.
     const bool wake_ui_neutral = expressions_.ConsumeWakeNeutral(strcmp(emotion, "neutral") == 0);
+    if (wake_ui_neutral && expressions_.WakeFaceActive()) return true;
     if (!wake_ui_neutral) EndWakeFaceSmile();
 
     // Audio can enter idle and start a queued sleep scene before its final
@@ -1067,12 +1076,14 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     const bool may_be_word = strcmp(status, Lang::Strings::CONNECTING) == 0 ||
                              strcmp(status, Lang::Strings::LISTENING) == 0;
     const bool standalone_speech = Application::GetInstance().IsStandaloneSpeechActive();
-    // Keep the original wake-face arm during local reply playback and
-    // through connecting/listening. End it for normal speech or standby.
-    const bool local_reply = strcmp(status, Lang::Strings::SPEAKING) == 0 && IsLocalWakeReply();
+    // Transport status alone is not a new expression. Keep the wake smile
+    // through reply playback, connecting/listening and normal speech status.
+    // Actual ASR/model text or emotion still ends the greeting as before.
+    const bool conversation_speaking = strcmp(status, Lang::Strings::SPEAKING) == 0 &&
+        stackchan::stage1::WakeFaceMayShow(Application::GetInstance().GetDeviceState(), standalone_speech);
     if (may_be_word && !standalone_speech) {
         expressions_.WaitWakeNeutral();
-    } else if (!local_reply) {
+    } else if (!conversation_speaking) {
         EndWakeFaceSmile();
     }
     const bool wake_handoff = may_be_word && !standalone_speech &&
@@ -1146,7 +1157,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     // Stop mouth animation before capturing the listening pose or restoring
     // the prior face. Otherwise an open lip-sync frame can be saved and
     // restored as a stationary open mouth after speech ends.
-    if (strcmp(status, Lang::Strings::LISTENING) == 0 && !wake_visual)
+    if (strcmp(status, Lang::Strings::LISTENING) == 0 && !wake_visual && !expressions_.WakeFaceActive())
         stackchan::stage1::SetConversationPose(stackchan, stackchan::stage1::ConversationPose::Listening);
     if ((strcmp(status, Lang::Strings::LISTENING) == 0 ||
          strcmp(status, Lang::Strings::STANDBY) == 0) && stackchan::stage1::AcquireDisplayFace()) {
