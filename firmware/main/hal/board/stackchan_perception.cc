@@ -1,4 +1,5 @@
 #include "stackchan_perception.h"
+#include "wake_doa_job.h"
 #include <stackchan/port_stage1/perception_mailbox.h>
 #include <stackchan/port_stage1/conversation_perception_policy.h>
 #include <stackchan/port_stage1/face_filter_guard.h>
@@ -115,6 +116,55 @@ bool JsonPoint(const cJSON* point, float& x, float& y)
     return cJSON_IsArray(point) &&
            JsonNumber(cJSON_GetArrayItem(point, 0), 0, 1, x) &&
            JsonNumber(cJSON_GetArrayItem(point, 1), 0, 1, y);
+}
+bool PostWakeAudio(const int16_t* pcm, size_t frames, float& angle_deg, float& confidence)
+{
+    std::string response;
+    if (!Post(Endpoint("/v1/audio/doa"), "application/octet-stream", pcm, frames * 2 * sizeof(int16_t), kDoaTimeoutMs, kDoaResponseLimit,
+              {{"X-Sample-Rate", "16000"}, {"X-Channels", "2"}}, response))
+        return false;
+    cJSON* root   = cJSON_ParseWithLength(response.data(), response.size());
+    // Preserve the server's configured sign/offset; the existing servo path clamps yaw.
+    constexpr double max_float = std::numeric_limits<float>::max();
+    const bool ok = cJSON_IsObject(root) &&
+        JsonNumber(cJSON_GetObjectItemCaseSensitive(root, "angle_deg"), -max_float, max_float, angle_deg) &&
+        JsonNumber(cJSON_GetObjectItemCaseSensitive(root, "confidence"), 0, 1, confidence);
+    cJSON_Delete(root);
+    return ok;
+}
+
+int AnalyzeWakeDirection(const int16_t* pcm, size_t frames)
+{
+    const auto started = esp_timer_get_time();
+    float angle = 0.0f, confidence = 0.0f;
+    const bool ok = PostWakeAudio(pcm, frames, angle, confidence);
+    const bool usable = ok && confidence >= kMinimumDoaConfidence;
+    if (ok)
+        ESP_LOGI(kTag, "DOA angle=%.1f confidence=%.3f frames=%u", angle, confidence,
+                 static_cast<unsigned>(frames));
+    ESP_LOGI(kTag, "[TRACK_INIT] phase=doa result=%s elapsed_ms=%lu",
+             usable ? "ok" : ok ? "low_confidence" : "failed",
+             static_cast<unsigned long>((esp_timer_get_time() - started) / 1000));
+    return usable ? static_cast<int>(std::clamp(angle, -70.0f, 70.0f) * 10.0f) : 0;
+}
+
+void YieldWakeDoa()
+{
+    vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(10)));
+}
+
+bool LaunchWakeDoa(stackchan::stage1::WakeDoaJob* job)
+{
+    const auto entry = [](void* context) {
+        static_cast<stackchan::stage1::WakeDoaJob*>(context)->Run();
+        vTaskDeleteWithCaps(nullptr);
+    };
+    TaskHandle_t task = nullptr;
+    if (xTaskCreateWithCaps(entry, "wake_doa", 12288, job, 2, &task,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS)
+        return true;
+    ESP_LOGW(kTag, "[TRACK_INIT] phase=doa task=unavailable fallback=on_demand");
+    return false;
 }
 }  // namespace
 
@@ -256,8 +306,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         }
     }
 
+    stackchan::stage1::WakeDoaJob doa(std::move(snapshot), available, AnalyzeWakeDirection, YieldWakeDoa);
     bool initial_view_pending = true;
-    int wake_yaw_delta = 0;
+    bool initial_valid_logged = false;
 
     const int64_t tracking_started_us = esp_timer_get_time();
     bool conversation_seen            = false;
@@ -313,6 +364,10 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             continue;
         }
 
+        // Start the one-shot DOA request before the first JPEG/vision request.
+        // The existing worker owns image decisions and all servo requests.
+        if (initial_view_pending) doa.Start(LaunchWakeDoa);
+
         float center_x = 0.5f;
         float center_y = 0.5f;
         float score    = 0.0f;
@@ -333,8 +388,17 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                       monitor_device.c_str(), monitor_session, frame_number, monitor_frame,
                       monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
         Gaze gaze = Gaze::Unknown;
+        const auto vision_started = esp_timer_get_time();
         const bool face_detected = PostVision(monitor_header, request_gaze, center_x, center_y, score, face_height,
                                              body_target_x, body_target_y, body_score, valid_frame, gaze);
+        const bool current_frame = generation == stackchan::stage1::PerceptionGeneration() &&
+            stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
+        if (initial_view_pending && (frame_number == 1 || (valid_frame && current_frame && !initial_valid_logged))) {
+            initial_valid_logged = valid_frame && current_frame;
+            ESP_LOGI(kTag, "[TRACK_INIT] phase=vision elapsed_ms=%lu valid=%d fresh=%d doa_ready=%d",
+                     static_cast<unsigned long>((esp_timer_get_time() - vision_started) / 1000),
+                     valid_frame, current_frame, doa.Ready());
+        }
         // Reject frames from an ended/standalone conversation or a real
         // conflicting motion, not merely because the model started speaking.
         if (!stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()) ||
@@ -398,26 +462,26 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             if (tracking_face || tracking_body) {
                 initial_view_pending = false;
                 stackchan::stage1::SetPerceptionInitialViewPending(false);
-                snapshot.reset();
+                doa.DiscardUnstarted();
                 ESP_LOGI(kTag, "[PERSON_SEARCH] initial view found %s", tracking_face ? "face" : "body");
             } else {
-                if (snapshot) {
-                    float angle = 0.0f;
-                    float confidence = 0.0f;
-                    if (PostAudio(snapshot.get(), available, angle, confidence)) {
-                        ESP_LOGI(kTag, "DOA angle=%.1f confidence=%.3f frames=%u", angle, confidence,
-                                 static_cast<unsigned>(available));
-                        if (confidence >= kMinimumDoaConfidence)
-                            wake_yaw_delta = static_cast<int>(std::clamp(angle, -70.0f, 70.0f) * 10.0f);
-                    }
-                    snapshot.reset();
-                }
+                // Wait only while this empty view is still fresh. If DOA
+                // takes longer, acquire another image instead of sweeping
+                // on stale evidence. No lock is held during either request.
+                const auto eligible = [&] {
+                    return stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()) &&
+                        !stackchan::stage1::IsSpeechTrackingPaused() &&
+                        generation == stackchan::stage1::PerceptionGeneration() &&
+                        stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
+                };
+                doa.ResolveFallback();
+                while (!doa.Ready() && !stop_requested_.load(std::memory_order_acquire) && eligible())
+                    YieldWakeDoa();
 
                 std::lock_guard<std::mutex> lock(worker_mutex_);
                 if (stop_requested_.load(std::memory_order_acquire)) break;
-                if (!stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()) ||
-                    stackchan::stage1::IsSpeechTrackingPaused())
-                    continue; // 状態・競合動作が解消してから新しい画像で判定。
+                if (!doa.Ready() || !eligible()) continue;
+                const int wake_yaw_delta = doa.YawDelta();
                 initial_view_pending = false;
                 ESP_LOGI(kTag, "[PERSON_SEARCH] initial view empty; starting sweep yaw=%d", wake_yaw_delta);
                 stackchan::stage1::RequestWakeSearchPitch();
@@ -559,22 +623,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     stackchan::stage1::StopPersonSearch();
     set_log_phase("stopped");
     ESP_LOGI(kTag, "Realtime face tracking stopped");
-}
-
-bool StackChanPerception::PostAudio(const int16_t* pcm, size_t frames, float& angle_deg, float& confidence)
-{
-    std::string response;
-    if (!Post(Endpoint("/v1/audio/doa"), "application/octet-stream", pcm, frames * 2 * sizeof(int16_t), kDoaTimeoutMs, kDoaResponseLimit,
-              {{"X-Sample-Rate", "16000"}, {"X-Channels", "2"}}, response))
-        return false;
-    cJSON* root   = cJSON_ParseWithLength(response.data(), response.size());
-    // Preserve the server's configured sign/offset; the existing servo path clamps yaw.
-    constexpr double max_float = std::numeric_limits<float>::max();
-    const bool ok = cJSON_IsObject(root) &&
-        JsonNumber(cJSON_GetObjectItemCaseSensitive(root, "angle_deg"), -max_float, max_float, angle_deg) &&
-        JsonNumber(cJSON_GetObjectItemCaseSensitive(root, "confidence"), 0, 1, confidence);
-    cJSON_Delete(root);
-    return ok;
 }
 
 bool StackChanPerception::PostVision(const char* monitor, bool request_gaze, float& center_x, float& center_y, float& score,
