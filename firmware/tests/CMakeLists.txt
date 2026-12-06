@@ -77,3 +77,12 @@ add_executable(random_led_test random_led_test.cpp)
 target_include_directories(random_led_test PRIVATE ../main)
 target_compile_features(random_led_test PRIVATE cxx_std_20)
 add_test(NAME random_led_test COMMAND $<TARGET_FILE:random_led_test>)
+
+# The lifecycle test shares the pinned firmware dependency's real header.
+# Standalone host-only checkouts may not have fetched that dependency yet.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/speech_event_lifecycle.h")
+    add_executable(speech_event_lifecycle_test speech_event_lifecycle_test.cpp)
+    target_include_directories(speech_event_lifecycle_test PRIVATE ../main ../xiaozhi-esp32/main)
+    target_compile_features(speech_event_lifecycle_test PRIVATE cxx_std_17)
+    add_test(NAME speech_event_lifecycle_test COMMAND $<TARGET_FILE:speech_event_lifecycle_test>)
+endif()

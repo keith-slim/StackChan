@@ -259,22 +259,16 @@ bool SaveConfig(const Config& cfg) {
     return err == ESP_OK;
 }
 
-// S3 timed-nap wake: the last actually shown dream is remembered only until
-// its optional, short post-wake remark. No extra worker or permanent task.
-struct DreamRemark {
-    avatar_dream::Motif motif = avatar_dream::Motif::None;
-    bool timer_requested = false;
-    uint32_t selected_at = 0;
-    uint32_t due_at = 0;
-};
-DreamRemark dream_remark{};
+// Scene-specific payload only. The shared voice manager owns the dependency,
+// completion receipt, deadline and release of the linked event.
+avatar_dream::Motif dream_remark_motif = avatar_dream::Motif::None;
 weather::Changes weather_changes;
 std::atomic<bool> dream_remark_cancel_requested{false};
-void CancelDreamRemark() {
-    dream_remark = {};
+void CancelDreamRemark(const char* reason = "interrupted") {
+    voice::CancelFollowup(reason);
+    dream_remark_motif = avatar_dream::Motif::None;
     dream_remark_cancel_requested.store(false);
 }
-bool VoicePending() { return voice::Pending(); }
 // The scene chooses the utterance and dream context; voice_client owns
 // queueing, audio lifecycle, completion/retry timing, and error rearming.
 void VoiceTick(Phase old_phase, const State& state, uint32_t now) {
@@ -312,19 +306,17 @@ void VoiceTick(Phase old_phase, const State& state, uint32_t now) {
         default: break;
         }
     }
-    if (voice::TickScene(*config, state.phase, now) &&
-        dream_remark.motif != avatar_dream::Motif::None)
-        dream_remark.timer_requested = true;
+    voice::TickScene(*config, state.phase, now);
     if (state.phase != Phase::NapSleep || quiet) return;
 
     // During a nap, completion or send failure rearms the same voice kind.
     voice::ResumeNap(*config, now);
+    if (voice::FinishSleep(*config, now) == voice::Kind::SleepTalk)
+        avatar_dream::EndTalk();
     if (voice::IsBusy()) {
         voice::DiscardDueSleep(*config, now);
         return;
     }
-    if (voice::FinishSleepIfIdle(*config, now) == voice::Kind::SleepTalk)
-        avatar_dream::EndTalk();
 
     // Dream utterances take priority and are tied to the currently visible motif.
     if (voice::Due(voice::Kind::SleepTalk, now)) {
@@ -1295,57 +1287,38 @@ struct SpeechEffectsRuntime {
 SpeechEffectsRuntime speech_effects;
 
 void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool interrupted_by_user) {
-    if (dream_remark.motif == avatar_dream::Motif::None) return;
-    const bool greeting = Application::GetInstance().IsAnnouncementActive();
+    if (!voice::FollowupActive()) {
+        dream_remark_motif = avatar_dream::Motif::None;
+        return;
+    }
+    auto& app = Application::GetInstance();
+    const bool greeting = app.IsStandaloneSpeechActive();
     const bool allowed_phase = state.phase == Phase::NapWake || state.phase == Phase::Awake;
-    const bool in_conversation = !idle.load() && !greeting;
-    if (!allowed_phase || interrupted_by_user || in_conversation ||
-        r.cue_active || r.conversation_pose != ConversationPose::None ||
-        manual_sleep_requested.load() || quiet_mode::Active() ||
-        dream_remark_cancel_requested.exchange(false)) {
-        ESP_LOGI(LOG_TAG, "dream remark canceled: interrupted or new activity");
-        CancelDreamRemark();
-        return;
-    }
-    // The timed wake's normal announcement is always first. If the
-    // configured greeting cannot start, do not leave a remark queued.
-    if (!dream_remark.timer_requested) {
-        if (state.phase != Phase::NapWake ||
-            static_cast<uint32_t>(now - dream_remark.selected_at) > 15000)
-            CancelDreamRemark();
-        return;
-    }
-    if (voice::IsBusy()) {
-        // The timer greeting is allowed to finish; any later speech during
-        // the two-second remark pause takes priority and cancels the remark.
-        if (dream_remark.due_at != 0) CancelDreamRemark();
-        return;
-    }
-    // Wait for the actual subtitle bubble to disappear, not just the PCM
-    // stream to finish, and then keep the full two-second S3 pause.
+    const bool in_conversation = !idle.load() && !greeting && app.GetDeviceState() != kDeviceStateIdle;
+    const bool allowed = allowed_phase && !interrupted_by_user && !in_conversation &&
+        !r.cue_active && r.conversation_pose == ConversationPose::None &&
+        !manual_sleep_requested.load() && !quiet_mode::Active() &&
+        !dream_remark_cancel_requested.exchange(false);
     const auto& bubble = sc.avatar().getKeyElements().speechBubble;
-    if (bubble && bubble->getVisible()) {
-        dream_remark.due_at = 0;
+    const bool ready = voice::TickFollowup(now, allowed, state.phase == Phase::NapWake,
+                                          bubble && bubble->getVisible());
+    if (!voice::FollowupActive()) {
+        dream_remark_motif = avatar_dream::Motif::None;
+        dream_remark_cancel_requested.store(false);
         return;
     }
-    if (!dream_remark.due_at) {
-        dream_remark.due_at = now + 2000;
-        return;
-    }
-    if (static_cast<int32_t>(now - dream_remark.due_at) < 0) return;
-    const char* words = avatar_dream::Remark(dream_remark.motif);
+    if (!ready) return;
+    const char* words = avatar_dream::Remark(dream_remark_motif);
     const auto* cfg = voice::Current();
     if (!words || !cfg) {
-        CancelDreamRemark();
+        CancelDreamRemark("missing_payload");
         return;
     }
-    if (voice::Request(*cfg, "dream_remark", words)) {
+    if (voice::RequestFollowup(*cfg, words)) {
         ESP_LOGI(LOG_TAG, "[SPEECH] kind=dream_remark phase=requested motif=%s",
-                 avatar_dream::Name(dream_remark.motif));
-        CancelDreamRemark();
-    } else if (static_cast<uint32_t>(now - dream_remark.due_at) > 15000) {
-        ESP_LOGW(LOG_TAG, "dream remark abandoned: voice unavailable");
-        CancelDreamRemark();
+                 avatar_dream::Name(dream_remark_motif));
+        dream_remark_motif = avatar_dream::Motif::None;
+        dream_remark_cancel_requested.store(false);
     }
 }
 }
@@ -1617,8 +1590,7 @@ bool IsIdleServoMotionBlocked() {
     // at least 3000ms from theatre start, even for 2.8s skits.
     const uint32_t until = r.theatre_motion_protect_until;
     return search_active.load() || search_cancel.load() || face_pitch_requested.load() ||
-           perception_looks.Pending() || owns_auto.load() || voice::IsBusy() || VoicePending() ||
-           dream_remark.motif != avatar_dream::Motif::None ||
+           perception_looks.Pending() || owns_auto.load() || voice::CurrentActivity().BlocksIndependent() ||
            (until != 0 && static_cast<int32_t>(GetHAL().millis() - until) < 0);
 }
 bool RequestSleep() {
@@ -1873,11 +1845,11 @@ void Update(StackChan& sc) {
     const bool quiet_sleep = quiet_mode::Active() && Runtime::Sleeping(r.phase) &&
                              !wake_sequence_active.load();
     if (!quiet_sleep &&
-        (!quiet_mode::Active() || !idle.load() || voice::IsBusy() ||
-         VoicePending() || r.conversation_pose != ConversationPose::None ||
+        (!quiet_mode::Active() || !idle.load() || voice::CurrentActivity().AudioReserved() ||
+         r.conversation_pose != ConversationPose::None ||
          wake_sequence_active.load()))
         r.SyncQuietMark(sc, false);
-    const bool environment_idle = idle.load() && !voice::IsBusy() && !VoicePending() &&
+    const bool environment_idle = idle.load() && !voice::CurrentActivity().AudioReserved() &&
                                   r.conversation_pose == ConversationPose::None &&
                                   !r.cue_active && !wake_sequence_active.load();
     environment::SetIdle(environment_idle);
@@ -2229,8 +2201,8 @@ void Update(StackChan& sc) {
     // Xiaozhi can already be CONNECTING/LISTENING after a wake word.
     // Preserve the brief S3 wake animation without blocking microphone I/O.
     const bool pose_standby = standby || accepted_wake || wake_sequence_active.load();
-    const bool linked_event_pending = dream_remark.motif != avatar_dream::Motif::None ||
-                                      manual_sleep_requested.load();
+    const auto voice_activity = voice::CurrentActivity();
+    const bool linked_event_pending = voice_activity.followup_pending || manual_sleep_requested.load();
     const bool sleep_home_ready = r.SleepHomeReady(sc, now);
     // Use the application state in addition to the display's standby flag.
     // Only consult physical motion for a due nap, avoiding periodic UART reads.
@@ -2239,7 +2211,7 @@ void Update(StackChan& sc) {
         sc.motion().isModifyLocked() || sc.avatar().isModifyLocked() ||
         (r.schedule.NapDue(now) && r.phase == Phase::Awake && sc.motion().isMoving());
     State state = r.schedule.Step({now,minute,valid,pose_standby,event,esp_random(),
-                                   voice::IsBusy() || VoicePending(),
+                                   voice_activity.AudioReserved(),
                                    linked_event_pending, sleep_home_ready, nap_blocked});
     // Keep S3's explicit "寝て良いよ" separate from temporary quiet mode.
     // Never turn off the face/neck while the Live reply is still speaking.
@@ -2248,8 +2220,8 @@ void Update(StackChan& sc) {
             manual_sleep_requested.store(false);
             ESP_LOGW(LOG_TAG, "manual sleep request expired before standby");
         } else if (valid && standby && !event && !accepted_wake &&
-                   !wake_sequence_active.load() && !voice::IsBusy() &&
-                   !VoicePending() && wake_intents.load() == 0 &&
+                   !wake_sequence_active.load() && !voice::CurrentActivity().AudioReserved() &&
+                   wake_intents.load() == 0 &&
                    !r.cue_active && r.conversation_pose == ConversationPose::None &&
                    r.schedule.RequestSleep(now, minute, true)) {
             manual_sleep_requested.store(false);
@@ -2281,8 +2253,8 @@ void Update(StackChan& sc) {
         if (dream != avatar_dream::Motif::None && !quiet_mode::Active() &&
             voice::Current() && voice::Current()->timer[0] &&
             esp_random() % 100 < 30) {
-            dream_remark.motif = dream;
-            dream_remark.selected_at = now;
+            dream_remark_motif = dream;
+            voice::SelectFollowup(now);
             ESP_LOGI(LOG_TAG, "dream remark selected: motif=%s", avatar_dream::Name(dream));
         }
     }
@@ -2295,8 +2267,8 @@ void Update(StackChan& sc) {
     r.Begin(sc, state.phase, state.kind, now);
     VoiceTick(old_phase, state, now);
     const bool monologue_eligible = valid && standby && !event && !accepted_wake &&
-        !wake_sequence_active.load() && !voice::IsBusy() && !VoicePending() &&
-        dream_remark.motif == avatar_dream::Motif::None && !manual_sleep_requested.load() &&
+        !wake_sequence_active.load() && !voice::CurrentActivity().BlocksIndependent() &&
+        !manual_sleep_requested.load() &&
         state.phase == Phase::Awake && old_phase == Phase::Awake;
     // Weather updates during night, nap, quiet or explicit transitions are
     // folded into the baseline, never delivered later as stale alerts.
@@ -2347,7 +2319,7 @@ void Update(StackChan& sc) {
     r.SyncQuietMark(sc, sleeping_quiet ||
         (quiet_active && standby && !r.cue_active &&
          r.conversation_pose == ConversationPose::None &&
-         !voice::IsBusy() && !VoicePending() && !r.own_speech &&
+         !voice::CurrentActivity().AudioReserved() && !r.own_speech &&
          !wake_sequence_active.load()));
     // Autonomous faces still own their full expression. Ordinary speech only
     // suppresses the cold scarf when it physically overlaps the bubble; the

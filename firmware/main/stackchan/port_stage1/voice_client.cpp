@@ -12,6 +12,8 @@ namespace {
 constexpr char TAG[] = "STAGE1-VOICE";
 Kind pending_scene = Kind::None;
 Kind active_sleep = Kind::None;
+SpeechEventReceipt active_sleep_receipt;
+EventFollowup followup;
 Phase scene_phase = Phase::Boot;
 uint32_t scene_since = 0, next_snore_at = 0, next_talk_at = 0;
 uint32_t next_monologue_at = 0;
@@ -72,8 +74,10 @@ void Cancel() {
     // Only snore/sleep-talk can be canceled. Leave greetings and conversation.
     Application::GetInstance().CancelSleepAnnouncement();
 }
-bool Request(const Settings& config, const char* kind, const char* text, bool manual) {
+static bool RequestTracked(const Settings& config, const char* kind, const char* text, bool manual,
+                           SpeechEventReceipt* receipt, bool log_rejection = true) {
     (void)config;
+    if (receipt) receipt->reset();
     if (!kind || !text || !text[0] || std::strlen(text) > 512) return false;
     // Only autonomous announcements are silenced. Touch/wake-word and
     // explicitly requested speech must continue to work in quiet mode.
@@ -86,18 +90,48 @@ bool Request(const Settings& config, const char* kind, const char* text, bool ma
                             std::strcmp(kind, "drowsy_reply") == 0 ||
                             std::strcmp(kind, "timer") == 0;
     if (!manual && autonomous && quiet_mode::Active()) {
-        ESP_LOGI(TAG, "[SPEECH] kind=%s phase=suppressed_quiet", kind);
+        if (log_rejection) ESP_LOGI(TAG, "[SPEECH] kind=%s phase=suppressed_quiet", kind);
         return false;
     }
-    const bool queued = Application::GetInstance().RequestAnnouncement(kind, text, manual);
+    const bool queued = Application::GetInstance().RequestAnnouncement(kind, text, manual, receipt);
     // A weather event has its own accepted phrase log at the caller.
     // Busy retries are not utterances; avoid filling the log with them.
-    if (std::strcmp(kind, "weather_change") != 0)
+    if (std::strcmp(kind, "weather_change") != 0 && (queued || log_rejection))
         ESP_LOGI(TAG, "[SPEECH] kind=%s phase=%s trigger=%s transport=ws12800",
                  kind, queued ? "requested" : "busy_or_unavailable", manual ? "manual" : "automatic");
     return queued;
 }
+bool Request(const Settings& config, const char* kind, const char* text, bool manual) {
+    return RequestTracked(config, kind, text, manual, nullptr);
+}
+Activity CurrentActivity() {
+    return {IsBusy(), pending_scene != Kind::None, followup.Active()};
+}
+void SelectFollowup(uint32_t now) { followup.Select(now); }
+bool FollowupActive() { return followup.Active(); }
+void CancelFollowup(const char* reason) {
+    if (followup.Clear())
+        ESP_LOGI(TAG, "[SPEECH] kind=dream_remark phase=skipped_dependency reason=%s", reason);
+}
+bool TickFollowup(uint32_t now, bool allowed, bool parent_can_start, bool caption_visible) {
+    auto& app = Application::GetInstance();
+    const auto decision = followup.Poll(now, allowed, parent_can_start, IsBusy(),
+                                      app.GetDeviceState() == kDeviceStateIdle, caption_visible);
+    if (decision.ended)
+        ESP_LOGI(TAG, "[SPEECH] kind=dream_remark phase=skipped_dependency reason=%s", decision.ended);
+    return decision.ready;
+}
+bool RequestFollowup(const Settings& config, const char* text) {
+    if (!followup.Active() || !RequestTracked(config, "dream_remark", text, false, nullptr, false))
+        return false;
+    // The child now owns its own speech lifecycle. Do not retain the parent's
+    // dependency lease while the child is queued or playing.
+    followup.Clear();
+    return true;
+}
 void Reset() {
+    CancelFollowup("reset");
+    active_sleep_receipt.reset();
     pending_scene = active_sleep = Kind::None;
     scene_phase = Phase::Boot;
     scene_since = next_snore_at = next_talk_at = 0;
@@ -115,24 +149,26 @@ void SceneChanged(Phase phase, uint32_t now) {
 void QueueScene(Kind kind) {
     pending_scene = kind;
 }
-bool Pending() { return pending_scene != Kind::None; }
-
-bool TickScene(const Settings& config, Phase phase, uint32_t now) {
-    if (pending_scene == Kind::None || scene_phase != phase) return false;
+void TickScene(const Settings& config, Phase phase, uint32_t now) {
+    if (pending_scene == Kind::None || scene_phase != phase) return;
     const char* phrase = Phrase(config, pending_scene);
-    if (phrase && !IsBusy() && Request(config, Tag(pending_scene), phrase)) {
-        const bool timer = pending_scene == Kind::Timer;
+    SpeechEventReceipt receipt;
+    const bool linked = pending_scene == Kind::Timer && followup.NeedsParent();
+    if (phrase && !IsBusy() && RequestTracked(config, Tag(pending_scene), phrase, false,
+                                               linked ? &receipt : nullptr, false)) {
+        if (linked) followup.Attach(std::move(receipt));
         pending_scene = Kind::None;
-        return timer;
+        return;
     }
-    if (static_cast<uint32_t>(now - scene_since) > 15000) {
+    if (static_cast<uint32_t>(now - scene_since) > EventFollowup::kParentAdmissionMs) {
         ESP_LOGW(TAG, "[SPEECH] kind=%s phase=timed_out_waiting_for_idle", Tag(pending_scene));
         pending_scene = Kind::None;
+        if (linked) CancelFollowup("parent_not_started");
     }
-    return false;
 }
 void EnterNap(const Settings& config, uint32_t now) {
     active_sleep = Kind::None;
+    active_sleep_receipt.reset();
     next_snore_at = next_talk_at = 0;
     Rearm(config, Kind::Snore, now);
     Rearm(config, Kind::SleepTalk, now);
@@ -140,6 +176,7 @@ void EnterNap(const Settings& config, uint32_t now) {
 void LeaveNap() {
     Cancel();
     active_sleep = Kind::None;
+    active_sleep_receipt.reset();
     next_snore_at = next_talk_at = 0;
 }
 void Quiet() {
@@ -148,18 +185,22 @@ void Quiet() {
     next_snore_at = next_talk_at = 0;
     if (active_sleep != Kind::None) Cancel();
     active_sleep = Kind::None;
+    active_sleep_receipt.reset();
+    CancelFollowup("quiet");
 }
 void ResumeNap(const Settings& config, uint32_t now) {
     if (next_snore_at == 0 && next_talk_at == 0 && active_sleep == Kind::None)
         EnterNap(config, now);
 }
 bool SleepActive() { return active_sleep != Kind::None; }
-Kind FinishSleepIfIdle(const Settings& config, uint32_t now) {
-    if (active_sleep == Kind::None || IsBusy()) return Kind::None;
+Kind FinishSleep(const Settings& config, uint32_t now) {
+    if (active_sleep == Kind::None || SpeechResult(active_sleep_receipt) == SpeechEventResult::Pending)
+        return Kind::None;
     const Kind completed = active_sleep;
     Rearm(config, completed, now);
     active_sleep = Kind::None;
-    return completed; // Completion and transport failure both rearm the interval.
+    active_sleep_receipt.reset();
+    return completed; // All terminal outcomes rearm this exact event's interval.
 }
 bool Due(Kind kind, uint32_t now) {
     const uint32_t due = kind == Kind::Snore ? next_snore_at :
@@ -175,8 +216,10 @@ void DiscardDueSleep(const Settings& config, uint32_t now) {
 }
 bool RequestSleep(Kind kind, const Settings& config, const char* text, uint32_t now) {
     if (kind != Kind::Snore && kind != Kind::SleepTalk) return false;
-    if (Request(config, Tag(kind), text)) {
+    SpeechEventReceipt receipt;
+    if (RequestTracked(config, Tag(kind), text, false, &receipt)) {
         active_sleep = kind;
+        active_sleep_receipt = std::move(receipt);
         if (kind == Kind::Snore) next_snore_at = 0;
         else next_talk_at = 0;
         return true;

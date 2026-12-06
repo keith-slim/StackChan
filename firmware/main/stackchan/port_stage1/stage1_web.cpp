@@ -1015,8 +1015,9 @@ const speechNames={conversation:'会話',weather_change:'天気変化',monologue
  interrupt_reply:'割り込み時の発話',low_battery:'電池残量の案内'};
 const speechResults={playback_completed:'完了',transport_closed:'切断',error:'失敗',server_error:'失敗',
  timeout:'タイムアウト',send_failed:'失敗',queue_failed:'失敗',greeting_retry_timeout:'タイムアウト',
+ no_audio:'失敗（音声なし）',network_error:'通信失敗',network_disconnected:'通信切断',playback_failed:'再生失敗',
  skipped_no_recent_conversation:'見送り（会話データなし）'};
-const skippedSpeech=new Set(['skipped_overlap','suppressed_quiet','busy_or_unavailable','timed_out_waiting_for_idle']);
+const skippedSpeech=new Set(['skipped_overlap','suppressed_quiet','busy_or_unavailable','timed_out_waiting_for_idle','skipped_dependency']);
 const sessionCategories=new Set(['会話','発話・表情','接続','音声']);
 const liveStates=new Set(['connecting','listening','speaking','notifying']);
 const trackingNames={search:'音源・人物探索',body:'身体追従',face:'顔追従',paused:'一時停止'};
@@ -1155,6 +1156,13 @@ function groupNormalLogs(events){
    }
    if(skippedSpeech.has(phase)){
     const skipped=push(event,label,kind);skipped.result='見送り';
+    if(phase==='skipped_dependency'){
+     const reason=text.match(/\breason=(\w+)/)?.[1];
+     const reasons={parent_failed:'先行発話失敗',parent_canceled:'先行発話中断',parent_timeout:'先行発話タイムアウト',
+      parent_not_started:'先行発話未開始',parent_skipped:'先行発話見送り',presentation_timeout:'字幕待ちタイムアウト',
+      request_timeout:'発話要求タイムアウト',quiet:'お黙りモード',reset:'リセット',interrupted:'割り込み',missing_payload:'文言なし'};
+     skipped.result+='（'+(reasons[reason]||reason||'後続イベント終了')+'）';
+    }
     if(kind==='monologue'&&!manual&&scheduled){merge(scheduled,skipped);scheduled=null;}
     continue;
    }
@@ -1173,7 +1181,8 @@ function groupNormalLogs(events){
         phase==='interrupt_sleep_sound')wakePrelude=true;
      // Local wake reply is a conversation prelude, not a response turn.
      // Older firmware's IDLE handoff is still supported in saved logs.
-     if(phase==='handoff_to_listening'||(kind==='wake_reply'&&(phase.startsWith('canceled')||phase==='timeout')))wakePrelude=false;
+     if(phase==='handoff_to_listening'||(kind==='wake_reply'&&(phase.startsWith('canceled')||
+      ['timeout','network_error','network_disconnected','playback_failed','no_audio'].includes(phase))))wakePrelude=false;
      if(kind==='wake_reply'&&phase==='playback_completed')active.wakeReplyPlayed=true;
      continue;
     }
