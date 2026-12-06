@@ -173,3 +173,8 @@ add_executable(perception_rate_test perception_rate_test.cpp)
 target_include_directories(perception_rate_test PRIVATE ../main)
 target_compile_features(perception_rate_test PRIVATE cxx_std_17)
 add_test(NAME perception_rate_test COMMAND $<TARGET_FILE:perception_rate_test>)
+
+add_executable(rtp_raw_packetizer_test rtp_raw_packetizer_test.cpp)
+target_include_directories(rtp_raw_packetizer_test PRIVATE ../main)
+target_compile_features(rtp_raw_packetizer_test PRIVATE cxx_std_17)
+add_test(NAME rtp_raw_packetizer_test COMMAND rtp_raw_packetizer_test)

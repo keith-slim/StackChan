@@ -1,30 +1,44 @@
 #include "perception_stream.h"
-#include "board.h"
+#include "rtp_raw_packetizer.h"
 #include <cJSON.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <stackchan/port_stage1/perception_mailbox.h>
 #include <stackchan/services/settings/settings_manager.h>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <utility>
 
 namespace {
 constexpr char kTag[] = "PerceptionStream";
 constexpr int64_t kReconnectUs = 1000000;
-constexpr size_t kResponseLimit = 128 * 1024;
-constexpr uint32_t kSendTimeoutMs = 350;
+constexpr size_t kResponseLimit = stackchan::rtp_raw::kMaxPacket;
+constexpr int64_t kSendBudgetUs = 150000;
+bool LocalPressure(int error) {
+    return error == EAGAIN || error == EWOULDBLOCK || error == ENOMEM || error == ENOBUFS || error == EINTR;
+}
 }
 
 PerceptionStream::~PerceptionStream() { Close(); }
-bool PerceptionStream::Connected() const { return socket_ && socket_->IsConnected(); }
+bool PerceptionStream::Connected() const { return fd_ >= 0; }
 
 void PerceptionStream::Close()
 {
-    // Join the RX callback before destroying its response state.
-    socket_.reset();
+    if (fd_ >= 0) {
+        if (!last_monitor_.empty()) SendControl("C,", last_monitor_.c_str());
+        close(fd_);
+        fd_ = -1;
+    }
     contexts_ = {};
-    std::lock_guard<std::mutex> lock(response_mutex_);
-    response_.clear();
+    last_monitor_.clear();
     last_capture_us_ = -1;
 }
 
@@ -38,29 +52,31 @@ bool PerceptionStream::Connect(const std::string& endpoint)
 {
     if (Connected()) return true;
     if (esp_timer_get_time() < next_connect_us_) return false;
-    Close();
-    auto network = Board::GetInstance().GetNetwork();
-    if (!network) { Fail(); return false; }
-    std::string url = endpoint;
-    if (url.compare(0, 7, "http://") == 0) url.replace(0, 7, "ws://");
-    else if (url.compare(0, 8, "https://") == 0) url.replace(0, 8, "wss://");
-    auto socket = std::make_unique<local_network::AvatarSocket>(*network, 4, kSendTimeoutMs);
-    socket->OnData([this](const char* data, size_t size, bool binary) {
-        if (binary || !data || !size || size > kResponseLimit) return;
-        std::lock_guard<std::mutex> lock(response_mutex_);
-        response_.assign(data, size);
-    });
-    const auto started = esp_timer_get_time();
-    if (!socket->Connect(url.c_str())) {
-        socket.reset();
-        Fail();
-        ESP_LOGW(kTag, "[TRACK_STREAM] connect failed elapsed_ms=%lu",
-                 static_cast<unsigned long>((esp_timer_get_time() - started) / 1000));
-        return false;
+    // UDP is explicitly local/LAN; do not silently downgrade HTTPS.
+    if (endpoint.compare(0, 7, "http://") != 0) { Fail(); return false; }
+    const auto end = endpoint.find('/',7);
+    const auto authority = endpoint.substr(7,end==std::string::npos?end:end-7);
+    const auto colon = authority.rfind(':');
+    const auto host = authority.substr(0,colon);
+    const auto port = colon==std::string::npos?std::string("80"):authority.substr(colon+1);
+    if (host.empty() || port.empty() || host.find('@')!=std::string::npos) { Fail(); return false; }
+    addrinfo hints{};
+    hints.ai_family=AF_INET; hints.ai_socktype=SOCK_DGRAM;
+    addrinfo* address=nullptr;
+    if (getaddrinfo(host.c_str(),port.c_str(),&hints,&address)!=0 || !address) { Fail(); return false; }
+    fd_=socket(AF_INET,SOCK_DGRAM,0);
+    bool ok=false;
+    if(fd_>=0) {
+        const int flags=fcntl(fd_,F_GETFL,0);
+        ok=flags>=0 && fcntl(fd_,F_SETFL,flags|O_NONBLOCK)>=0 &&
+           connect(fd_,address->ai_addr,address->ai_addrlen)==0;
     }
-    socket_ = std::move(socket);
-    ESP_LOGI(kTag, "[TRACK_STREAM] connected elapsed_ms=%lu",
-             static_cast<unsigned long>((esp_timer_get_time() - started) / 1000));
+    freeaddrinfo(address);
+    if(!ok) { Fail(); return false; }
+    session_=esp_random();
+    if (!session_) session_=1;
+    sequence_=esp_random(); timestamp_offset_=esp_random();
+    ESP_LOGI(kTag,"[TRACK_STREAM] RTP/UDP ready session=%lu (no handshake)",static_cast<unsigned long>(session_));
     return true;
 }
 
@@ -71,69 +87,101 @@ bool PerceptionStream::Due(int64_t now) const {
 
 PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor)
 {
-    context.started_us = esp_timer_get_time();
-    last_capture_us_ = context.started_us;
+    context.started_us=esp_timer_get_time();
+    last_capture_us_=context.started_us;
     StackChanCamera::RawFrame raw;
-    if (!camera.CaptureRaw(raw, &context.camera)) return SendResult::CaptureFailed;
-    context.bytes = raw.size;
-    context.width = raw.width;
-    context.height = raw.height;
-    context.format = raw.format;
-    if (!Connected()) { Fail(); return SendResult::Disconnected; }
-    if (!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000),
-                                             static_cast<uint32_t>(context.started_us / 1000))) {
-        context.camera.result = "stale_capture";
-        return SendResult::CaptureFailed;
+    if(!camera.CaptureRaw(raw,&context.camera)) return SendResult::CaptureFailed;
+    context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
+    if(!Connected()) return SendResult::Disconnected;
+    if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
+                                              static_cast<uint32_t>(context.started_us/1000))) {
+        context.camera.result="stale_capture"; return SendResult::CaptureFailed;
+    }
+    if(!stackchan::rtp_raw::Supported(raw.width,raw.height,raw.format,raw.size)) {
+        context.camera.result="unsupported_rtp_format"; return SendResult::CaptureFailed;
     }
     char metadata[192];
-    const int length = std::snprintf(metadata, sizeof(metadata), "%s,%d,%d,%lu,%d",
-        monitor, raw.width, raw.height, static_cast<unsigned long>(raw.format), context.request_gaze ? 1 : 0);
-    if (length <= 0 || static_cast<size_t>(length) >= sizeof(metadata)) {
-        context.camera.result = "metadata";
-        return SendResult::CaptureFailed;
+    const int length=std::snprintf(metadata,sizeof(metadata),"%s,%d,%d,%lu,%d",monitor,
+        raw.width,raw.height,static_cast<unsigned long>(stackchan::rtp_raw::WireFormat(raw.format)),context.request_gaze?1:0);
+    if(length<=0 || static_cast<size_t>(length)>=sizeof(metadata)) {
+        context.camera.result="metadata"; return SendResult::CaptureFailed;
     }
-    const auto started = esp_timer_get_time();
-    // Independent PSRAM copy: network I/O never owns camera or SD locks.
-    // A partial send invalidates the connection and its pending metadata.
-    if (!socket_->Send(metadata) || !socket_->SendBinary(raw.data.get(), raw.size)) {
-        context.send_ms = static_cast<unsigned long>((esp_timer_get_time() - started) / 1000);
-        Fail();
-        return SendResult::Disconnected;
+    last_monitor_=monitor;
+    const auto started=esp_timer_get_time();
+    const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(context.started_us*9/100);
+    unsigned packets=0, pressure=0;
+    int error=0;
+    const bool sent=stackchan::rtp_raw::Packetize(raw.data.get(),raw.size,raw.width,raw.height,raw.format,
+        metadata,session_,stamp,sequence_,[&](const uint8_t* packet,size_t size) {
+            // Only retry a local enqueue failure: a successfully enqueued
+            // datagram is never retransmitted. Abandon this frame on overload.
+            while(esp_timer_get_time()-started<kSendBudgetUs &&
+                  stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
+                                                       static_cast<uint32_t>(context.started_us/1000))) {
+                const auto n=send(fd_,packet,size,MSG_DONTWAIT);
+                if(n==static_cast<ssize_t>(size)) { ++packets; return true; }
+                error=n<0?errno:EIO;
+                if(!LocalPressure(error)) return false;
+                ++pressure;
+                vTaskDelay(1);
+            }
+            if(!error) error=ETIMEDOUT;
+            return false;
+        });
+    context.send_ms=static_cast<unsigned long>((esp_timer_get_time()-started)/1000);
+    if(!sent) {
+        ESP_LOGW(kTag,"[TRACK_RTP] drop frame=%lu packets=%u pressure=%u errno=%d send_ms=%lu",
+                 context.frame,packets,pressure,error,context.send_ms);
+        // Packet loss/congestion is not a conversation disconnect.
+        if(error==EBADF || error==ENOTSOCK) { Fail(); return SendResult::Disconnected; }
+        return SendResult::Dropped;
     }
-    context.send_ms = static_cast<unsigned long>((esp_timer_get_time() - started) / 1000);
-    contexts_[context.frame % contexts_.size()] = context;
+    contexts_[context.frame%contexts_.size()]=context;
     return SendResult::Sent;
 }
 
 bool PerceptionStream::Take(Result& result)
 {
-    std::string json;
-    {
-        std::lock_guard<std::mutex> lock(response_mutex_);
-        json.swap(response_);
+    if(!Connected()) return false;
+    char buffer[kResponseLimit+1];
+    unsigned long newest=0;
+    // Bound work per iteration; select the latest valid reply, not a FIFO.
+    for(int i=0;i<8;++i) {
+        const auto size=recv(fd_,buffer,sizeof(buffer),MSG_DONTWAIT);
+        if(size<=0) break;
+        if(static_cast<size_t>(size)>kResponseLimit) continue;
+        cJSON* root=cJSON_ParseWithLength(buffer,static_cast<size_t>(size));
+        const cJSON* frame=root?cJSON_GetObjectItemCaseSensitive(root,"frame"):nullptr;
+        const cJSON* session=root?cJSON_GetObjectItemCaseSensitive(root,"session"):nullptr;
+        const double number=cJSON_IsNumber(frame)?frame->valuedouble:0;
+        const bool range=number>=1 && number<=4294967295.0;
+        const auto id=range?static_cast<unsigned long>(number):0UL;
+        const bool valid=range && number==static_cast<double>(id) && cJSON_IsNumber(session) &&
+                         session->valuedouble==static_cast<double>(session_);
+        cJSON_Delete(root);
+        if(!valid || id<=newest) continue;
+        auto& context=contexts_[id%contexts_.size()];
+        if(context.frame!=id) continue;
+        result.context=context;
+        result.json.assign(buffer,static_cast<size_t>(size));
+        newest=id;
     }
-    if (json.empty()) return false;
-    cJSON* root = cJSON_ParseWithLength(json.data(), json.size());
-    const cJSON* frame = root ? cJSON_GetObjectItemCaseSensitive(root, "frame") : nullptr;
-    const double number = cJSON_IsNumber(frame) ? frame->valuedouble : 0;
-    const bool in_range = number >= 1 && number <= 4294967295.0;
-    const auto id = in_range ? static_cast<unsigned long>(number) : 0UL;
-    const bool valid = in_range && number == static_cast<double>(id);
-    cJSON_Delete(root);
-    if (!valid) return false;
-    auto& context = contexts_[id % contexts_.size()];
-    if (context.frame != id) return false;
-    result.context = context;
-    context.frame = 0;
-    result.json = std::move(json);
+    if(!newest) return false;
+    for(auto& context:contexts_) if(context.frame<=newest) context.frame=0;
     return true;
+}
+
+bool PerceptionStream::SendControl(const char* prefix,const char* monitor)
+{
+    if(!Connected()) return false;
+    const std::string message=std::string(prefix)+monitor;
+    return send(fd_,message.data(),message.size(),MSG_DONTWAIT)==static_cast<ssize_t>(message.size());
 }
 
 bool PerceptionStream::ReportDecision(const char* monitor)
 {
-    if (!Connected() || !socket_->Send(std::string("D,") + monitor)) {
-        Fail();
-        return false;
-    }
+    if(!Connected()) return false;
+    // Best effort: the next frame repeats the exact previous decision.
+    SendControl("D,",monitor);
     return true;
 }

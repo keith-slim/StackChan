@@ -403,19 +403,19 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         if (initial_view_pending) doa.Start(LaunchWakeDoa);
 
         if (!stream.Connected()) {
-            if (!stream.Connect(Endpoint("/v1/vision/stream"))) {
+            if (!stream.Connect(Endpoint(""))) {
                 stackchan::stage1::NoteEyeContact(false, 0);
                 person_missing_frames = 0;
                 face_pitch.ResetMotion();
                 vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
                 continue;
             }
-            monitor_session = static_cast<unsigned long>(esp_random());
+            monitor_session = static_cast<unsigned long>(stream.Session());
             monitor_frame = reported_monitor_frame = 0;
             monitor_phase = "search";
             monitor_band = 0.0f;
             monitor_yaw = monitor_pitch = 0;
-            // Recheck conversation state after the potentially blocking handshake.
+            // Recheck conversation state after socket setup / DNS.
             continue;
         }
 
@@ -454,12 +454,13 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx",
                          context.frame, static_cast<int>(context.state),
                          sent == PerceptionStream::SendResult::Sent ? "ok" :
-                         sent == PerceptionStream::SendResult::CaptureFailed ? context.camera.result : "disconnected",
+                         sent == PerceptionStream::SendResult::CaptureFailed ? context.camera.result :
+                         sent == PerceptionStream::SendResult::Dropped ? "udp_drop" : "disconnected",
                          context.camera.sd_ms, context.camera.lock_ms, context.camera.lease_ms,
                          context.camera.capture_ms, context.camera.copy_ms, context.send_ms,
                          static_cast<unsigned long>(context.bytes), context.width, context.height,
                          static_cast<unsigned long>(context.format));
-                if (sent != PerceptionStream::SendResult::Sent) {
+                if (sent == PerceptionStream::SendResult::CaptureFailed || sent == PerceptionStream::SendResult::Disconnected) {
                     stackchan::stage1::NoteEyeContact(false, 0);
                     person_missing_frames = 0;
                     face_pitch.ResetMotion();

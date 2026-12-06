@@ -1,16 +1,13 @@
 #pragma once
 #include "stackchan_camera.h"
-#include <hal/utils/local_network/avatar_socket.h>
 #include <device_state.h>
 #include <stackchan/config/perception_rate.h>
 #include <array>
 #include <cstdint>
-#include <memory>
-#include <mutex>
 #include <string>
 
-// Conversation-scoped RAW transport; the existing bounded WebSocket adapter
-// owns TCP framing, fragmentation, send deadlines and RX task lifetime.
+// Conversation-scoped RTP/UDP transport. Only the perception worker owns the
+// nonblocking datagram socket; there is no TCP handshake or extra RX task.
 class PerceptionStream {
 public:
     static constexpr int IdlePollIntervalMs = 250;
@@ -27,11 +24,12 @@ public:
         uint32_t format = 0;
     };
     struct Result { Context context; std::string json; };
-    enum class SendResult { Sent, CaptureFailed, Disconnected };
+    enum class SendResult { Sent, Dropped, CaptureFailed, Disconnected };
     ~PerceptionStream();
     bool Connected() const;
     bool Connect(const std::string& endpoint);
     void Close();
+    uint32_t Session() const { return session_; }
     bool Due(int64_t now) const;
     SendResult CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor);
     bool Take(Result& result);
@@ -40,8 +38,9 @@ private:
     void Fail();
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
     std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
-    std::unique_ptr<local_network::AvatarSocket> socket_;
-    std::mutex response_mutex_;
-    std::string response_;
+    int fd_ = -1;
+    uint32_t session_ = 0, sequence_ = 0, timestamp_offset_ = 0;
+    std::string last_monitor_;
+    bool SendControl(const char* prefix, const char* monitor);
     int64_t last_capture_us_ = -1, next_connect_us_ = 0;
 };
