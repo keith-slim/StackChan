@@ -839,8 +839,10 @@ struct SpeechEffectsRuntime {
 
     bool SearchHasPriority() const {
         auto& app = Application::GetInstance();
-        const bool conversation_speaking = app.GetDeviceState() == kDeviceStateSpeaking && !app.IsStandaloneSpeechActive();
-        return tracking_controller.SpeechNeckMustYield(conversation_speaking, app.IsAnnouncementActive() && !app.IsStandaloneSpeechActive());
+        const bool standalone = app.IsStandaloneSpeechActive();
+        return tracking_controller.SpeechNeckMustYield(
+            ConversationPerceptionAllowed(app.GetDeviceState(), standalone),
+            app.IsAnnouncementActive() && !standalone);
     }
 
     bool SceneAvailable() const {
@@ -916,6 +918,10 @@ struct SpeechEffectsRuntime {
     }
     void Target(StackChan& sc, int yaw, int pitch, int speed) {
         if (!neck_event || !MotionAvailable(sc)) return;
+        if (SearchHasPriority()) {
+            StopNeck(GetHAL().millis(), events::Result::Canceled);
+            return;
+        }
         IssueTarget(sc, yaw, pitch, speed, GetHAL().millis());
     }
 

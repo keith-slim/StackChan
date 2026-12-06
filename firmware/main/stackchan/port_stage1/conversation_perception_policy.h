@@ -10,10 +10,10 @@ constexpr bool ConversationPerceptionAllowed(DeviceState state, bool standalone)
 constexpr bool WakeFaceMayShow(DeviceState state, bool standalone) {
     return !standalone && (state == kDeviceStateListening || state == kDeviceStateSpeaking);
 }
-constexpr bool SpeechNeckYieldsToSearch(bool conversation_speaking, bool local_reply,
+constexpr bool SpeechNeckYieldsToSearch(bool conversation_active, bool local_reply,
                                        bool initial_view, bool search, bool stopping,
                                        bool pitch_search, bool wake_pitch) {
-    return conversation_speaking &&
+    return conversation_active &&
         (local_reply || initial_view || search || stopping || pitch_search || wake_pitch);
 }
 } // namespace stackchan::stage1
