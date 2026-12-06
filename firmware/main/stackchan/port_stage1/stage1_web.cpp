@@ -1449,9 +1449,18 @@ function groupServoLogs(events){
  }
  return reconcileLifecycleGroups(groups,epochs);
 }
+// Older log responses may still contain the generic lifecycle category.
+function logEntryCategory(entry){
+ if(entry.category!=='イベント管理')return entry.category;
+ const type=entry.message.match(/^\[(?:SERVO_)?EVENT\] phase=\w+ event_id=\d+ parent_id=\d+ type=(\d+)\b/)?.[1];
+ return lifecycleNames[Number(type)]||'イベント（種類不明）';
+}
+function logGroupCategory(item){
+ return item.kind==='theatre'?'小芝居':item.kind==='startup'?'起動':item.label||logEntryCategory(item.events[0]);
+}
 function logDetail(entry){
  const line=document.createElement('div'),time=document.createElement('time');line.className='log-line';
- time.textContent=logTime(entry);line.append(time,'　'+entry.category+'　'+entry.message);
+ time.textContent=logTime(entry);line.append(time,'　'+logEntryCategory(entry)+'　'+entry.message);
  return line;
 }
 function renderLogEntries(events,group){
@@ -1469,7 +1478,7 @@ function renderLogEntries(events,group){
   const first=item.events[0];
   const row=document.createElement('tr'),content=document.createElement('td');
   row.dataset.key=String(first.sequence);
-  const category=item.kind==='theatre'?'小芝居':item.kind==='startup'?'起動':item.label||first.category;
+  const category=logGroupCategory(item);
   for(const value of [logTime(first),category]){
    const cell=document.createElement('td');cell.textContent=value;row.append(cell);
   }
@@ -1663,7 +1672,7 @@ esp_err_t SendLog(httpd_req_t* req, const event_log::Snapshot& snapshot, bool do
             "%s{\"sequence\":%llu,\"uptime_ms\":%llu,\"timestamp\":%lld,\"category\":\"%s\",\"message\":\"%s\"}%s",
             !download && i ? "," : "", static_cast<unsigned long long>(entry.sequence),
             static_cast<unsigned long long>(entry.uptime_ms), static_cast<long long>(entry.timestamp),
-            event_log::CategoryName(entry.category), out->escaped, download ? "\n" : "");
+            event_log::CategoryName(entry), out->escaped, download ? "\n" : "");
         if (length < 0 || static_cast<size_t>(length) >= sizeof(out->row)) return ESP_FAIL;
         if (used + length > sizeof(out->chunk)) {
             if (httpd_resp_send_chunk(req, out->chunk, used) != ESP_OK) return ESP_FAIL;

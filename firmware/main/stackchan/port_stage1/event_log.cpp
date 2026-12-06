@@ -344,6 +344,51 @@ const char* CategoryName(Category category) {
     return "その他";
 }
 
+const char* CategoryName(const Entry& entry) {
+    if (entry.category != Category::Lifecycle) return CategoryName(entry.category);
+    // The original lifecycle category remains on SD. Derive the display name
+    // from the fixed record header for both recent and archived entries.
+    const char* body = entry.message;
+    if (std::strncmp(body, "[EVENT] ", 8) == 0) body += 8;
+    else if (std::strncmp(body, "[SERVO_EVENT] ", 14) == 0) body += 14;
+    else return "イベント（種類不明）";
+    unsigned type = 0;
+    if (std::sscanf(body, "phase=%*s event_id=%*u parent_id=%*u type=%u", &type) != 1 ||
+        type == 0 || type > events::Id(events::EventType::LowBattery))
+        return "イベント（種類不明）";
+    switch (static_cast<events::EventType>(type)) {
+        case events::EventType::ManualSleep: return "手動睡眠要求";
+        case events::EventType::WeatherSpeech: return "天気変化";
+        case events::EventType::ConversationRemark: return "さっきの話のひと言";
+        case events::EventType::Monologue: return "独り言";
+        case events::EventType::Greeting: return "挨拶";
+        case events::EventType::SleepTalk: return "寝言";
+        case events::EventType::Snore: return "いびき";
+        case events::EventType::DreamRemark: return "夢の感想";
+        case events::EventType::DrowsyReply: return "昼寝前の発話";
+        case events::EventType::VoiceTest: return "音声テスト";
+        case events::EventType::Conversation: return "会話";
+        case events::EventType::WakeReply: return "呼びかけへの返事";
+        case events::EventType::Notification: return "通知";
+        case events::EventType::WakeReplyPreparation: return "返事音源準備";
+        case events::EventType::Nap: return "昼寝";
+        case events::EventType::NightSleep: return "夜間睡眠";
+        case events::EventType::WakeUp: return "起床";
+        case events::EventType::Theatre: return "小芝居";
+        case events::EventType::Gesture: return "ジェスチャー";
+        case events::EventType::PersonSearch: return "人物探索";
+        case events::EventType::FaceTracking: return "顔追従";
+        case events::EventType::GazeAversion: return "目線そらし";
+        case events::EventType::IdleMotion: return "ランダム首振り";
+        case events::EventType::IdleExpression: return "ランダム表情";
+        case events::EventType::TouchReaction: return "タッチ反応";
+        case events::EventType::RgbTest: return "RGBテスト";
+        case events::EventType::SetupQr: return "設定QR";
+        case events::EventType::LowBattery: return "低バッテリー";
+    }
+    return "イベント（種類不明）";
+}
+
 } // namespace stackchan::stage1::event_log
 
 namespace stackchan::stage1 {

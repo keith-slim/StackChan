@@ -24,6 +24,22 @@ const skit=[e(1,1,line('start',50,0,18,'running',0)),e(2,2,'[THEATRE] phase=star
 const sk=groupNormalLogs(skit);assert.equal(sk.length,1);assert.equal(sk[0].label,'あくび');assert.equal(sk[0].events.length,4);
 const nap=[e(1,1,'[NAP] phase=scheduled delay_ms=60000'),e(2,2,line('start',60,0,15,'running',0)),e(3,3,'[NAP] phase=draw_won managed_id=60 chance=30'),e(4,4,'[NAP] phase=asleep managed_id=60'),e(5,5,line('end',60,0,15,'completed',3)),e(6,6,'[NAP] phase=woke managed_id=60 cause=timer')];
 const ng=groupNormalLogs(nap);assert.equal(ng.length,1);assert.equal(ng[0].events.length,6);assert.equal(ng[0].result,'起床');
+// All lifecycle types must retain their own labels in both rows and details.
+for(let type=1;type<lifecycleNames.length;type++){
+ const record=e(1,1,line('start',1,0,type,'running',0));
+ assert.equal(logEntryCategory(record),lifecycleNames[type]);
+ const g=groupNormalLogs([record]);
+ assert.equal(logGroupCategory(g[0]),lifecycleNames[type]);
+ const current={...record,category:lifecycleNames[type]};
+ assert.equal(logEntryCategory(current),lifecycleNames[type]);
+ const servo={...record,message:record.message.replace('[EVENT]','[SERVO_EVENT]')};
+ assert.equal(logEntryCategory(servo),lifecycleNames[type]);
+ assert.equal(logGroupCategory(groupServoLogs([servo])[0]),lifecycleNames[type]);
+}
+assert.equal(logEntryCategory(e(1,1,line('start',1,0,99,'running',0))),'イベント（種類不明）');
+assert.equal(logEntryCategory({category:'音声',message:'[TTS_DIAG] example'}),'音声');
+assert.equal(logGroupCategory(tg[0]),'会話');
+assert.equal(logGroupCategory(sk[0]),'小芝居');
 console.log('Web lifecycle grouping tests passed');
 `;
 vm.runInNewContext(helpers+verify,{require,console});

@@ -40,5 +40,7 @@ Snapshot Recent(Group group);
 Status GetStatus(Group group);
 bool ReadArchive(Group group, Snapshot& snapshot);
 const char* CategoryName(Category category);
+// Presentation only: keep the persisted category and record layout unchanged.
+const char* CategoryName(const Entry& entry);
 
 } // namespace stackchan::stage1::event_log
