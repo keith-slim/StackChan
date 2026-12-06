@@ -7,6 +7,15 @@ constexpr bool ConversationPerceptionAllowed(DeviceState state, bool standalone)
     return !standalone && (state == kDeviceStateConnecting || state == kDeviceStateListening ||
                             state == kDeviceStateSpeaking || state == kDeviceStateNotifying);
 }
+// Vision and monitor frames do not own the neck. An exclusive neck
+// gesture suppresses corrections, not the conversation's camera requests.
+enum class ConversationPerceptionMode { Blocked, ObserveOnly, Track };
+constexpr ConversationPerceptionMode ResolveConversationPerception(
+    DeviceState state, bool standalone, bool low_battery, bool neck_busy) {
+    if (low_battery || !ConversationPerceptionAllowed(state, standalone))
+        return ConversationPerceptionMode::Blocked;
+    return neck_busy ? ConversationPerceptionMode::ObserveOnly : ConversationPerceptionMode::Track;
+}
 constexpr bool WakeFaceMayShow(DeviceState state, bool standalone) {
     return !standalone && (state == kDeviceStateListening || state == kDeviceStateSpeaking);
 }

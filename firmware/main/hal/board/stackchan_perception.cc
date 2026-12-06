@@ -2,6 +2,7 @@
 #include "wake_doa_job.h"
 #include <stackchan/port_stage1/perception_mailbox.h>
 #include <stackchan/port_stage1/conversation_perception_policy.h>
+#include <stackchan/config/low_battery.h>
 #include <stackchan/port_stage1/face_filter_guard.h>
 
 #include "sdkconfig.h"
@@ -330,6 +331,21 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     const char* monitor_phase = "search";
     float monitor_band = 0.0f;
     int monitor_yaw = 0, monitor_pitch = 0;
+    using stackchan::stage1::ConversationPerceptionMode;
+    const auto perception_mode = [](DeviceState state) {
+        return stackchan::stage1::ResolveConversationPerception(
+            state, Application::GetInstance().IsStandaloneSpeechActive(),
+            stackchan::low_battery::Active(), stackchan::stage1::IsSpeechTrackingPaused());
+    };
+    const auto reset_tracking_filter = [&] {
+        stackchan::stage1::NoteEyeContact(false, 0);
+        face_filter_initialized = false;
+        face_center_locked = false;
+        face_pitch.Reset();
+        centered_frames = 0;
+        face_missing_frames = 0;
+        person_missing_frames = 0;
+    };
     ESP_LOGI(kTag, "Realtime face tracking started");
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const int64_t frame_started_us = esp_timer_get_time();
@@ -350,16 +366,12 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             continue;
         }
 
-        // Local wake PCM and model speech can overlap vision. Standalone
-        // announcements and an actual conflicting neck gesture still pause it.
-        if (!conversation_active || stackchan::stage1::IsSpeechTrackingPaused()) {
+        // Only a non-conversation state or power protection blocks vision.
+        // A speech gesture reserves the neck, never the camera or monitor.
+        const auto mode_at_capture = perception_mode(state);
+        if (mode_at_capture == ConversationPerceptionMode::Blocked) {
             set_log_phase("paused");
-            stackchan::stage1::NoteEyeContact(false, 0);
-            face_filter_initialized = false;
-            face_center_locked = false;
-            face_pitch.Reset();
-            centered_frames = 0;
-            face_missing_frames = 0;
+            reset_tracking_filter();
             vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
             continue;
         }
@@ -376,7 +388,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         float body_target_y = 0.5f;
         float body_score    = 0.0f;
         const bool was_searching = stackchan::stage1::IsPersonSearchActive();
-        const bool request_gaze = state == kDeviceStateListening && !was_searching &&
+        const bool request_gaze = mode_at_capture == ConversationPerceptionMode::Track &&
+                                  state == kDeviceStateListening && !was_searching &&
                                   !stackchan::stage1::IsPersonSearchStopping();
         const uint32_t generation = stackchan::stage1::PerceptionGeneration();
         const uint32_t captured = static_cast<uint32_t>(frame_started_us / 1000);
@@ -399,15 +412,34 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                      static_cast<unsigned long>((esp_timer_get_time() - vision_started) / 1000),
                      valid_frame, current_frame, doa.Ready());
         }
-        // Reject frames from an ended/standalone conversation or a real
-        // conflicting motion, not merely because the model started speaking.
-        if (!stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()) ||
-            stackchan::stage1::IsSpeechTrackingPaused()) {
-            stackchan::stage1::NoteEyeContact(false, 0);
-            face_pitch.Reset();
+        if (stop_requested_.load(std::memory_order_acquire)) break;
+        const auto mode_after_capture = perception_mode(app.GetDeviceState());
+        if (mode_after_capture == ConversationPerceptionMode::Blocked) {
+            reset_tracking_filter();
             continue;
         }
-        if (stop_requested_.load(std::memory_order_acquire)) break;
+        // Even if the neck lease ended during HTTP, do not issue corrections
+        // from a frame captured while a gesture owned the servos.
+        if (mode_at_capture == ConversationPerceptionMode::ObserveOnly ||
+            mode_after_capture == ConversationPerceptionMode::ObserveOnly) {
+            set_log_phase("paused");
+            reset_tracking_filter();
+            if (valid_frame && current_frame) {
+                const bool face = face_detected && score >= kMinimumFaceScore;
+                const bool body = body_score >= kMinimumBodyScore;
+                monitor_frame = frame_number;
+                monitor_phase = face ? "face" : body ? "body" : "search";
+                monitor_band = 0.0f;
+                monitor_yaw = monitor_pitch = 0;
+                if (face && !wake_face_smile_shown && display_ &&
+                    !stop_requested_.load(std::memory_order_acquire))
+                    wake_face_smile_shown = display_->ShowWakeFaceSmile();
+            }
+            const auto elapsed_ms = (esp_timer_get_time() - frame_started_us) / 1000;
+            if (elapsed_ms < kTrackingIntervalMs)
+                vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs - elapsed_ms));
+            continue;
+        }
         if (generation != stackchan::stage1::PerceptionGeneration() ||
             !stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured) || !valid_frame) {
             stackchan::stage1::NoteEyeContact(false, 0);
@@ -469,8 +501,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 // takes longer, acquire another image instead of sweeping
                 // on stale evidence. No lock is held during either request.
                 const auto eligible = [&] {
-                    return stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()) &&
-                        !stackchan::stage1::IsSpeechTrackingPaused() &&
+                    return perception_mode(app.GetDeviceState()) == ConversationPerceptionMode::Track &&
                         generation == stackchan::stage1::PerceptionGeneration() &&
                         stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
                 };
