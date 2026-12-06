@@ -208,6 +208,7 @@ void StackChanPerception::WorkerEntry(void* context)
                 stackchan::stage1::SetPerceptionInitialViewPending(false);
                 break;
             }
+            stackchan::stage1::SetPerceptionInitialViewPending(true);
             snapshot = self->snapshot_end_;
         }
         self->RunWorker(snapshot);
