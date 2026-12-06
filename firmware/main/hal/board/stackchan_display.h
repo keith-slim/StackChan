@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: MIT
  */
 #pragma once
+#include <stackchan/controllers/subtitle/subtitle_controller.h>
+#include <stackchan/events/core/event_manager.h>
 #include <display/lvgl_display/lvgl_display.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -28,49 +30,7 @@ private:
     int blink_modifier_id_              = -1;
     lv_timer_t* idle_recovery_timer_       = nullptr;
     bool is_sleeping_                   = false;
-    class SubtitleController {
-    public:
-        bool Speaking() const { return subtitle_speaking_; }
-        void ResetSubtitleQueue();
-        void BeginPlayback();
-        void FinishPlayback();
-        void ClearForLowBattery();
-        void OnProgress(const char* role, const char* content);
-        void Append(const char* content);
-        bool KeepReviewOnClear() const;
-        void SetHint(const char* text) { startup_hint_text_ = text; }
-        void ClearHint() { startup_hint_text_.clear(); }
-        bool RemoveHint(const char* text);
-    private:
-        void AdvanceSubtitle();
-        void AdvanceLiveSubtitle(uint32_t played_ms, bool at_phrase_boundary);
-        void BeginSubtitleReview();
-        using SubtitleText = std::basic_string<char, std::char_traits<char>,
-                                               stackchan::memory::PsramAllocator<char>>;
-        // Only the local fallback hint is tracked, so its five-second timeout
-        // cannot remove a newer live subtitle.
-        SubtitleText startup_hint_text_;
-    
-        // Both deque nodes and subtitle text storage live in PSRAM.
-        std::deque<SubtitleText, stackchan::memory::PsramAllocator<SubtitleText>> subtitle_queue_;
-        bool subtitle_memory_sampled_ = false; // One allocation snapshot per response.
-        lv_timer_t* subtitle_timer_ = nullptr;
-        uint32_t subtitle_until_ms_ = 0;
-        bool subtitle_displaying_ = false;
-        bool subtitle_speaking_ = false;
-        bool subtitle_preview_shown_ = false;
-        bool subtitle_reviewing_ = false;
-        uint32_t subtitle_review_wait_until_ms_ = 0;
-        uint32_t subtitle_next_playback_ms_ = 0;
-        uint32_t subtitle_latest_playback_ms_ = 0;
-        bool subtitle_pcm_started_ = false;
-        // Assistant text received before speaking belongs to the upcoming response,
-        // not to the completed response's unread review queue.
-        bool subtitle_prestart_queued_ = false;
-        bool subtitle_playback_started_ = false;
-        bool subtitle_playback_synced_ = false;
-    };
-    SubtitleController subtitles_;
+    stackchan::stage1::SubtitleController subtitles_;
     uint8_t idle_motion_level_          = 2;
 
     class ExpressionController {
@@ -119,7 +79,7 @@ private:
         bool speech_emotion_active_ = false;
         bool speech_conversation_running_ = false; // LISTENING/SPEAKING, not actual sleep.
         stackchan::avatar::Emotion speech_emotion_before_ = stackchan::avatar::Emotion::Neutral;
-    
+
         // Wake face discovery is independent of LLM speech emotions.
         // Arming is lock-free on the wake-word path; visual state uses the display lock.
         std::atomic_bool wake_face_armed_{false};
@@ -140,6 +100,9 @@ private:
     lv_timer_t* setup_qr_timer_ = nullptr;
     uint32_t setup_qr_started_ms_ = 0;
     int32_t setup_qr_battery_index_ = -1;
+    stackchan::events::Token setup_qr_event_;
+    bool CreateSetupQr(const std::string& url); // caller owns LVGL lock
+    void ClearSetupQr(); // physical UI cleanup only; called by event stop
     void HideSetupQr(); // caller owns the LVGL lock (or is the LVGL timer/event)
 
     void CreateIdleMotionModifier();

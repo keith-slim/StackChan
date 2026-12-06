@@ -1,4 +1,5 @@
 #include "event_log.h"
+#include "../events/core/event_manager.h"
 
 #include "hal/board/hal_bridge.h"
 #include "stackchan/config/low_battery.h"
@@ -46,6 +47,8 @@ struct Rule {
 // 固定書式だけを記録する。通常会話の本文・接続情報・APIキーは収集しない。
 // 天気発話だけは独立イベントの定型文と生成された字幕を記録する。
 constexpr Rule kRules[] = {
+    {"[EVENT] ", Group::Events, Category::Lifecycle},
+    {"[SERVO_EVENT] ", Group::Servo, Category::Lifecycle},
     {"State: %s -> %s", Group::Events, Category::Conversation},
     {"Wake word detected:", Group::Events, Category::Conversation},
     {"[SPEECH] kind=", Group::Events, Category::Speech},
@@ -336,8 +339,43 @@ const char* CategoryName(Category category) {
         case Category::Tracking: return "探索・追従";
         case Category::Theatre: return "小芝居";
         case Category::Gaze: return "目そらし";
+        case Category::Lifecycle: return "イベント管理";
     }
     return "その他";
 }
 
 } // namespace stackchan::stage1::event_log
+
+namespace stackchan::stage1 {
+void RecordEventLifecycle(const events::LifecycleRecord& record) {
+    using namespace events;
+    // Failed synchronous admission attempts are not executed events. Avoid
+    // filling the history with retries from periodic modifiers.
+    if (record.state == events::State::Pending || (!record.started && record.result == Result::Canceled)) return;
+    const char* phase = record.state == events::State::Running ? "start" :
+        record.state == events::State::Stopping ? "stopping" : "end";
+    const char* result = "running";
+    switch (record.result) {
+        case Result::Completed: result = "completed"; break;
+        case Result::Failed: result = "failed"; break;
+        case Result::Canceled: result = "canceled"; break;
+        case Result::TimedOut: result = "timeout"; break;
+        case Result::Skipped: result = "skipped"; break;
+        case Result::Running: break;
+    }
+    const auto type = static_cast<EventType>(record.token.type);
+    const auto id = static_cast<unsigned>(record.token.generation);
+    const auto parent = static_cast<unsigned>(record.parent.generation);
+    const auto elapsed = static_cast<unsigned>(record.now - (record.started ? record.started_at : record.requested_at));
+    const auto kind = static_cast<unsigned>(record.token.type);
+    const auto acquired = static_cast<unsigned>(record.acquired);
+    const auto held = static_cast<unsigned>(record.held);
+    if (type == EventType::IdleMotion || type == EventType::PersonSearch ||
+        type == EventType::FaceTracking || type == EventType::GazeAversion || type == EventType::Gesture)
+        ESP_LOGI("EVENTS", "[SERVO_EVENT] phase=%s event_id=%u parent_id=%u type=%u result=%s elapsed_ms=%u acquired=0x%03x held=0x%03x",
+                 phase, id, parent, kind, result, elapsed, acquired, held);
+    else
+        ESP_LOGI("EVENTS", "[EVENT] phase=%s event_id=%u parent_id=%u type=%u result=%s elapsed_ms=%u acquired=0x%03x held=0x%03x",
+                 phase, id, parent, kind, result, elapsed, acquired, held);
+}
+} // namespace stackchan::stage1

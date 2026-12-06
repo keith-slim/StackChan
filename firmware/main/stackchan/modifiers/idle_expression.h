@@ -6,6 +6,7 @@
 #pragma once
 #include "../modifiable.h"
 #include "../port_stage1/port_stage1.h"
+#include "../events/core/controller_events.h"
 #include "../utils/random.h"
 #include <smooth_ui_toolkit.hpp>
 #include <hal/hal.h>
@@ -37,7 +38,13 @@ public:
         }
 
         // 执行随机微表情
-        perform_idle_emotion(stackchan.avatar());
+        // Only the actual synchronous expression mutation owns the resources.
+        // If another managed owner is active, preserve the due opportunity.
+        if (!stage1::ManagedControllers().idle_expression.Offer(stage1::ManagedEvents(), now,
+                [&](const events::Context&) {
+                    perform_idle_emotion(stackchan.avatar());
+                    return events::Result::Completed;
+                })) return;
 
         // 计算下一次触发时间
         uint32_t delay = Random::getInstance().getInt(_interval_min, _interval_max);

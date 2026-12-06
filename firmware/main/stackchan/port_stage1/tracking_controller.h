@@ -1,5 +1,8 @@
 #pragma once
+#include <cstring>
 #include "perception_mailbox.h"
+#include "port_stage1.h"
+#include "../events/core/controller_events.h"
 #include <stackchan/stackchan.h>
 #include <stackchan/avatar/skins/default/default.h>
 #include <stackchan/avatar/decorators/decorators.h>
@@ -40,9 +43,11 @@ struct OwnedTracking {
     uint32_t stationary_since = 0;
     int stationary_angle = 0;
     bool stationary = false;
+    ServoCompletion completion;
     void Issue(motion::Servo& servo, int target, uint32_t now, int rate = kPerceptionRate,
                const int* measured_start = nullptr) {
         revision = servo.trackWithSpeed(target, rate, measured_start);
+        completion.Capture(servo, now);
         commanded = true;
         last_poll = now;
         sampled = false;
@@ -52,7 +57,11 @@ struct OwnedTracking {
         return commanded && servo.getCommandRevision() != revision;
     }
     void Stop(motion::Servo& servo, const int* measured_stop = nullptr) {
-        if (commanded) servo.stopTrackingIfOwned(revision, measured_stop);
+        if (commanded && !Superseded(servo)) {
+            servo.stopTrackingIfOwned(revision, measured_stop);
+            // Observe the existing hold command until actual movement stops.
+            completion.Capture(servo, GetHAL().millis());
+        }
         commanded = false;
         sampled = false;
     }
@@ -136,10 +145,13 @@ public:
     bool PitchRequested() const { return face_pitch_requested.load(); }
     void Reset() {
         speech_tracking_paused.store(false);
-        person_search = PersonSearch{};
-        face_pitch_search = FacePitchSearch{};
-        perception_yaw = OwnedTracking{};
-        perception_pitch = OwnedTracking{};
+        if (!person_event_) person_search = PersonSearch{};
+        if (!face_event_) {
+            face_pitch_search = FacePitchSearch{};
+            perception_yaw = OwnedTracking{};
+            perception_pitch = OwnedTracking{};
+            wake_pitch_completion_.Reset();
+        }
         face_pitch_requested.store(false);
         search_start.store(0); search_cancel.store(false); search_active.store(false);
         wake_pitch_pending.store(false);
@@ -147,8 +159,8 @@ public:
     void RestoreExternalPower() {
         speech_tracking_paused.store(false);
         search_cancel.store(false);
-        person_search = PersonSearch{};
-        face_pitch_search = FacePitchSearch{};
+        if (!person_event_) person_search = PersonSearch{};
+        if (!face_event_) face_pitch_search = FacePitchSearch{};
         perception_looks.Invalidate();
     }
     void StopCorrections(StackChan& sc, const int* measured_yaw = nullptr) {
@@ -158,6 +170,7 @@ public:
     void PauseAll(StackChan& sc) {
         perception_looks.Invalidate();
         person_search.Pause(sc);
+        ReleasePersonYaw();
         face_pitch_search.Pause(sc);
         StopCorrections(sc);
     }
@@ -165,7 +178,9 @@ public:
         face_pitch_search.Pause(sc);
         StopCorrections(sc);
     }
-    bool EndPerson(StackChan& sc, bool stop) { return person_search.End(sc, stop, search_active); }
+    bool EndPerson(StackChan& sc, bool stop) {
+        return EndPersonEvent(sc, stop, GetHAL().millis(), events::Result::Canceled);
+    }
     void RequestWakePitch() {
         last_yaw_direction.store(0);
         wake_pitch_pending.store(true);
@@ -197,9 +212,86 @@ public:
         return perception_looks.Publish({std::clamp(yaw_delta, -900, 900),
             std::clamp(pitch_delta, -450, 450), face_tracking, captured, generation}, GetHAL().millis());
     }
+    void ServiceFaceEvent(StackChan& sc, uint32_t now) {
+        if (!face_event_) return;
+        if (ManagedEvents().Status(events::Id(events::EventType::FaceTracking)) != events::State::Running) return;
+        const auto settled = FaceSettled(sc, now);
+        if (settled & kYaw) ManagedEvents().ReleaseOptional(face_event_, kYaw);
+        if (settled & kPitch) ManagedEvents().ReleaseOptional(face_event_, kPitch);
+        if (settled == (kYaw | kPitch) && !face_pitch_requested.load() && !wake_pitch_pending.load())
+            ManagedEvents().Complete(face_event_, now);
+    }
     void Tick(StackChan& sc, uint32_t now, bool motion_interrupted,
               bool scene_blocked, GazeController& gaze);
 private:
+    static constexpr auto kYaw = events::Mask(events::Resource::ServoYaw);
+    static constexpr auto kPitch = events::Mask(events::Resource::ServoPitch);
+    events::ResourceMask FaceSettled(StackChan& sc, uint32_t now) {
+        auto& motion = sc.motion();
+        const bool yaw = perception_yaw.completion.Poll(motion.yawServo(), now);
+        const bool pitch_correction = perception_pitch.completion.Poll(motion.pitchServo(), now);
+        const bool pitch_search = face_pitch_search.completion.Poll(motion.pitchServo(), now);
+        const bool wake_pitch = wake_pitch_completion_.Poll(motion.pitchServo(), now);
+        if (yaw) perception_yaw.commanded = false;
+        if (pitch_correction) perception_pitch.commanded = false;
+        return (yaw ? kYaw : 0) | (pitch_correction && pitch_search && !face_pitch_search.commanded && wake_pitch ? kPitch : 0);
+    }
+    bool AcquireFaceAxis(StackChan& sc, uint32_t now, events::ResourceMask axis) {
+        if (!face_event_ && !ManagedControllers().face_tracking.Offer(ManagedEvents(), now,
+            [&](const events::Context&) {
+                face_owner_ = &sc;
+                return events::Result::Running;
+            }, &face_event_, this,
+            [](void* owner, const events::Context& context, events::Result result) {
+                auto* self = static_cast<TrackingController*>(owner);
+                if (self->face_owner_) {
+                    if (result != events::Result::Completed) {
+                        self->face_pitch_search.Pause(*self->face_owner_);
+                        self->StopCorrections(*self->face_owner_);
+                    }
+                    if (self->FaceSettled(*self->face_owner_, context.now) != (kYaw | kPitch)) return false;
+                }
+                self->face_owner_ = nullptr;
+                self->face_event_ = {};
+                return true;
+            })) return false;
+        return ManagedEvents().AcquireOptional(face_event_, axis);
+    }
+    events::Token face_event_;
+    StackChan* face_owner_ = nullptr;
+    ServoCompletion wake_pitch_completion_;
+    bool BeginPersonEvent(StackChan& sc, uint32_t now) {
+        if (person_event_) return ManagedEvents().Status(events::Id(events::EventType::PersonSearch)) == events::State::Running;
+        const auto parent = ManagedEvents().External().Current(events::Id(events::EventType::Conversation));
+        return ManagedControllers().person_search.Offer(ManagedEvents(), now,
+            [&](const events::Context&) {
+                person_owner_ = &sc;
+                return events::Result::Running;
+            }, &person_event_, this,
+            [](void* owner, const events::Context&, events::Result) {
+                auto* self = static_cast<TrackingController*>(owner);
+                // Keep the lease until the original native stop ACK succeeds.
+                if (self->person_owner_ && !self->person_search.End(*self->person_owner_, true, self->search_active))
+                    return false;
+                self->person_owner_ = nullptr;
+                self->person_event_ = {};
+                return true;
+            }, parent, parent ? events::Dependency::Concurrent : events::Dependency::AfterSuccess);
+    }
+    bool EndPersonEvent(StackChan& sc, bool stop, uint32_t now, events::Result result) {
+        if (!person_search.End(sc, stop, search_active)) return false;
+        if (person_event_) ManagedEvents().Complete(person_event_, now, result);
+        return true;
+    }
+    bool AcquirePersonYaw() {
+        return person_event_ && ManagedEvents().AcquireOptional(person_event_, PersonSearchEvent::kYaw);
+    }
+    void ReleasePersonYaw() {
+        if (person_event_ && !person_search.commanded)
+            ManagedEvents().ReleaseOptional(person_event_, PersonSearchEvent::kYaw);
+    }
+    events::Token person_event_;
+    StackChan* person_owner_ = nullptr;
     std::atomic<uint32_t>& motion_epoch_;
     PerceptionMailbox perception_looks;
     std::atomic<uint32_t> eye_contact_at{0};
@@ -230,12 +322,10 @@ public:
     void EndListening() { gaze_listening = false; }
     void StopListeningGlance(motion::Servo& yaw, TrackingController& tracking, const char* result = "canceled",
                               const int* measured_stop = nullptr) {
-        if (!gaze_yaw.commanded) return;
-        gaze_yaw.Stop(yaw, measured_stop);
-        gaze_blush.reset();
-        tracking.Invalidate();
-        ESP_LOGI("STAGE1", "[SERVO_GAZE] phase=end axis=yaw result=%s", result);
-        ESP_LOGI("STAGE1", "[GAZE] phase=ended result=%s", result);
+        StopOwned(yaw, tracking, result, measured_stop);
+        if (gaze_event_) ManagedEvents().Complete(gaze_event_, GetHAL().millis(),
+            std::strcmp(result, "completed") == 0 ? events::Result::Completed :
+            std::strcmp(result, "timeout") == 0 ? events::Result::TimedOut : events::Result::Canceled);
     }
     bool TickListeningGlance(StackChan& sc, uint32_t now, bool available, TrackingController& tracking) {
         constexpr int kGlanceAngle = 450; // 45 degrees in servo angle units
@@ -300,7 +390,7 @@ public:
             return false;
         }
         if (!eye_contact_since) eye_contact_since = now;
-        if (averted_this_listen || now - eye_contact_since < 2200 ||
+        if (gaze_event_ || averted_this_listen || now - eye_contact_since < 2200 ||
             (last_averted_at && now - last_averted_at < 12000)) return false;
 
         if (!yaw.tryGetCurrentAngle(gaze_origin)) {
@@ -320,13 +410,32 @@ public:
         // 顔追従の指示を破棄し、首が戻るまで上下左右の追従を保留する。
         tracking.Invalidate();
         tracking.StopCorrections(sc, &gaze_origin);
-        gaze_yaw.Issue(yaw, gaze_target, now, kFaceTrackingRate, &gaze_origin);
+        tracking.ServiceFaceEvent(sc, now);
+        if (!ManagedControllers().gaze_aversion.Offer(ManagedEvents(), now,
+            [&](const events::Context&) {
+                gaze_servo_ = &yaw;
+                gaze_tracking_ = &tracking;
+                gaze_yaw.Issue(yaw, gaze_target, now, kFaceTrackingRate, &gaze_origin);
+                return events::Result::Running;
+            }, &gaze_event_, this,
+            [](void* owner, const events::Context& context, events::Result) {
+                auto* self = static_cast<GazeController*>(owner);
+                if (self->gaze_servo_) {
+                    self->StopOwned(*self->gaze_servo_, *self->gaze_tracking_, "canceled", nullptr);
+                    if (!self->gaze_yaw.completion.Poll(*self->gaze_servo_, context.now)) return false;
+                }
+                self->gaze_servo_ = nullptr;
+                self->gaze_tracking_ = nullptr;
+                self->gaze_event_ = {};
+                return true;
+            })) return false;
         averted_this_listen = true;
         last_averted_at = now;
         gaze_phase = GlancePhase::Turning;
         gaze_phase_at = now;
         const bool blush = (esp_random() & 1) != 0;
-        if (blush && sc.avatar().getEmotion() != avatar::Emotion::Happy) {
+        if (blush && sc.avatar().getEmotion() != avatar::Emotion::Happy &&
+            (DisplayFaceOwned() || ManagedEvents().AcquireOptional(gaze_event_, events::Mask(events::Resource::Expression)))) {
             auto& avatar = static_cast<avatar::DefaultAvatar&>(sc.avatar());
             gaze_blush = std::make_unique<avatar::ShyDecorator>(avatar.getPanel()->get());
         }
@@ -336,6 +445,18 @@ public:
         return true;
     }
 private:
+    void StopOwned(motion::Servo& yaw, TrackingController& tracking, const char* result,
+                   const int* measured_stop) {
+        if (!gaze_yaw.commanded) return;
+        gaze_yaw.Stop(yaw, measured_stop);
+        gaze_blush.reset();
+        tracking.Invalidate();
+        ESP_LOGI("STAGE1", "[SERVO_GAZE] phase=end axis=yaw result=%s", result);
+        ESP_LOGI("STAGE1", "[GAZE] phase=ended result=%s", result);
+    }
+    events::Token gaze_event_;
+    motion::Servo* gaze_servo_ = nullptr;
+    TrackingController* gaze_tracking_ = nullptr;
     uint32_t eye_contact_since = 0, last_averted_at = 0;
     OwnedTracking gaze_yaw;
     std::unique_ptr<avatar::ShyDecorator> gaze_blush;
@@ -352,6 +473,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
     // sweep even when the detected face needs no positional correction.
     auto& ps = person_search;
     auto& search_motion = sc.motion();
+    ServiceFaceEvent(sc, now);
     auto& search_yaw = search_motion.yawServo();
     search_yaw.setSweepCancelFlag(&search_cancel);
     const auto search_limits = search_yaw.getAngleLimit();
@@ -367,21 +489,25 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
     const bool gaze_moving = gaze.TickListeningGlance(sc, now, can_glance, *this);
     if (search_cancel.load()) {
         perception_looks.Invalidate();
-        if (ps.End(sc, true, search_active)) {
+        if (EndPersonEvent(sc, true, now, events::Result::Canceled)) {
             perception_yaw.Stop(search_yaw);
             perception_pitch.Stop(search_motion.pitchServo());
             ESP_LOGI("STAGE1", "[SWEEP_DETECT_STOP] elapsed_ms=%lu", static_cast<unsigned long>(GetHAL().millis() - search_cancel_tick.load()));
             search_cancel.store(false);
         }
     }
-    if (!search_blocked && !gaze_moving && wake_pitch_pending.exchange(false)) {
-        const auto pitch_limits = search_motion.pitchServo().getAngleLimit();
-        const int target = std::clamp(100, pitch_limits.x, pitch_limits.y);
-        search_motion.movePitchWithSpeed(target, 150);
-        ESP_LOGI("STAGE1", "[PERSON_SEARCH] wake pitch=%d", target);
+    if (!search_blocked && !gaze_moving && wake_pitch_pending.load() && AcquireFaceAxis(sc, now, kPitch)) {
+        if (wake_pitch_pending.exchange(false)) {
+            const auto pitch_limits = search_motion.pitchServo().getAngleLimit();
+            const int target = std::clamp(100, pitch_limits.x, pitch_limits.y);
+            search_motion.movePitchWithSpeed(target, 150);
+            wake_pitch_completion_.Capture(search_motion.pitchServo(), now);
+            ESP_LOGI("STAGE1", "[PERSON_SEARCH] wake pitch=%d", target);
+        }
     }
     const int start = (search_blocked || gaze_moving || search_cancel.load()) ? 0 : search_start.exchange(0);
-    if (start != 0 && !ps.End(sc, true, search_active)) search_start.store(start);
+    if (start != 0 && !EndPersonEvent(sc, true, now, events::Result::Canceled)) search_start.store(start);
+    else if (start != 0 && !BeginPersonEvent(sc, now)) search_start.store(start);
     else if (start != 0) {
         perception_yaw.Stop(search_yaw);
         perception_pitch.Stop(search_motion.pitchServo());
@@ -392,7 +518,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
         ps.direction = (resume ? last_yaw_direction.load() : delta) < 0 ? -1 : 1;
         int measured_origin = 0;
         if (!search_yaw.tryGetCurrentAngle(measured_origin)) {
-            ps.running = false;
+            EndPersonEvent(sc, false, now, events::Result::Failed);
             search_start.store(start);
         }
         ps.origin = std::clamp(measured_origin + delta, search_limits.x, search_limits.y);
@@ -413,9 +539,10 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
         if (ps.epoch != motion_epoch_.load()) {
             // An epoch can change before an explicit actuator command arrives.
             // Stop the native sweep if we still own it; otherwise respect the new owner.
-            ps.End(sc, !ps.Superseded(search_yaw), search_active);
+            EndPersonEvent(sc, !ps.Superseded(search_yaw), now, events::Result::Canceled);
         } else if (search_blocked || ps.pausing) {
             ps.Pause(sc);
+            ReleasePersonYaw();
             if (!ps.commanded) ps.pausing = false;
         } else {
             int current = 0;
@@ -423,7 +550,10 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 if (ps.finish == PersonSearch::Finish::End) {
                     ESP_LOGI("STAGE1", "[PERSON_SEARCH] %s actual=%d target=%d ownership_released=1", ps.abnormal_end ? "aborted: stationary" : "arrival recorded", ps.finish_angle, ps.target);
                 } else ESP_LOGI("STAGE1", "[PERSON_SEARCH] cancelled: revision=%u current=%u", ps.revision, search_yaw.getCommandRevision());
-                ps.End(sc, false, search_active); // stall protection or another owner
+                const auto outcome = ps.finish == PersonSearch::Finish::End
+                    ? (ps.abnormal_end ? events::Result::Failed : events::Result::Completed)
+                    : events::Result::Canceled;
+                EndPersonEvent(sc, false, now, outcome); // stall protection or another owner
             } else if (ps.finish == PersonSearch::Finish::None && ps.commanded &&
                        ps.Sample(search_yaw, now, current, "yaw")) {
                 // Compare actual feedback to the logical boundary, not the
@@ -444,7 +574,8 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 if (ps.commanded) search_yaw.requestHardwareStop(ps.abnormal_end ? "search_stalled" : "search_complete");
                 if (ps.StopOwned(sc)) {
                     ESP_LOGI("STAGE1", "[PERSON_SEARCH] %s actual=%d target=%d", ps.abnormal_end ? "aborted: stationary" : "complete", ps.finish_angle, ps.target);
-                    ps.End(sc, false, search_active);
+                    const auto outcome = ps.abnormal_end ? events::Result::Failed : events::Result::Completed;
+                    EndPersonEvent(sc, false, now, outcome);
                 }
             } else if (ps.running && ps.finish == PersonSearch::Finish::Turn && !search_cancel.load()) {
                 const auto next_phase = ps.phase == PersonSearch::First ? PersonSearch::Reverse : PersonSearch::Return;
@@ -454,7 +585,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 // Never insert a hold command in between the two segments.
                 const int command_target = next_phase == PersonSearch::Return ? next_target
                     : search_endpoint_command(next_target, -ps.direction, kYawEndpointAllowance, search_limits.x, search_limits.y);
-                if (search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision, ps.commanded)) {
+                if (AcquirePersonYaw() && search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision, ps.commanded)) {
                     ps.commanded = true;
                     ps.phase = next_phase;
                     ps.target = next_target;
@@ -481,13 +612,13 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 }
                 const int command_target = ps.phase == PersonSearch::Return ? ps.target
                     : search_endpoint_command(ps.target, direction, kYawEndpointAllowance, search_limits.x, search_limits.y);
-                if (search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision)) {
+                if (AcquirePersonYaw() && search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision)) {
                     ps.commanded = true;
                     ps.last_poll = now;
                     ps.sampled = false;
                     ps.stationary = false;
                     ESP_LOGI("STAGE1", "[PERSON_SEARCH] segment phase=%d target=%d command=%d tolerance=%d", ps.phase, ps.target, command_target, kYawArrivalTolerance);
-                }
+                } else ReleasePersonYaw();
             }
         }
     }
@@ -501,7 +632,9 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
             fps.Pause(sc);
             ESP_LOGI("STAGE1", "[FACE_PITCH_SEARCH] stop pitch=%d", search_pitch.getCurrentAngle());
         }
+        auto completion = fps.completion;
         fps = FacePitchSearch{};
+        fps.completion = completion;
         if (face_pitch_epoch.load() != motion_epoch_.load()) face_pitch_requested.store(false);
     } else if (search_blocked || gaze_moving || ps.running || search_cancel.load()) {
         fps.Pause(sc);
@@ -544,7 +677,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 const bool measured_ok = segment_sample_valid || search_pitch.tryGetCurrentAngle(current);
                 if (measured_ok && fps.upward && current >= upper - kPitchArrivalTolerance) fps.upward = false;
                 const int target = fps.upward ? upper : lower;
-                if (lower < upper && measured_ok) {
+                if (lower < upper && measured_ok && AcquireFaceAxis(sc, now, kPitch)) {
                     // At both existing search bounds there is no safe outward
                     // allowance. Start from measured feedback and use the bound
                     // itself rather than moving outside the permitted range.
@@ -587,6 +720,8 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                     return;
                 }
                 if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured)) return;
+                if (!AcquireFaceAxis(sc, now, &servo == &yaw ? kYaw : kPitch)) return;
+                if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured)) return;
                 const auto limits = servo.getAngleLimit();
                 const int target = std::clamp(actual + delta, limits.x, limits.y);
                 if (&servo == &yaw && target != actual)
@@ -600,5 +735,6 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
             correct(pitch, perception_pitch, pitch_delta, "pitch");
         }
     }
+    ServiceFaceEvent(sc, now);
 }
 } // namespace stackchan::stage1

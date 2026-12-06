@@ -12,7 +12,11 @@ using Phase = SpeechEventPhase;
 int main() {
     SpeechEventSlot<Kind> slot;
     SpeechEventReceipt timer;
-    auto id = slot.Begin(Kind::Timer, 100, &timer);
+    AudioActivityToken activity{5,42,true};
+    auto id = slot.Begin(Kind::Timer, 100, &timer,activity);
+    assert(slot.Current().activity.generation == 42 && slot.Current().activity.external);
+    assert(slot.IdForReceipt(timer) == id && slot.IdForReceipt({}) == 0);
+    auto old_receipt = timer;
     assert(id && slot.CurrentKind() == Kind::Timer && SpeechResult(timer) == Result::Pending);
     assert(!slot.Begin(Kind::Dream, 200));
     assert(!slot.End(id, Result::Completed)); // Accepted is not played.
@@ -28,9 +32,11 @@ int main() {
     auto result = followup.Poll(1100, true, true, false, true, true);
     assert(result.ended && std::strcmp(result.ended, "parent_failed") == 0 && !followup.Active());
     assert(!slot.End(id, Result::Completed));
+    assert(!slot.Current().activity);
 
     auto next = slot.Begin(Kind::Timer, 2000, &timer);
     assert(next && next != id && !slot.Matches(id));
+    assert(slot.IdForReceipt(old_receipt) == 0 && slot.IdForReceipt(timer) == next);
     assert(!slot.Advance(id, Phase::Playing));
     assert(!slot.End(id, Result::Canceled));
     followup.Select(2000);

@@ -1,5 +1,6 @@
 #include "cores3_sd.h"
 #include "stackchan/config/low_battery.h"
+#include "stackchan/events/core/controller_events.h"
 #include "hal/board/config.h"
 
 #include <algorithm>
@@ -36,8 +37,24 @@ constexpr char kPrevious[] = "/sdcard/Backup/config.json";
 constexpr char kPreviousStage[] = "/sdcard/Backup/config.json.rotate";
 constexpr char kBackupDir[] = "/sdcard/Backup";
 constexpr size_t kMaxFileBytes = 96 * 1024;
-std::mutex storage_mutex;
-Config config;
+// Own the existing storage transaction lock and board configuration. All
+// public SD functions remain compatibility facades; no second bus lock.
+class StorageManager {
+public:
+    bool TryWhenIdle(bool (*callback)(void*), void* context);
+    void Configure(const Config& next);
+    bool WithMountedCard(bool (*operation)(const char*, void*), void* context, bool try_only);
+    bool ReadFile(const char* relative, std::string& data);
+    bool WriteFile(const char* relative, const std::string& data);
+    bool ReadConfig(std::string& data, const ConfigValidator& validate);
+    bool WriteConfig(const std::string& data);
+    ConfigSyncResult SyncConfig(const std::string& data, const ConfigValidator& validate);
+private:
+    class Access;
+    std::mutex storage_mutex;
+    Config config;
+};
+StorageManager storage_manager;
 
 void log_sd_memory(const char* stage) {
     ESP_LOGI(kTag, "[MEM_DIAG] %s internal=%u largest=%u psram=%u", stage,
@@ -93,9 +110,10 @@ bool verified_write(const std::string& path, const std::string& data) {
 
 // Constructor owns the LVGL lock, pin direction and mount for the WHOLE
 // file transaction, including FAT metadata writes and unmount.
-class Access {
+class StorageManager::Access {
 public:
-    explicit Access(bool try_only = false) : guard_(storage_mutex, std::defer_lock) {
+    explicit Access(StorageManager& owner, bool try_only = false)
+        : guard_(owner.storage_mutex, std::defer_lock), config(owner.config) {
         if (try_only) {
             if (!guard_.try_lock()) return;
         } else guard_.lock();
@@ -106,6 +124,12 @@ public:
             camera_guard_ = std::unique_lock<std::mutex>(*config.camera_mutex, std::try_to_lock);
             if (!camera_guard_.owns_lock()) return; // Do not interrupt an active capture.
         }
+        // The physical shared lock above remains authoritative. Publish the
+        // same exclusion in the common ledger for the entire transaction.
+        using namespace stackchan::events;
+        const auto mask = Mask(Resource::Storage) |
+            (config.camera_mutex ? Mask(Resource::Camera) : ResourceMask{0});
+        if (!stackchan::stage1::ManagedEvents().AcquireService(lease_, ServiceOwner::Storage, mask)) return;
         // No new LVGL flush can be submitted while this lock is held.
         if (!lvgl_port_lock(try_only ? 20 : 5000)) return;
         display_locked_ = true;
@@ -214,7 +238,10 @@ public:
     Access& operator=(const Access&) = delete;
 private:
     std::unique_lock<std::mutex> guard_;
+    const Config& config;
     std::unique_lock<std::mutex> camera_guard_;
+    // Destruct after Close() and before the physical mutexes are unlocked.
+    stackchan::events::ResourceLease lease_;
     bool display_locked_ = false;
     bool pin_switched_ = false;
     bool power_attempted_ = false;
@@ -357,32 +384,32 @@ bool write_config_locked(const std::string& text, const ConfigValidator& validat
 }
 } // namespace
 
-bool TryWhenIdle(bool (*callback)(void*), void* context) {
+bool StorageManager::TryWhenIdle(bool (*callback)(void*), void* context) {
     std::unique_lock<std::mutex> lock(storage_mutex, std::try_to_lock);
     return lock.owns_lock() && callback && callback(context);
 }
 
-void Configure(const Config& next) {
+void StorageManager::Configure(const Config& next) {
     std::lock_guard<std::mutex> lock(storage_mutex);
     config = next;
 }
 
-bool WithMountedCard(bool (*operation)(const char*, void*), void* context, bool try_only) {
-    Access access(try_only);
+bool StorageManager::WithMountedCard(bool (*operation)(const char*, void*), void* context, bool try_only) {
+    Access access(*this, try_only);
     if (!access.ready()) return false;
     const bool success = operation(kMount, context);
     return access.Close() && success;
 }
 
-bool ReadFile(const char* relative, std::string& data) {
+bool StorageManager::ReadFile(const char* relative, std::string& data) {
     data.clear();
     if (!safe_name(relative)) return false;
-    Access access;
+    Access access(*this);
     return access.ready() && read_locked(std::string(kMount) + "/" + relative, data);
 }
-bool WriteFile(const char* relative, const std::string& data) {
+bool StorageManager::WriteFile(const char* relative, const std::string& data) {
     if (!safe_name(relative) || data.size() > kMaxFileBytes) return false;
-    Access access;
+    Access access(*this);
     if (!access.ready()) return false;
     const std::string base = std::string(kMount) + "/" + relative;
     const std::string stage = base + ".stage";
@@ -432,10 +459,10 @@ ConfigRead read_config_locked(std::string& data, bool& recovered, bool strict,
 }
 } // namespace
 
-bool ReadConfig(std::string& data, const ConfigValidator& validate) {
+bool StorageManager::ReadConfig(std::string& data, const ConfigValidator& validate) {
     data.clear();
     if (!validate) return false;
-    Access access;
+    Access access(*this);
     if (!access.ready()) return false;
     bool from_backup = false;
     // The caller can also match a restoration journal checksum. Do not
@@ -443,17 +470,17 @@ bool ReadConfig(std::string& data, const ConfigValidator& validate) {
     return read_config_locked(data, from_backup, false, validate) == ConfigRead::Found;
 }
 
-bool WriteConfig(const std::string& data) {
-    Access access;
+bool StorageManager::WriteConfig(const std::string& data) {
+    Access access(*this);
     if (!access.ready()) return false;
     const bool ok = write_config_locked(data, ValidateJsonObject);
     return access.Close() && ok;
 }
 
-ConfigSyncResult SyncConfig(const std::string& data, const ConfigValidator& validate) {
+ConfigSyncResult StorageManager::SyncConfig(const std::string& data, const ConfigValidator& validate) {
     if (!validate || !is_json_object(data) || data.size() > kMaxFileBytes)
         return ConfigSyncResult::Failed;
-    Access access;
+    Access access(*this);
     if (!access.ready()) return ConfigSyncResult::Failed;
     std::string previous;
     bool recovered = false;
@@ -472,4 +499,13 @@ ConfigSyncResult SyncConfig(const std::string& data, const ConfigValidator& vali
     const bool ok = write_config_locked(data, validate);
     return access.Close() && ok ? ConfigSyncResult::Updated : ConfigSyncResult::Failed;
 }
+// Stable public entry points; callers keep the original transaction semantics.
+bool TryWhenIdle(bool (*callback)(void*), void* context) { return storage_manager.TryWhenIdle(callback, context); }
+void Configure(const Config& next) { storage_manager.Configure(next); }
+bool WithMountedCard(bool (*operation)(const char*, void*), void* context, bool try_only) { return storage_manager.WithMountedCard(operation, context, try_only); }
+bool ReadFile(const char* relative, std::string& data) { return storage_manager.ReadFile(relative, data); }
+bool WriteFile(const char* relative, const std::string& data) { return storage_manager.WriteFile(relative, data); }
+bool ReadConfig(std::string& data, const ConfigValidator& validate) { return storage_manager.ReadConfig(data, validate); }
+bool WriteConfig(const std::string& data) { return storage_manager.WriteConfig(data); }
+ConfigSyncResult SyncConfig(const std::string& data, const ConfigValidator& validate) { return storage_manager.SyncConfig(data, validate); }
 } // namespace stackchan::sd

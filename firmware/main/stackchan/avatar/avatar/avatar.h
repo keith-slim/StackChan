@@ -92,6 +92,25 @@ public:
         }
     }
 
+    // A cleanup callback may clear only the caption it actually displayed.
+    uint32_t speechRevision() const {
+        const auto& bubble = _key_elements.speechBubble;
+        return bubble ? bubble->presentationRevision() : 0;
+    }
+    bool clearSpeechIfCurrent(uint32_t revision) {
+        if (!revision || speechRevision() != revision) return false;
+        clearSpeech();
+        return true;
+    }
+    bool reserveSpeechPresentation() {
+        const auto& bubble = _key_elements.speechBubble;
+        return bubble && bubble->reservePresentation();
+    }
+    void releaseUnusedSpeechPresentation() {
+        const auto& bubble = _key_elements.speechBubble;
+        if (bubble) bubble->releaseUnusedPresentation();
+    }
+
     void setSpeechTextFont(void* font)
     {
         if (getKeyElements().speechBubble) {

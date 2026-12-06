@@ -20,6 +20,11 @@ void StartSpeechEffects(StackChan& stackchan, avatar::Emotion emotion);
 void UpdateSpeechEffects(StackChan& stackchan, avatar::Emotion emotion);
 void EndSpeechEffects(StackChan& stackchan);
 bool IsConversationFaceActive();
+// Normal speech/listening presentation shares the same visual ledger.
+// Caller holds the existing LVGL lock; scene-owned visuals are delegated.
+bool AcquireDisplayFace();
+bool DisplayFaceOwned();
+void ReleaseDisplayFace();
 Config GetConfig(); // Call under LVGL lock after Start().
 bool SetConfig(const Config& config); // Persist to NVS and apply; caller holds LVGL lock.
 void Start();               // Called only after the Xiaozhi avatar is created.

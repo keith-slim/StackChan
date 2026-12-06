@@ -5,7 +5,8 @@
  */
 #pragma once
 #include "../modifiable.h"
-#include "../event_timer.h"
+#include "../events/core/controller_events.h"
+#include "../events/core/event_scheduler.h"
 #include "../port_stage1/port_stage1.h"
 #include "../utils/random.h"
 #include <smooth_ui_toolkit.hpp>
@@ -24,7 +25,7 @@ public:
     IdleMotionModifier(uint32_t interval_min = 4000, uint32_t interval_max = 8000)
         : _interval_min(interval_min), _interval_max(interval_max)
     {
-        _next_tick = event_timer::Next(GetHAL().millis(), 1000);  // 启动 1 秒后开始第一次动作
+        _next_tick.Arm(GetHAL().millis(), 1000);  // 启动 1 秒后开始第一次动作
     }
 
     void pause()
@@ -35,23 +36,24 @@ public:
     {
         if (_paused) {
             _paused    = false;
-            _next_tick = event_timer::Next(GetHAL().millis(), 500);
+            _next_tick.Arm(GetHAL().millis(), 500);
         }
     }
 
     void _update(Modifiable& stackchan) override
     {
         const uint32_t now = GetHAL().millis();
-        if (!event_timer::Due(_next_tick, now)) return;
+        if (!_next_tick.Due(now)) return;
 
         // Always consume a due opportunity, even if a scene or a previous
         // movement owns the neck. Never begin a stale motion after it ends.
-        _next_tick = event_timer::Next(now, Random::getInstance().getInt(_interval_min, _interval_max));
+        _next_tick.Arm(now, Random::getInstance().getInt(_interval_min, _interval_max));
         if (_paused || !stackchan.hasAvatar() || stage1::IsIdleServoMotionBlocked() ||
             stage1::IsConversationFaceActive() || stackchan.motion().isModifyLocked() ||
             stackchan.motion().isMoving()) return;
 
-        perform_idle_motion(stackchan);
+        stage1::ManagedControllers().idle_motion.Run(stage1::ManagedEvents(), now, stackchan.motion(),
+            [&] { perform_idle_motion(stackchan); });
     }
 
 private:
@@ -105,7 +107,7 @@ private:
 
     uint32_t _interval_min;
     uint32_t _interval_max;
-    uint32_t _next_tick = 0;
+    events::EventScheduler::Deadline _next_tick;
     bool _paused        = false;
 };
 

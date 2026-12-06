@@ -1,5 +1,5 @@
 #pragma once
-#include "event_manager.h"
+#include "../events/speech/speech_event_base.h"
 #include "environment.h"
 #include "quiet_mode.h"
 #include "stage1_clock.h"
@@ -11,6 +11,9 @@
 #include <esp_timer.h>
 
 namespace stackchan::stage1 {
+inline bool CancelManagedSpeech(const SpeechEventReceipt& receipt) {
+    return Application::GetInstance().CancelAnnouncement(receipt);
+}
 struct AutomaticEventContext {
     Phase phase;
     uint32_t now;
@@ -18,47 +21,78 @@ struct AutomaticEventContext {
     bool weather_active;
     bool allow_remark;
 };
-class WeatherChangeEvent {
+class WeatherSpeechEvent final : public SpeechEventBase {
 public:
-    void Reset() { changes_ = weather::Changes{}; }
-    bool Tick(const AutomaticEventContext& context, bool available) {
+    WeatherSpeechEvent() : SpeechEventBase(events::Id(events::EventType::WeatherSpeech), 30) {}
+    void ResetTrigger() { changes_ = weather::Changes{}; }
+    bool Tick(LifecycleManager& manager, const AutomaticEventContext& context, bool available) {
         if (!context.weather_due) return false;
         const int64_t time_us = esp_timer_get_time();
         changes_.Observe(environment::ReadAppearance(), time_us, context.weather_active);
         if (!available || !changes_.Ready(time_us)) return false;
         const auto* config = voice::Current();
-        if (!config || !voice::Request(*config, "weather_change", changes_.Text())) return false;
+        events::Token accepted;
+        if (!config || !Offer(manager, context.now, [&](SpeechEventReceipt& receipt, events::Token token) {
+            return voice::RequestWithReceipt(*config, "weather_change", changes_.Text(), receipt, false, token);
+        }, nullptr, {}, &accepted, CancelManagedSpeech)) return false;
         changes_.Accepted(time_us);
-        ESP_LOGI("STAGE1", "[WEATHER_CHANGE] phase=requested transport=monologue text=%s",
-                 changes_.Text());
+        ESP_LOGI("STAGE1", "[WEATHER_CHANGE] phase=requested managed_id=%lu transport=monologue text=%s",
+                 static_cast<unsigned long>(accepted.generation), changes_.Text());
         return true;
     }
 private:
     weather::Changes changes_;
 };
-class ConversationRemarkEvent {
+class ConversationRemarkEvent final : public SpeechEventBase {
 public:
-    void Reset() {} // Application owns and clears the server authorization.
-    bool Tick(const AutomaticEventContext& context, bool available) {
+    ConversationRemarkEvent() : SpeechEventBase(events::Id(events::EventType::ConversationRemark), 20) {}
+    bool Tick(LifecycleManager& manager, const AutomaticEventContext& context, bool available) {
         if (!context.allow_remark) return false;
         const auto* config = voice::Current();
         const auto session = Application::GetInstance().TakeDueConversationRemark(
-            available, quiet_mode::Active());
+            available && Available(manager), quiet_mode::Active());
         constexpr unsigned kChancePercent = 30;
         return !session.empty() && config && config->monologue_enabled &&
-               esp_random() % 100 < kChancePercent &&
-               voice::Request(*config, "conversation_remark", session.c_str());
+               esp_random() % 100 < kChancePercent && Offer(manager, context.now, [&](SpeechEventReceipt& receipt, events::Token token) {
+                   return voice::RequestWithReceipt(*config, "conversation_remark", session.c_str(), receipt, false, token);
+               }, nullptr, {}, nullptr, CancelManagedSpeech);
     }
 };
-class MonologueEvent {
+class MonologueEvent final : public SpeechEventBase {
 public:
-    void Reset() {} // SpeechManager owns the persistent interval.
-    bool Tick(const AutomaticEventContext& context, bool available) {
+    MonologueEvent() : SpeechEventBase(events::Id(events::EventType::Monologue), 10) {}
+    bool Tick(LifecycleManager& manager, const AutomaticEventContext& context, bool available) {
         const auto* config = voice::Current();
-        return config && voice::TickMonologue(*config, context.phase, available, context.now);
+        if (!config || !voice::PollMonologue(*config, context.phase, available && Available(manager), context.now)) return false;
+        const bool accepted = Offer(manager, context.now, [&](SpeechEventReceipt& receipt, events::Token token) {
+            return voice::RequestDueMonologue(*config, context.now, &receipt, token);
+        }, nullptr, {}, nullptr, CancelManagedSpeech);
+        if (!Started()) voice::PollMonologue(*config, context.phase, false, context.now);
+        return accepted;
     }
 };
-// Add/remove independent speech events in this registry. Existing event
-// order is weather -> conversation remark -> monologue.
-using AutomaticEventManager = EventManager<AutomaticEventContext, WeatherChangeEvent, ConversationRemarkEvent, MonologueEvent>;
+
+// Trigger evaluation is deliberately ordered as before. Every trigger is
+// evaluated even if blocked, but execution and ownership use the shared core.
+class AutomaticEvents {
+public:
+    explicit AutomaticEvents(LifecycleManager& manager) : manager_(manager) {}
+    bool Initialize() {
+        if (!registered_) registered_ = manager_.Register(weather_) && manager_.Register(remark_) && manager_.Register(monologue_);
+        return registered_;
+    }
+    void Reset() { weather_.ResetTrigger(); }
+    bool Tick(const AutomaticEventContext& context, bool available) {
+        const bool weather = weather_.Tick(manager_, context, available);
+        const bool remark = remark_.Tick(manager_, context, available && !weather);
+        const bool monologue = monologue_.Tick(manager_, context, available && !weather && !remark);
+        return weather || remark || monologue;
+    }
+private:
+    LifecycleManager& manager_;
+    WeatherSpeechEvent weather_;
+    ConversationRemarkEvent remark_;
+    MonologueEvent monologue_;
+    bool registered_ = false;
+};
 } // namespace stackchan::stage1

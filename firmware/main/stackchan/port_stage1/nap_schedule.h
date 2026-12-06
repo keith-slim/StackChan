@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-#include "../event_timer.h"
+#include "../events/core/event_scheduler.h"
 
 namespace stackchan::stage1 {
 enum class NapReset : uint8_t { None, Config, Night, ClockInvalid, ManualNap, Full };
@@ -15,13 +15,13 @@ struct NapNotice {
 class NapSchedule {
 public:
     void Arm(uint32_t now, uint32_t delay) {
-        if (due_) return;
-        due_ = event_timer::Next(now, delay);
+        if (deadline_.Armed()) return;
+        deadline_.Arm(now, delay);
         notice_.scheduled_ms = delay;
     }
-    bool Armed() const { return due_ != 0; }
+    bool Armed() const { return deadline_.Armed(); }
     bool Due(uint32_t now) const {
-        return deferred_ || event_timer::Due(due_, now);
+        return deferred_ || deadline_.Due(now);
     }
     void Defer(uint32_t now) {
         if (!deferred_ && Due(now)) {
@@ -30,7 +30,7 @@ public:
         }
     }
     void Consume() {
-        due_ = 0;
+        deadline_.Clear();
         deferred_ = false;
     }
     void Reset(NapReset reason) {
@@ -43,7 +43,7 @@ public:
         return result;
     }
 private:
-    uint32_t due_ = 0;
+    events::EventScheduler::Deadline deadline_;
     bool deferred_ = false;
     NapNotice notice_{};
 };

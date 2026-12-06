@@ -1,6 +1,7 @@
 #include "../http_request_body.h"
 // Local Stage-1 settings page; independent of the Xiaozhi WebSocket.
 #include "stage1_web.h"
+#include "../controllers/lighting/lighting_controller.h"
 #include "event_log.h"
 #include "port_stage1.h"
 #include "voice_settings.h"
@@ -1027,8 +1028,100 @@ function logTime(event){
 function logGroupRow(event,label='',kind=''){
  return {events:[event],label,kind,result:'',turns:0};
 }
+// Managed lifecycle records use exact IDs, not timing-based association.
+// Keep pre-migration history and detailed legacy records readable.
+const lifecycleNames=['','手動睡眠要求','天気変化','さっきの話のひと言','独り言','挨拶','寝言','いびき','夢の感想','昼寝前の発話','音声テスト','会話','呼びかけへの返事','通知','返事音源準備','昼寝','夜間睡眠','起床','小芝居','ジェスチャー','人物探索','顔追従','目線そらし','ランダム首振り','ランダム表情','タッチ反応','RGBテスト','設定QR','低バッテリー'];
+// Identity is per boot, not just per numeric generation. Old archives can
+// contain the same ID after restarting, including a partial first session.
+function logEpochs(events){
+ const epochs=new Map();let epoch=0,last=null;
+ for(const event of events){
+  if(event.category==='起動'||(last!==null&&event.uptime_ms<last))++epoch;
+  epochs.set(event,epoch);last=event.uptime_ms;
+ }
+ return epochs;
+}
+function managedDetailId(message){
+ // Only IDs in the fixed log prefix are metadata. Never parse an ID-like
+ // substring inside the model's text, wake-reply phrase or weather payload.
+ const id=message.match(/^\[SPEECH\] kind=\w+ phase=\w+ managed_id=(\d+)\b/)?.[1]||
+  message.match(/^\[(?:WEATHER_CHANGE|WAKE_REPLY|THEATRE|NAP)\] phase=\w+ managed_id=(\d+)\b/)?.[1]||
+  (message.startsWith('Wake word detected:')?message.match(/\(state: \d+\) managed_id=(\d+)$/)?.[1]:null);
+ return id&&id!=='0'?id:null;
+}
+function groupLifecycleRecord(event, groups, managed, epochs){
+ const match=event.message.match(/^\[(?:SERVO_)?EVENT\] phase=(\w+) event_id=(\d+) parent_id=(\d+) type=(\d+) result=(\w+) elapsed_ms=(\d+)/);
+ if(!match)return false;
+ const [,phase,id,parent,type,result,elapsed]=match;
+ const key=epochs.get(event)+':'+id;
+ let entry=managed.get(key);
+ if(!entry){
+  entry=logGroupRow(event,lifecycleNames[Number(type)]||'イベント','lifecycle');
+  entry.lifecycleId=id;entry.lifecycleType=Number(type);entry.parentId=parent;
+  groups.push(entry);managed.set(key,entry);
+ }else entry.events.push(event);
+ if(phase==='start')entry.result='実行中';
+ if(phase==='end'){
+  entry.result=({completed:'完了',failed:'失敗',canceled:'中断',timeout:'タイムアウト',skipped:'見送り'})[result]||result;
+  entry.result+=' '+(Number(elapsed)/1000).toFixed(1)+'秒';
+  managed.delete(key);
+ }else if(phase==='stopping')entry.result='停止確認中';
+ return true;
+}
+// Retain the established legacy display (turn counts, nap schedule, cache
+// preparation sections). Join new lifecycle rows only on an explicit ID.
+// Unidentified old log entries keep their existing interpretation.
+function reconcileLifecycleGroups(groups,epochs){
+ const keyFor=(event,id)=>epochs.get(event)+':'+id;
+ const lifecycle=new Map(),anchors=new Map(),legacy=[];
+ for(const group of groups){
+  if(group.lifecycleId)lifecycle.set(keyFor(group.events[0],group.lifecycleId),group);
+  else if(!group.merged){legacy.push(group);legacy.push(...(group.cacheGroups||[]));}
+ }
+ // A wake reply or wake greeting is a child of the same conversation, not
+ // another conversation turn. Other dependencies retain their own rows.
+ function root(key){
+  const child=lifecycle.get(key);
+  if(child&&[5,12].includes(child.lifecycleType)&&child.parentId!=='0'){
+   const parent=keyFor(child.events[0],child.parentId);
+   if(lifecycle.get(parent)?.lifecycleType===11)return parent;
+  }
+  return key;
+ }
+ function combine(target,source){
+  if(target===source)return;
+  target.events=[...new Set([...target.events,...source.events])].sort((a,b)=>
+   epochs.get(a)-epochs.get(b)||a.sequence-b.sequence);
+  source.merged=true;
+ }
+ for(const group of legacy){
+  const keys=new Set(group.events.map(event=>{
+   const id=managedDetailId(event.message);return id?root(keyFor(event,id)):null;
+  }).filter(Boolean));
+  // Do not glue two distinct executions together merely because the old
+  // time-based grouping happened to put their diagnostics in one row.
+  if(keys.size!==1)continue;
+  const key=keys.values().next().value;
+  const previous=anchors.get(key);
+  if(previous&&previous!==group){
+   // A conversation row carries turn count and cached-reply sections;
+   // prefer it when another partial row refers to that same exact event.
+   const primary=group.kind==='conversation'&&previous.kind!=='conversation'?group:previous;
+   const other=primary===group?previous:group;
+   combine(primary,other);anchors.set(key,primary);
+  }else anchors.set(key,group);
+ }
+ for(const [key,group] of lifecycle){
+  const ownerKey=root(key),owner=anchors.get(ownerKey)||lifecycle.get(ownerKey);
+  if(!owner||owner===group)continue;
+  combine(owner,group);
+  if(group.lifecycleType===12&&group.result.startsWith('完了'))owner.wakeReplyPlayed=true;
+  if(ownerKey===key&&(!owner.result||owner.result==='進行中'))owner.result=group.result;
+ }
+ return groups.filter(group=>!group.merged);
+}
 function groupNormalLogs(events){
- const groups=[],finishedSpeech=new Map();
+ const groups=[],finishedSpeech=new Map(),managed=new Map(),epochs=logEpochs(events);
  let active=null,theatre=null,scheduled=null,boot=null,tail=null,nap=null,napSchedule=null,gazeConversation=null;
  let replyCache=null,wakePrelude=false,pendingWake=null;
  let pendingReplyCaches=[];
@@ -1053,7 +1146,9 @@ function groupNormalLogs(events){
  for(const event of events){
   if(active?.endedAt!==undefined&&event.uptime_ms-active.endedAt>3000)finish('終了',active.endedAt);
   const text=event.message;
+  if(groupLifecycleRecord(event,groups,managed,epochs))continue;
   if(event.category==='起動'){
+   managed.clear();
    if(nap){nap.result='終了記録なし';nap=null;}
    if(napSchedule){napSchedule.result='再起動';napSchedule=null;}
    gazeConversation=null;
@@ -1106,7 +1201,7 @@ function groupNormalLogs(events){
    }
    continue;
   }
-  const skit=text.match(/^\[THEATRE\] phase=(started|ended) name=(.*)$/);
+  const skit=text.match(/^\[THEATRE\] phase=(started|ended) (?:managed_id=\d+ )?name=(.*)$/);
   if(skit){
    if(skit[1]==='started')finish('終了記録なし',event.uptime_ms);
    if(skit[1]==='ended'&&theatre&&theatre.label===skit[2]){
@@ -1255,7 +1350,7 @@ function groupNormalLogs(events){
   }
  }
  if(pendingWake&&pendingWake.events.length)pendingWake.result='会話開始待ち';
- return groups.filter(group=>!group.merged);
+ return reconcileLifecycleGroups(groups,epochs);
 }
 // Keep the full chronological records in SD and the API. In the browser,
 // routine transport/PCM internals are a second level of detail, not separate
@@ -1266,13 +1361,13 @@ function normalLogDiagnostic(entry){
   return /\bphase=(?:completed|playback_drained|tts_stop)\b/.test(message)&&
    !/\b(?:drop|outside|fail|stale)=[1-9]\d*/.test(message);
  if(/^\[SPEECH\] kind=\w+ phase=(?:sent|tts_start|tts_stop|server_stream_completed)\b/.test(message))return true;
- if(/^\[SPEECH\] kind=\w+ phase=requested trigger=automatic transport=ws12800$/.test(message))return true;
+ if(/^\[SPEECH\] kind=\w+ phase=requested (?:managed_id=\d+ )?trigger=automatic transport=ws12800$/.test(message))return true;
  if(/^WebSocket handshake done,|^Websocket disconnected \(requested\)/.test(message))return true;
  return false;
 }
 function groupServoLogs(events){
- const groups=[];
- let tracking=null,normal=null,gaze=null;
+ const groups=[],managed=new Map(),epochs=logEpochs(events);
+ let tracking=null,normal=null,gaze=null,lastUptime=null;
  const outcomes={completed:'完了',canceled:'中断',stall:'過負荷保護',interrupted:'中断',replaced:'別動作へ移行'};
  const priority={completed:0,replaced:1,canceled:2,interrupted:2,stall:3};
  const periodic=/^\[SERVO_(?:CYCLE|DISPATCH|UART|IO|RX_RESYNC|BUS|WRITE_RATE|WRITE_ACK|RX_HEADER|RX_LAST|STALL_BUS)\]/;
@@ -1283,7 +1378,10 @@ function groupServoLogs(events){
   normal=null;
  }
  for(const event of events){
+  if(lastUptime!==null&&event.uptime_ms<lastUptime)managed.clear();
+  lastUptime=event.uptime_ms;
   const text=event.message;
+  if(groupLifecycleRecord(event,groups,managed,epochs))continue;
   const gazePhase=text.match(/^\[SERVO_GAZE\] phase=(start|hold|return|end)\b/)?.[1];
   if(gazePhase){
    if(gazePhase==='start'||!gaze){
@@ -1349,7 +1447,7 @@ function groupServoLogs(events){
   tracking.sections.at(-1).events.push(event);
   if(marker==='stopped'){tracking.result='終了';tracking=null;}
  }
- return groups;
+ return reconcileLifecycleGroups(groups,epochs);
 }
 function logDetail(entry){
  const line=document.createElement('div'),time=document.createElement('time');line.className='log-line';
@@ -1381,7 +1479,7 @@ function renderLogEntries(events,group){
    const next=first.message.match(/phase=scheduled delay_minutes=(\d+)/)?.[1];
    const dream=item.kind==='sleep_talk'&&item.events.map(entry=>entry.message.match(/\bdream=([^ ]+)/)?.[1]).find(Boolean);
    const weatherText=item.kind==='weather_change'&&item.events.map(entry=>
-    entry.message.match(/^\[WEATHER_CHANGE\] phase=requested transport=monologue text=(.*)$/)?.[1]).find(Boolean);
+    entry.message.match(/^\[WEATHER_CHANGE\] phase=requested (?:managed_id=\d+ )?transport=monologue text=(.*)$/)?.[1]).find(Boolean);
    const parentText=next?'次回は'+next+'分後':dream?'夢：'+dream:weatherText|| (first.category==='起動'?first.message:'');
    if(parentText){
     const parent=document.createElement('div');parent.className='log-parent';parent.textContent=parentText;content.append(parent);
@@ -2011,14 +2109,8 @@ esp_err_t TriggerAction(httpd_req_t* req) {
             if (color || random) {
                 // Same admission for starting and automatically resuming the test.
                 LvglLockGuard lock;
-                if (CanRunRgbTest()) {
-                    if (random) accepted = GetHAL().startRandomRgbTest();
-                    else {
-                        stackchan::rgb_test::Apply(*color);
-                        accepted = true;
-                    }
-                    if (accepted) ESP_LOGI(TAG, "RGB test: %s", name + 4);
-                }
+                accepted = RequestRgbTest(name + 4);
+                if (accepted) ESP_LOGI(TAG, "RGB test: %s", name + 4);
             }
         } else {
             accepted = RequestCue(name);

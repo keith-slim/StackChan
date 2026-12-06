@@ -1,5 +1,6 @@
 #pragma once
 #include <speech_event_lifecycle.h>
+#include "../events/core/event_manager.h"
 #include <cstdint>
 #include <utility>
 
@@ -26,15 +27,18 @@ public:
         phase_ = Phase::Parent;
         since_ = now;
     }
-    bool Attach(SpeechEventReceipt receipt) {
+    events::Token ParentToken() const { return parent_token_; }
+    bool Attach(SpeechEventReceipt receipt, events::Token parent_token = {}) {
         if (!NeedsParent() || !receipt) return false;
         parent_ = std::move(receipt);
+        parent_token_ = parent_token;
         return true;
     }
     bool Clear() {
         const bool was_active = Active();
         phase_ = Phase::Idle;
         parent_.reset();
+        parent_token_ = {};
         pause_started_ = false;
         since_ = pause_at_ = 0;
         return was_active;
@@ -95,6 +99,7 @@ private:
     Decision End(const char* reason) { Clear(); return {false, reason}; }
     Phase phase_ = Phase::Idle;
     SpeechEventReceipt parent_;
+    events::Token parent_token_{};
     uint32_t since_ = 0, pause_at_ = 0;
     bool pause_started_ = false;
 };

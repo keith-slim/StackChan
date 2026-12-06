@@ -112,6 +112,7 @@ public:
         }
 
         stackchan.avatar().setSpeech(_target_speech);
+        _caption_revision = stackchan.avatar().speechRevision();
     }
 
     void _on_end(Modifiable& stackchan) override
@@ -120,11 +121,12 @@ public:
             return;
         }
 
-        stackchan.avatar().clearSpeech();
+        stackchan.avatar().clearSpeechIfCurrent(_caption_revision);
     }
 
 private:
     std::string _target_speech;
+    uint32_t _caption_revision = 0;
 };
 
 }  // namespace stackchan

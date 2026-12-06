@@ -117,6 +117,10 @@ public:
         if (!enabled) test_allowed_ = false;
     }
 
+    bool TestRandomRequested() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return test_random_;
+    }
     void CancelRandom() {
         std::lock_guard<std::mutex> lock(mutex_);
         CancelRandomLocked();

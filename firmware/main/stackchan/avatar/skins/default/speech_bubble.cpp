@@ -6,6 +6,7 @@
 #include "default.h"
 #include <algorithm>
 #include "../../speech_text_layout.h"
+#include "../../../events/core/controller_events.h"
 
 using namespace uitk;
 using namespace uitk::lvgl_cpp;
@@ -209,6 +210,8 @@ void DefaultSpeechBubble::setSpeech(std::string_view text)
         return;
     }
 
+    if (!presentation_.Show(stage1::ManagedEvents())) return;
+
     // 新しい文章を設定
     _text->setText(text);
 
@@ -278,11 +281,18 @@ void DefaultSpeechBubble::clearSpeech()
     setVisible(false);
 }
 
+bool DefaultSpeechBubble::reservePresentation()
+{
+    return presentation_.Reserve(stage1::ManagedEvents());
+}
+
 void DefaultSpeechBubble::setVisible(bool visible)
 {
+    if (visible && !presentation_.Visible() && !presentation_.Show(stage1::ManagedEvents())) return;
     SpeechBubble::setVisible(visible);
-
     _container->setHidden(!visible);
+    // Release only after the actual widget is hidden.
+    if (!visible) presentation_.Hide();
 }
 
 void DefaultSpeechBubble::setTextFont(void* font)

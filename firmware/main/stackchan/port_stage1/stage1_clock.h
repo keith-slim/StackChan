@@ -2,7 +2,7 @@
 // StackChan stage 1: deterministic, hardware-independent daily / nap / theatre state.
 // All times are monotonic milliseconds; local time is used only for day/night boundaries.
 #include <cstdint>
-#include "../event_timer.h"
+#include "../events/core/event_scheduler.h"
 #include "nap_schedule.h"
 
 namespace stackchan::stage1 {
@@ -28,6 +28,19 @@ struct Config {
     uint16_t nap_sleep_min_minutes = 5;
     uint16_t nap_sleep_max_minutes = 15;
 };
+inline bool ValidConfig(const Config& c) {
+    return c.wake_minute < 1440 && c.sleep_minute < 1440 &&
+           c.wake_minute != c.sleep_minute && c.nap_chance <= 100 &&
+           c.nap_chance % 5 == 0 &&
+           c.theatre_min_seconds >= 10 && c.theatre_max_seconds <= 3600 &&
+           c.theatre_min_seconds <= c.theatre_max_seconds &&
+           c.theatre_min_seconds % 10 == 0 && c.theatre_max_seconds % 10 == 0 &&
+           c.nap_idle_min_minutes >= 1 && c.nap_idle_max_minutes <= 1440 &&
+           c.nap_idle_min_minutes <= c.nap_idle_max_minutes &&
+           c.nap_sleep_min_minutes >= 1 && c.nap_sleep_max_minutes <= 1440 &&
+           c.nap_sleep_min_minutes <= c.nap_sleep_max_minutes;
+}
+
 struct Inputs {
     uint32_t ms;
     uint16_t minute;
@@ -61,16 +74,7 @@ inline constexpr uint32_t kSleepSettleMaxMs = 2000;
 class Clock {
 public:
     bool SetConfig(const Config& cfg) {
-        if (cfg.wake_minute >= 1440 || cfg.sleep_minute >= 1440 ||
-            cfg.wake_minute == cfg.sleep_minute || cfg.nap_chance > 100 ||
-            cfg.nap_chance % 5 != 0 ||
-            cfg.theatre_min_seconds < 10 || cfg.theatre_max_seconds > 3600 ||
-            cfg.theatre_min_seconds > cfg.theatre_max_seconds ||
-            cfg.theatre_min_seconds % 10 || cfg.theatre_max_seconds % 10 ||
-            cfg.nap_idle_min_minutes < 1 || cfg.nap_idle_max_minutes > 1440 ||
-            cfg.nap_idle_min_minutes > cfg.nap_idle_max_minutes ||
-            cfg.nap_sleep_min_minutes < 1 || cfg.nap_sleep_max_minutes > 1440 ||
-            cfg.nap_sleep_min_minutes > cfg.nap_sleep_max_minutes) return false;
+        if (!ValidConfig(cfg)) return false;
         if (cfg_.naps != cfg.naps || cfg_.nap_chance != cfg.nap_chance ||
             cfg_.nap_idle_min_minutes != cfg.nap_idle_min_minutes ||
             cfg_.nap_idle_max_minutes != cfg.nap_idle_max_minutes ||
@@ -79,18 +83,21 @@ public:
             cfg_.wake_minute != cfg.wake_minute || cfg_.sleep_minute != cfg.sleep_minute)
             nap_.Reset(NapReset::Config);
         cfg_ = cfg;
-        idle_due_ = 0;
+        idle_due_.Clear();
         return true;
     }
     const Config& GetConfig() const { return cfg_; }
     Phase CurrentPhase() const { return phase_; }
+    // A resource-delayed scene starts its visual timeline only on admission.
+    // The selected nap draw and its independent deadline are not repeated.
+    void PresentationStarted(uint32_t now) { phase_at_ = now; }
     uint32_t DrowsyDurationMs() const {
         return phase_ == Phase::NapDrowsy && !manual_nap_ ? kNapDrowsyMs : kNightDrowsyMs;
     }
     // Theatre keeps its missed-opportunity policy; naps have their own deadline.
     void DiscardDueTheatre(uint32_t now, uint32_t random) {
         if (cfg_.theatre)
-            event_timer::DiscardDue(idle_due_, now, [&] { return TheatreDelay(random); });
+            idle_due_.DiscardDue(now, [&] { return TheatreDelay(random); });
     }
     // Called also on Runtime paths that return before Step (cue/conversation).
     void MaintainNapSchedule(uint32_t now, uint16_t minute, bool valid,
@@ -147,7 +154,8 @@ public:
         phase_ = Phase::Boot;
         kind_ = Kind::None;
         dream_ = -1;
-        idle_due_ = phase_at_ = dream_due_ = dream_hide_ = 0;
+        idle_due_.Clear();
+        phase_at_ = dream_due_ = dream_hide_ = 0;
         night_temp_ms_ = 120000;
         manual_nap_ = silent_night_ = false;
         last_kind_ = Kind::None;
@@ -220,7 +228,7 @@ public:
         // 昼寝はタイマーか RequestWake() で起こす。待機状態の揺れでは中断しない。
         if ((!in.standby || in.activity) && phase_ != Phase::NapSleep && phase_ != Phase::NapWake) {
             if (phase_ != Phase::Awake) Enter(Phase::Awake, in.ms);
-            idle_due_ = 0;
+            idle_due_.Clear();
             return Snapshot(in.ms, day);
         }
         switch (phase_) {
@@ -266,15 +274,15 @@ public:
                 break;
             }
             if (cfg_.theatre) {
-                if (!idle_due_) idle_due_ = event_timer::Next(in.ms, TheatreDelay(in.random));
-                if (event_timer::Due(idle_due_, in.ms)) {
+                if (!idle_due_.Armed()) idle_due_.Arm(in.ms, TheatreDelay(in.random));
+                if (idle_due_.Due(in.ms)) {
                     const auto last = static_cast<uint8_t>(last_kind_);
                     const auto slot = static_cast<uint8_t>(in.random % (last ? 6 : 7));
                     const auto index = static_cast<uint8_t>(slot + 1 + (last && slot >= last - 1 ? 1 : 0));
                     kind_ = static_cast<Kind>(index);
                     last_kind_ = kind_;
                     Enter(Phase::Theatre, in.ms);
-                    idle_due_ = 0;
+                    idle_due_.Clear();
                     // Theatre retains priority; the single nap draw waits.
                     DiscardDueTheatre(in.ms, in.random);
                     nap_.Defer(in.ms);
@@ -331,7 +339,7 @@ private:
         phase_at_ = now;
         kind_ = phase == Phase::Theatre ? kind_ : Kind::None;
         dream_ = -1;
-        idle_due_ = 0;
+        idle_due_.Clear();
     }
     uint32_t Elapsed(uint32_t now) const { return now - phase_at_; }
     State Snapshot(uint32_t now, bool day, NapDraw draw = NapDraw::None) const {
@@ -343,7 +351,8 @@ private:
     Kind last_kind_ = Kind::None;
     int8_t dream_ = -1;
     WakeReason wake_reason_ = WakeReason::None;
-    uint32_t phase_at_ = 0, idle_due_ = 0;
+    uint32_t phase_at_ = 0;
+    events::EventScheduler::Deadline idle_due_;
     NapSchedule nap_;
     uint32_t nap_sleep_ms_ = 0, dream_due_ = 0, dream_hide_ = 0;
     uint32_t night_temp_ms_ = 120000;

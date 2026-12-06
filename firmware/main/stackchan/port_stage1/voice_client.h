@@ -6,11 +6,15 @@
 #include "event_followup.h"
 #include <cstdint>
 
+#include "../events/core/event_manager.h"
 namespace stackchan::stage1::voice {
 enum class Kind : uint8_t {
     None, Bedtime, Morning, Touch, Timer, Snore, SleepTalk
 };
+bool BindLifecycle(events::EventManager<events::kEventCapacity>& manager);
 bool Request(const Settings& config, const char* kind, const char* text, bool manual = false);
+bool RequestWithReceipt(const Settings& config, const char* kind, const char* text,
+                        SpeechEventReceipt& receipt, bool manual = false, events::Token token = {});
 bool IsBusy(); // Queued/generating/playing voice; used for scene ordering.
 uint8_t SleepSoundPlaying(); // 0=none, 1=snore, 2=sleep talk; actual playback.
 void Cancel(); // Invalidate a stale nap voice, not a greeting or conversation.
@@ -18,7 +22,7 @@ void Cancel(); // Invalidate a stale nap voice, not a greeting or conversation.
 // All methods below are called by the Stage-1 update under its LVGL lock.
 void Reset();
 void SceneChanged(Phase phase, uint32_t now);
-void QueueScene(Kind kind);
+void QueueScene(Kind kind, events::Token parent = {});
 Activity CurrentActivity();
 void TickScene(const Settings& config, Phase phase, uint32_t now);
 void SelectFollowup(uint32_t now);
@@ -34,8 +38,9 @@ bool SleepActive();
 Kind FinishSleep(const Settings& config, uint32_t now); // Exact event receipt, not global idle.
 bool Due(Kind kind, uint32_t now);
 void DiscardDueSleep(const Settings& config, uint32_t now);
-bool RequestSleep(Kind kind, const Settings& config, const char* text, uint32_t now);
+bool RequestSleep(Kind kind, const Settings& config, const char* text, uint32_t now, events::Token parent = {});
 // S3-style automatic monologue scheduler. It reuses the Stage-1 update task,
 // so no additional FreeRTOS task stack is allocated.
-bool TickMonologue(const Settings& config, Phase phase, bool eligible, uint32_t now);
+bool PollMonologue(const Settings& config, Phase phase, bool eligible, uint32_t now);
+bool RequestDueMonologue(const Settings& config, uint32_t now, SpeechEventReceipt* receipt = nullptr, events::Token token = {});
 }

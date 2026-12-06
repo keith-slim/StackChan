@@ -225,6 +225,8 @@ public:
     void releaseConversationRgbColor();
     void setConversationRandomRgb();
     bool startRandomRgbTest();
+    bool isRandomRgbTestRequested();
+    void stopRandomRgbTest();
     void cancelRandomRgb();
     void updateRandomRgb(bool test_allowed, bool shutdown);
     void setSleepRgbBlackout(bool enabled);

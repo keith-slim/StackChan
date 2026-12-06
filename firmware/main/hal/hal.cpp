@@ -17,6 +17,7 @@
 #include "stackchan/storage/nvs_snapshot.h"
 #include "stackchan/storage/factory_reset.h"
 #include "stackchan/port_stage1/event_log.h"
+#include "stackchan/controllers/lighting/lighting_controller.h"
 #include "stackchan/config/server_boot_policy.h"
 #include <stackchan/config/low_battery.h>
 #include "stackchan/speech_mouth.h"
@@ -281,7 +282,7 @@ static void _stackchan_update_task(void* param)
         LvglLockGuard lock;
         GetStackChan().update();
         const bool shutdown = stackchan::low_battery::Active();
-        GetHAL().updateRandomRgb(!shutdown && stackchan::stage1::CanRunRgbTest(), shutdown);
+        stackchan::stage1::TickRgbTest(!shutdown && stackchan::stage1::CanRunRgbTest(), shutdown);
         if (shutdown) continue;
 
         if (!hal_bridge::is_xiaozhi_ready()) {

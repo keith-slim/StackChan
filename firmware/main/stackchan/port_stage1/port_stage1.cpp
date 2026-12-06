@@ -16,10 +16,14 @@
 #include "quiet_mark.h"
 #include "environment.h"
 #include "weather_face.h"
-#include "automatic_events.h"
+#include "../core/stackchan_runtime.h"
+#include "../services/settings/settings_manager.h"
 #include "resource_manager.h"
 #include "scene_controllers.h"
 #include "speech_effects.h"
+#include "../controllers/lighting/lighting_controller.h"
+#include "../controllers/subtitle/subtitle_controller.h"
+#include "../controllers/presentation_lease.h"
 #include <stackchan/avatar/skins/default/default.h>
 #include <stackchan/avatar/face_snapshot.h>
 #include <stackchan/avatar/decorators/decorators.h>
@@ -31,16 +35,15 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_log.h>
-#include <nvs.h>
 #include <esp_err.h>
 #include <atomic>
 #include <algorithm>
 #include <ctime>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <cmath>
 
-extern "C" void stackchan_nvs_commit_observer(void);
 
 namespace stackchan::stage1 {
 namespace {
@@ -57,9 +60,12 @@ std::atomic<uint32_t> speech_motion_epoch{0};
 std::atomic<uint32_t> speech_led_epoch{0};
 std::atomic<bool> owns_auto{false};
 std::atomic<int> queued_cue{-1};
-std::atomic<bool> manual_sleep_requested{false};
-std::atomic<uint32_t> manual_sleep_requested_at{0};
+StackChanRuntime event_runtime;
+PresentationLease display_face{events::ServiceOwner::ExpressionPresentation, SceneEvent::kFace};
+auto& manual_sleep = event_runtime.manual_sleep;
+auto& automatic_events = event_runtime.automatic_events;
 TrackingController tracking_controller(speech_motion_epoch);
+GazeController gaze_controller;
 // LVGL is owned by Update(). Head pad/voice tasks only set these flags.
 std::atomic<uint8_t> wake_intents{0}; // touch=1, wake word=2
 std::atomic<bool> sleep_wake_eligible{false};
@@ -67,81 +73,8 @@ std::atomic<bool> wake_reply_prepare_allowed{false};
 std::atomic<bool> wake_reply_play_allowed{false};
 std::atomic<bool> wake_sequence_active{false};
 constexpr const char* LOG_TAG = "STAGE1";
-constexpr const char* CONFIG_NS = "sc_stage1";
 
-AutomaticEventManager automatic_events;
 
-bool ValidConfig(const Config& c) {
-    return c.wake_minute < 1440 && c.sleep_minute < 1440 &&
-           c.wake_minute != c.sleep_minute && c.nap_chance <= 100 &&
-           c.nap_chance % 5 == 0 &&
-           c.theatre_min_seconds >= 10 && c.theatre_max_seconds <= 3600 &&
-           c.theatre_min_seconds <= c.theatre_max_seconds &&
-           c.theatre_min_seconds % 10 == 0 && c.theatre_max_seconds % 10 == 0 &&
-           c.nap_idle_min_minutes >= 1 && c.nap_idle_max_minutes <= 1440 &&
-           c.nap_idle_min_minutes <= c.nap_idle_max_minutes &&
-           c.nap_sleep_min_minutes >= 1 && c.nap_sleep_max_minutes <= 1440 &&
-           c.nap_sleep_min_minutes <= c.nap_sleep_max_minutes;
-}
-
-Config LoadConfig() {
-    Config cfg{}; // Preserve the stage-1 defaults when no settings exist.
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(CONFIG_NS, NVS_READONLY, &handle);
-    if (err == ESP_ERR_NVS_NOT_FOUND) return cfg;
-    if (err != ESP_OK) {
-        ESP_LOGW(LOG_TAG, "config NVS open failed: %s; using defaults", esp_err_to_name(err));
-        return cfg;
-    }
-    uint8_t theatre = cfg.theatre, naps = cfg.naps;
-    // Missing keys retain their defaults, allowing forward-compatible upgrades.
-    nvs_get_u16(handle, "wake_min", &cfg.wake_minute);
-    nvs_get_u16(handle, "sleep_min", &cfg.sleep_minute);
-    nvs_get_u8(handle, "theatre", &theatre);
-    nvs_get_u8(handle, "naps", &naps);
-    nvs_get_u8(handle, "nap_chance", &cfg.nap_chance);
-    nvs_get_u16(handle, "theatre_lo", &cfg.theatre_min_seconds);
-    nvs_get_u16(handle, "theatre_hi", &cfg.theatre_max_seconds);
-    nvs_get_u16(handle, "nap_idle_lo", &cfg.nap_idle_min_minutes);
-    nvs_get_u16(handle, "nap_idle_hi", &cfg.nap_idle_max_minutes);
-    nvs_get_u16(handle, "nap_sleep_lo", &cfg.nap_sleep_min_minutes);
-    nvs_get_u16(handle, "nap_sleep_hi", &cfg.nap_sleep_max_minutes);
-    nvs_close(handle);
-    if (theatre > 1 || naps > 1) return Config{};
-    cfg.theatre = theatre != 0;
-    cfg.naps = naps != 0;
-    if (!ValidConfig(cfg)) {
-        ESP_LOGW(LOG_TAG, "invalid stage-1 NVS config; using defaults");
-        return Config{};
-    }
-    return cfg;
-}
-
-bool SaveConfig(const Config& cfg) {
-    if (!ValidConfig(cfg)) return false;
-    nvs_handle_t handle;
-    const esp_err_t opened = nvs_open(CONFIG_NS, NVS_READWRITE, &handle);
-    if (opened != ESP_OK) {
-        ESP_LOGE(LOG_TAG, "config NVS open failed: %s", esp_err_to_name(opened));
-        return false;
-    }
-    esp_err_t err = nvs_set_u16(handle, "wake_min", cfg.wake_minute);
-    if (err == ESP_OK) err = nvs_set_u16(handle, "sleep_min", cfg.sleep_minute);
-    if (err == ESP_OK) err = nvs_set_u8(handle, "theatre", cfg.theatre ? 1 : 0);
-    if (err == ESP_OK) err = nvs_set_u8(handle, "naps", cfg.naps ? 1 : 0);
-    if (err == ESP_OK) err = nvs_set_u8(handle, "nap_chance", cfg.nap_chance);
-    if (err == ESP_OK) err = nvs_set_u16(handle, "theatre_lo", cfg.theatre_min_seconds);
-    if (err == ESP_OK) err = nvs_set_u16(handle, "theatre_hi", cfg.theatre_max_seconds);
-    if (err == ESP_OK) err = nvs_set_u16(handle, "nap_idle_lo", cfg.nap_idle_min_minutes);
-    if (err == ESP_OK) err = nvs_set_u16(handle, "nap_idle_hi", cfg.nap_idle_max_minutes);
-    if (err == ESP_OK) err = nvs_set_u16(handle, "nap_sleep_lo", cfg.nap_sleep_min_minutes);
-    if (err == ESP_OK) err = nvs_set_u16(handle, "nap_sleep_hi", cfg.nap_sleep_max_minutes);
-    if (err == ESP_OK) err = nvs_commit(handle);
-    nvs_close(handle);
-    if (err == ESP_OK) stackchan_nvs_commit_observer();
-    else ESP_LOGE(LOG_TAG, "config NVS save failed: %s", esp_err_to_name(err));
-    return err == ESP_OK;
-}
 
 // Scene-specific payload only. The shared voice manager owns the dependency,
 // completion receipt, deadline and release of the linked event.
@@ -155,7 +88,7 @@ void CancelDreamRemark(const char* reason = "interrupted") {
 }
 // The scene chooses the utterance and dream context; voice_client owns
 // queueing, audio lifecycle, completion/retry timing, and error rearming.
-void VoiceTick(Phase old_phase, const State& state, uint32_t now) {
+void VoiceTick(Phase old_phase, const State& state, uint32_t now, events::Token scene) {
     const auto* config = voice::Current();
     const bool entered = old_phase != state.phase;
     if (entered) {
@@ -171,17 +104,17 @@ void VoiceTick(Phase old_phase, const State& state, uint32_t now) {
     if (entered) {
         switch (state.phase) {
         case Phase::NightMessage:
-            if (config->bedtime[0]) voice::QueueScene(voice::Kind::Bedtime);
+            if (config->bedtime[0]) voice::QueueScene(voice::Kind::Bedtime, scene);
             break;
         case Phase::MorningWake:
-            if (config->morning[0]) voice::QueueScene(voice::Kind::Morning);
+            if (config->morning[0]) voice::QueueScene(voice::Kind::Morning, scene);
             break;
         case Phase::NapWake:
         case Phase::NightWake:
             if (state.wake_reason == WakeReason::Touch && config->touch[0])
-                voice::QueueScene(voice::Kind::Touch);
+                voice::QueueScene(voice::Kind::Touch, scene);
             else if (!quiet && state.wake_reason == WakeReason::Timer && config->timer[0])
-                voice::QueueScene(voice::Kind::Timer);
+                voice::QueueScene(voice::Kind::Timer, scene);
             // Wake-word speech belongs to Xiaozhi; never queue a duplicate.
             break;
         case Phase::NapSleep:
@@ -212,7 +145,7 @@ void VoiceTick(Phase old_phase, const State& state, uint32_t now) {
             std::snprintf(prompt + used, sizeof(prompt) - used,
                           "\n見ている夢は「%s」です。この夢に合った寝言にしてください。", name);
         }
-        if (voice::RequestSleep(voice::Kind::SleepTalk, *config, prompt, now)) {
+        if (voice::RequestSleep(voice::Kind::SleepTalk, *config, prompt, now, scene)) {
             ESP_LOGI(LOG_TAG, "[SPEECH] kind=sleep_talk phase=requested dream=%s",
                      avatar_dream::Name(motif) ? avatar_dream::Name(motif) : "なし");
             // Sleep talk won this tick; any simultaneous snore is discarded.
@@ -222,7 +155,7 @@ void VoiceTick(Phase old_phase, const State& state, uint32_t now) {
         avatar_dream::EndTalk();
     }
     if (voice::Due(voice::Kind::Snore, now))
-        voice::RequestSleep(voice::Kind::Snore, *config, config->snore, now);
+        voice::RequestSleep(voice::Kind::Snore, *config, config->snore, now, scene);
 }
 uint32_t last_status_log_at = 0;
 bool status_logged = false;
@@ -230,14 +163,37 @@ bool status_logged = false;
 enum class Cue : int { Nod, ShakeHead, TiltHead, Happy, Surprise, Shy, Count };
 const char* const cue_names[] = {"nod", "shake_head", "tilt_head", "happy_move", "surprise_move", "shy_move"};
 
+// Stable across Runtime resets: a stopping scene may still own a physical
+// command. Clock retains the only schedule and phase-transition policy.
+struct SceneLeaseState {
+    events::Token token;
+    events::Token predecessor; // retained across asynchronous scene handoff
+    MotionCompletion motion;
+    bool cleaned = false;
+    bool handoff = false;
+    std::optional<State> pending;
+    std::atomic<bool> pending_active{false};
+    void ClearPending() { pending.reset(); predecessor = {}; pending_active.store(false); }
+    void Defer(const State& state) { pending = state; pending_active.store(true); }
+    template<class Work>
+    void TrackMotion(StackChan& sc, uint32_t now, Work work) {
+        auto& m = sc.motion();
+        const auto yaw = m.yawServo().getCommandRevision();
+        const auto pitch = m.pitchServo().getCommandRevision();
+        work();
+        motion.CaptureChanged(m, now, yaw, pitch);
+    }
+};
+SceneLeaseState scene_lease;
+
 struct Runtime {
     TheatreController theatre;
+    events::Token theatre_token;
     bool scene_face_saved = false;
     avatar::FaceSnapshot saved_face;
     // The S3 conversation face owns only visuals; stage-1 still owns
     // scheduling, servo actions, sleep and the existing chat/audio flow.
     ConversationFaceController conversation;
-    GazeController gaze;
     Clock schedule;
     Phase phase = Phase::Boot;
     Kind kind = Kind::None;
@@ -250,12 +206,13 @@ struct Runtime {
     bool own_face = false;
     bool own_led = false;
     bool cue_active = false;
+    events::Token cue_event;
     Cue cue = Cue::Nod;
     uint32_t cue_at = 0;
     uint8_t cue_step = 0;
     uint32_t last_sleep_elapsed = 0;
     bool waking_from_sleep = false;
-    bool own_speech = false;
+    uint32_t own_speech = 0; // exact displayed caption revision
     WakeReason last_wake_reason = WakeReason::None;
     // Restore the visibility of the existing avatar features after the
     // S3 Startled overlay, without modifying their expression or geometry.
@@ -340,8 +297,13 @@ struct Runtime {
     }
     void EndConversation(StackChan& sc) {
         if (Application::GetInstance().GetDeviceState() != kDeviceStateListening)
-            gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
+            gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
         conversation.End(sc);
+    }
+    void FinishInterruptedCue(uint32_t now) {
+        cue_active = false;
+        if (cue_event) event_runtime.manager.Complete(cue_event, now, events::Result::Canceled);
+        cue_event = {};
     }
     void BeginConversation(StackChan& sc, ConversationPose pose, uint32_t now) {
         if (pose == ConversationPose::None) { EndConversation(sc); return; }
@@ -353,10 +315,11 @@ struct Runtime {
             RestoreNightBacklight();
             Release(sc, true);
             sc.prepareFaceTakeover();
-            cue_active = false;
+            FinishInterruptedCue(now);
             queued_cue.store(-1);
             phase = Phase::Boot;
             schedule.ResetScene();
+            if (!AcquireDisplayFace()) return;
             conversation.Capture(sc);
         }
         conversation.SetPose(pose, now);
@@ -367,7 +330,7 @@ struct Runtime {
         rest.reset();
         avatar_dream::End();
     }
-    static void LogTheatre(const char* phase, Kind kind) {
+    static void LogTheatre(const char* phase, Kind kind, events::Token token) {
         const char* name = "小芝居";
         switch (kind) {
             case Kind::Sneeze: name = "くしゃみ"; break;
@@ -379,16 +342,17 @@ struct Runtime {
             case Kind::Yawn: name = "あくび"; break;
             case Kind::None: break;
         }
-        ESP_LOGI(LOG_TAG, "[THEATRE] phase=%s name=%s", phase, name);
+        ESP_LOGI(LOG_TAG, "[THEATRE] phase=%s managed_id=%u name=%s", phase,
+                 static_cast<unsigned>(token.generation), name);
     }
-    void Release(StackChan& sc, bool restore) {
-        if (phase == Phase::Theatre && own_face) LogTheatre("ended", kind);
+    void ReleaseRaw(StackChan& sc, bool restore) {
+        if (phase == Phase::Theatre && own_face) LogTheatre("ended", kind, theatre_token);
         // Releasing a sleep scene must restore other LED owners as well.
         GetHAL().setSleepRgbBlackout(false);
         // Also covers explicit activity/gesture interruptions which do not
         // pass through Begin(), so night sleep never leaves the LCD dark.
         RestoreNightBacklight();
-        if (own_speech) { sc.avatar().clearSpeech(); own_speech = false; }
+        if (own_speech) { sc.avatar().clearSpeechIfCurrent(own_speech); own_speech = 0; }
         ClearVisuals();
         wake_sequence_active.store(false);
         if (startled_face_active) {
@@ -411,7 +375,17 @@ struct Runtime {
         sleep.ResetYawn();
         owns_auto.store(false);
     }
-    void Begin(StackChan& sc, Phase next, Kind next_kind, uint32_t now) {
+    void Release(StackChan& sc, bool restore) {
+        scene_lease.ClearPending();
+        if (scene_lease.token) {
+            const uint32_t now = GetHAL().millis();
+            scene_lease.TrackMotion(sc, now, [&] { ReleaseRaw(sc, restore); });
+            scene_lease.cleaned = true;
+            scene_lease.handoff = false;
+            event_runtime.manager.Complete(scene_lease.token, now, events::Result::Canceled);
+        } else ReleaseRaw(sc, restore);
+    }
+    void Begin(StackChan& sc, Phase next, Kind next_kind, uint32_t now, events::Token token = {}) {
         if (phase == next && kind == next_kind) return;
         if (next != Phase::NightSleep) RestoreNightBacklight();
         if ((SleepPreparing(phase) || Sleeping(phase)) &&
@@ -421,12 +395,12 @@ struct Runtime {
         }
         // Preserve the pre-automation face/pose across a multi-step night/nap scene.
         const bool continuing = own_face && Auto(next);
-        if (!continuing && Auto(next)) sc.prepareFaceTakeover();
-        if (own_speech) { sc.avatar().clearSpeech(); own_speech = false; }
+        // Face takeover is performed before managed admission.
+        if (own_speech) { sc.avatar().clearSpeechIfCurrent(own_speech); own_speech = 0; }
         if (continuing) {
-            if (phase == Phase::Theatre) LogTheatre("ended", kind);
+            if (phase == Phase::Theatre) LogTheatre("ended", kind, theatre_token);
             ClearVisuals();
-        } else Release(sc, true);
+        } else ReleaseRaw(sc, true);
         if (next == Phase::NapWake || next == Phase::NightWake) {
             waking_from_sleep = Sleeping(phase);
             last_sleep_elapsed = now - phase_at;
@@ -473,7 +447,7 @@ struct Runtime {
             // transport untouched; this is not an extra TTS worker.
             if (!words || !*words) return;
             av.setSpeech(words);
-            own_speech = true;
+            own_speech = av.speechRevision();
         };
         auto color = [&](uint8_t r,uint8_t g,uint8_t b) {
             if (led_held) return;
@@ -482,7 +456,8 @@ struct Runtime {
             sc.rightNeonLight().setColor(r,g,b);
         };
         if (next == Phase::Theatre) {
-            LogTheatre("started", next_kind);
+            theatre_token = token;
+            LogTheatre("started", next_kind, theatre_token);
             switch(next_kind) {
             case Kind::Sneeze: av.setEmotion(avatar::Emotion::Doubt); move_relative(0,-90,250); color(55,55,75); break;
             case Kind::Hiccup: av.setEmotion(avatar::Emotion::Doubt); move_relative(0,30,200); color(60,50,30); break;
@@ -614,10 +589,7 @@ struct Runtime {
         } else dream.reset();
     }
     void BeginCue(StackChan& sc, Cue request, uint32_t now) {
-        // Never discard an autonomous scene's original pose. The caller only
-        // starts a cue when no scene is in control.
-        Release(sc, true);
-        if (idle.load()) sc.prepareFaceTakeover();
+        // The caller has released the previous visual owner before admission.
         cue = request;
         cue_at = now;
         cue_step = 0;
@@ -637,6 +609,7 @@ struct Runtime {
                           uint8_t r, uint8_t g, uint8_t b) {
             if (own_face) sc.avatar().setEmotion(face);
             motion.moveRelativeFrom(scene_motion.Saved(), delta_yaw, delta_pitch, speed);
+            event_runtime.controllers.gesture.Capture(motion, now);
             if (own_face && !led_held) {
                 own_led = true;
                 sc.leftNeonLight().setColor(r,g,b);
@@ -679,16 +652,21 @@ struct Runtime {
                 ++cue_step;
                 const auto target = TestShakeTarget(cue_step);
                 motion.moveRelativeFrom(scene_motion.Saved(), target.yaw, target.pitch, target.speed);
+                event_runtime.controllers.gesture.Capture(motion, now);
             }
         } else if (cue == Cue::Nod) {
             // A deeper nod than the previous -80 unit movement.
             if (cue_step == 0 && elapsed >= 650) {
                 motion.moveRelativeFrom(scene_motion.Saved(), 0, 0, 270);
+                event_runtime.controllers.gesture.Capture(motion, now);
                 cue_step = 1;
             }
         } else if (cue_step == 0 && elapsed >= 400) {
             cue_step = 1;
-            if (cue == Cue::Happy) motion.moveRelativeFrom(scene_motion.Saved(), kTestHappySecond.yaw, kTestHappySecond.pitch, kTestHappySecond.speed);
+            if (cue == Cue::Happy) {
+                motion.moveRelativeFrom(scene_motion.Saved(), kTestHappySecond.yaw, kTestHappySecond.pitch, kTestHappySecond.speed);
+                event_runtime.controllers.gesture.Capture(motion, now);
+            }
         }
         const uint32_t finish_ms =
             cue == Cue::ShakeHead ? 2400 :
@@ -707,16 +685,129 @@ struct Runtime {
             Release(sc, true);
             phase = Phase::Boot;
             schedule.ResetScene();
+            if (cue_event) event_runtime.manager.Complete(cue_event, now);
+            cue_event = {};
         }
     }
 };
 Runtime r;
 
-ResourceManager::Activity CurrentResources() {
+SceneEvent* SceneFor(Phase phase) {
+    auto& c = event_runtime.controllers;
+    switch (phase) {
+        case Phase::NapDrowsy: case Phase::NapYawn: case Phase::NapSleep: return &c.nap;
+        case Phase::NightDrowsy: case Phase::NightMessage: case Phase::NightYawn: case Phase::NightSleep: return &c.night_sleep;
+        case Phase::NapWake: case Phase::NightWake: case Phase::MorningWake: return &c.wake_up;
+        case Phase::Theatre: return &c.theatre;
+        default: return nullptr;
+    }
+}
+bool StopScene(void* owner, const events::Context& context, events::Result) {
+    auto& sc = *static_cast<StackChan*>(owner);
+    if (!scene_lease.cleaned) {
+        scene_lease.ClearPending();
+        scene_lease.TrackMotion(sc, context.now, [&] { r.ReleaseRaw(sc, true); });
+        r.phase = Phase::Boot;
+        r.schedule.ResetScene();
+        scene_lease.cleaned = true;
+    }
+    if (!scene_lease.handoff)
+        event_runtime.manager.ReleaseStoppedResources(context.token,
+            SceneEvent::kFace | SceneEvent::kLight | SceneEvent::kBacklight);
+    if (!scene_lease.motion.Poll(sc.motion(), context.now)) return false;
+    scene_lease.token = {};
+    scene_lease.motion.Reset();
+    return true;
+}
+bool BeginManagedScene(StackChan& sc, State& next, uint32_t now) {
+    auto& manager = event_runtime.manager;
+    auto* target = SceneFor(next.phase);
+    const bool changed = r.phase != next.phase || r.kind != next.kind;
+    if (!changed && !target) return true;
+    if (scene_lease.token && target && scene_lease.token.type == target->Describe().type &&
+        manager.Status(scene_lease.token.type) == events::State::Running) {
+        if (changed) scene_lease.TrackMotion(sc, now, [&] { r.Begin(sc, next.phase, next.kind, now, scene_lease.token); });
+        return true;
+    }
+    if (scene_lease.token && manager.Status(scene_lease.token.type) == events::State::Running) {
+        if (target) {
+            // A sleep-to-wake handoff retains the existing face snapshot,
+            // but stops the old timed motion before transferring ownership.
+            scene_lease.TrackMotion(sc, now, [&] {
+                if (Runtime::SleepPreparing(r.phase) || Runtime::Sleeping(r.phase)) sc.motion().cancelTimedMove();
+            });
+            scene_lease.handoff = true;
+            scene_lease.predecessor = scene_lease.token;
+        } else {
+            scene_lease.TrackMotion(sc, now, [&] { r.Begin(sc, next.phase, next.kind, now); });
+            scene_lease.handoff = false;
+        }
+        scene_lease.cleaned = true;
+        manager.Complete(scene_lease.token, now);
+    }
+    if (!target) {
+        if (changed && r.phase != next.phase) r.Begin(sc, next.phase, next.kind, now);
+        return true;
+    }
+    if (scene_lease.token) return false; // stop acknowledgement is outstanding
+    // The existing RGB test is suspended before a scene takes the LEDs.
+    TickRgbTest(false, false);
+    if (!r.own_face) sc.prepareFaceTakeover();
+    tracking_controller.PauseAll(sc);
+    tracking_controller.ServiceFaceEvent(sc, now);
+    auto extra = SceneEvent::kLight;
+    if (!r.scene_motion.Held() && (next.phase != Phase::Theatre || next.kind != Kind::Yawn))
+        extra |= SceneEvent::kNeck;
+    if (target == &event_runtime.controllers.night_sleep) extra |= SceneEvent::kBacklight;
+    if (!manager.ResourcesAvailable(target->Describe().resources | extra)) return false;
+    scene_lease.cleaned = false;
+    scene_lease.handoff = false;
+    scene_lease.motion.Reset();
+    return target->Offer(manager, now, [&](const events::Context& context) {
+        scene_lease.TrackMotion(sc, now, [&] { r.Begin(sc, next.phase, next.kind, now, context.token); });
+        return events::Result::Running;
+    }, &scene_lease.token, &sc, StopScene, scene_lease.predecessor, events::Dependency::AfterSuccess, nullptr, extra);
+}
+
+bool TryStartGesture(StackChan& sc, Cue cue, uint32_t now) {
+    auto& manager = event_runtime.manager;
+    auto& gesture = event_runtime.controllers.gesture;
+    const bool face = idle.load();
+    const auto resources = GestureEvent::kNeck | (face ? GestureEvent::kFace : 0);
+    if (manager.Status(events::Id(events::EventType::Gesture)) != events::State::Idle) return false;
+    if (face && manager.Status(events::Id(events::EventType::TouchReaction)) == events::State::Running)
+        sc.prepareFaceTakeover();
+    if (!manager.ResourcesAvailable(resources)) return false;
+    r.Release(sc, true);
+    if (face) sc.prepareFaceTakeover();
+    return gesture.Offer(manager, now, [&](const events::Context&) {
+        r.BeginCue(sc, cue, now);
+        return events::Result::Running;
+    }, &r.cue_event, &sc,
+    [](void* owner, const events::Context& context, events::Result) {
+        auto& stackchan = *static_cast<StackChan*>(owner);
+        if (r.cue_active) {
+            r.cue_active = false;
+            r.Release(stackchan, true);
+            r.phase = Phase::Boot;
+            r.schedule.ResetScene();
+        }
+        // The controller's final target/restore may still be moving after
+        // the visual sequence ends. Retain the lease until its exact command
+        // settles or a newer existing hardware owner replaces it.
+        event_runtime.manager.ReleaseStoppedResources(context.token, GestureEvent::kFace);
+        return event_runtime.controllers.gesture.Settled(stackchan.motion(), context.now);
+    }, {}, events::Dependency::AfterSuccess,
+    [](void*, const events::Context&) {
+        return r.cue_active ? events::Result::Running : events::Result::Canceled;
+    }, face ? GestureEvent::kFace : 0);
+}
+
+ActivityPolicy::Activity CurrentResources() {
     const auto activity = voice::CurrentActivity();
     return {idle.load(), activity.AudioReserved(), activity.followup_pending,
             r.conversation.Pose() != ConversationPose::None, r.cue_active,
-            wake_sequence_active.load(), manual_sleep_requested.load()};
+            wake_sequence_active.load(), manual_sleep.Pending()};
 }
 
 struct SpeechEffectsRuntime {
@@ -724,6 +815,8 @@ struct SpeechEffectsRuntime {
     bool active = false;
     bool has_emotion = false;
     bool owns_neck = false;
+    bool neck_pending = false;
+    events::Token neck_event;
     bool motion_blocked = false;
     bool at_origin = true;
     avatar::Emotion emotion = avatar::Emotion::Neutral;
@@ -735,6 +828,7 @@ struct SpeechEffectsRuntime {
     unsigned nod_step = 0;
 
     void Arm(StackChan& sc) {
+        if (neck_event) StopNeck(GetHAL().millis(), events::Result::Canceled);
         *this = SpeechEffectsRuntime{};
         armed = true;
         motion_epoch = speech_motion_epoch.load();
@@ -748,28 +842,75 @@ struct SpeechEffectsRuntime {
                !r.own_face;
     }
 
-    bool MotionAvailable(StackChan& sc) {
+    bool CanCommand(StackChan& sc) const {
         auto& motion = sc.motion();
-        if (speech_motion_epoch.load() != motion_epoch || r.cue_active ||
-            queued_cue.load() >= 0 ||
-            !SceneAvailable() || r.scene_motion.Owned() || motion.isModifyLocked() || sc.avatar().isModifyLocked() ||
-            (owns_neck && (yaw_revision != motion.yawServo().getCommandRevision() ||
-                           pitch_revision != motion.pitchServo().getCommandRevision()))) {
-            // A newer owner must never be undone by a delayed speech restore.
-            motion_blocked = true;
-            owns_neck = false;
-            tracking_controller.SetSpeechPaused(false);
-        }
-        return !motion_blocked;
+        return !motion_blocked && speech_motion_epoch.load() == motion_epoch && !r.cue_active &&
+            queued_cue.load() < 0 && SceneAvailable() && !r.scene_motion.Owned() &&
+            !motion.isModifyLocked() && !sc.avatar().isModifyLocked() &&
+            (!owns_neck || (yaw_revision == motion.yawServo().getCommandRevision() &&
+                            pitch_revision == motion.pitchServo().getCommandRevision()));
     }
-
-    void Target(StackChan& sc, int yaw, int pitch, int speed) {
-        if (!MotionAvailable(sc)) return;
+    void IssueTarget(StackChan& sc, int yaw, int pitch, int speed, uint32_t now) {
         auto& motion = sc.motion();
         motion.moveRelativeFrom(origin, yaw, pitch, speed);
         yaw_revision = motion.yawServo().getCommandRevision();
         pitch_revision = motion.pitchServo().getCommandRevision();
         at_origin = yaw == 0 && pitch == 0;
+        event_runtime.controllers.gesture.Capture(motion, now);
+    }
+    bool FinishPhysical(const events::Context& context) {
+        // This callback can outlive the audio event. Restore only the exact
+        // command still owned by this speech, then wait for both axes.
+        auto& sc = GetStackChan();
+        if (neck_event == context.token) {
+            if (owns_neck && !at_origin && CanCommand(sc))
+                IssueTarget(sc, 0, 0, 200, context.now);
+            neck_event = {};
+            owns_neck = neck_pending = false;
+            tracking_controller.SetSpeechPaused(false);
+        }
+        return event_runtime.controllers.gesture.Settled(sc.motion(), context.now);
+    }
+    void StopNeck(uint32_t now, events::Result result = events::Result::Completed) {
+        if (neck_event) event_runtime.manager.Complete(neck_event, now, result);
+        neck_event = {};
+        owns_neck = neck_pending = false;
+        tracking_controller.SetSpeechPaused(false);
+    }
+    bool MotionAvailable(StackChan& sc) {
+        if (!CanCommand(sc) || (neck_event && !event_runtime.manager.IsRunning(neck_event))) {
+            // A newer owner must never be undone by a delayed speech restore.
+            motion_blocked = true;
+            StopNeck(GetHAL().millis(), events::Result::Canceled);
+        }
+        return !motion_blocked;
+    }
+    bool StartNeck(StackChan& sc, uint32_t now) {
+        if (!MotionAvailable(sc)) return false;
+        auto& manager = event_runtime.manager;
+        auto& gesture = event_runtime.controllers.gesture;
+        if (!manager.ResourcesAvailable(GestureEvent::kNeck)) return false;
+        const auto speech = Application::GetInstance().CurrentSpeechActivity();
+        events::Token parent{speech.type, speech.generation};
+        if (!parent) parent = manager.External().Current(events::Id(events::EventType::Conversation));
+        if (parent && !manager.IsRunning(parent)) return false;
+        return gesture.Offer(manager, now, [&](const events::Context& context) {
+            tracking_controller.SetSpeechPaused(true);
+            tracking_controller.Invalidate();
+            origin = sc.motion().getCurrentAngles();
+            neck_event = context.token;
+            owns_neck = true;
+            neck_pending = false;
+            IssueTarget(sc, preset.yaw, preset.pitch, preset.speed, now);
+            return events::Result::Running;
+        }, &neck_event, this,
+        [](void* owner, const events::Context& context, events::Result) {
+            return static_cast<SpeechEffectsRuntime*>(owner)->FinishPhysical(context);
+        }, parent, parent ? events::Dependency::Concurrent : events::Dependency::AfterSuccess);
+    }
+    void Target(StackChan& sc, int yaw, int pitch, int speed) {
+        if (!neck_event || !MotionAvailable(sc)) return;
+        IssueTarget(sc, yaw, pitch, speed, GetHAL().millis());
     }
 
     void Set(StackChan& sc, avatar::Emotion next, uint32_t now) {
@@ -781,24 +922,20 @@ struct SpeechEffectsRuntime {
         nod_step = 0;
         if (speech_led_epoch.load() == led_epoch && SceneAvailable()) {
             if (next == avatar::Emotion::Happy || next == avatar::Emotion::Fun)
-                GetHAL().setConversationRandomRgb();
+                SetConversationRandomLighting();
             else
-                GetHAL().setConversationRgbColor(preset.red, preset.green, preset.blue);
+                SetConversationLighting(preset.red, preset.green, preset.blue);
         }
         if (MotionAvailable(sc)) {
-            auto& motion = sc.motion();
             if (preset.speed == 0) {
                 if (owns_neck && !at_origin) Target(sc, 0, 0, 200);
-            } else {
-                if (!owns_neck) {
-                    tracking_controller.SetSpeechPaused(true);
-                    tracking_controller.Invalidate();
-                    origin = motion.getCurrentAngles();
-                    owns_neck = true;
-                    yaw_revision = motion.yawServo().getCommandRevision();
-                    pitch_revision = motion.pitchServo().getCommandRevision();
-                }
+                neck_pending = false;
+            } else if (owns_neck) {
                 Target(sc, preset.yaw, preset.pitch, preset.speed);
+            } else {
+                // A tracking stop ACK can still be outstanding. Retry only
+                // within this emotion's original gesture time window.
+                neck_pending = !StartNeck(sc, now) && !motion_blocked;
             }
         }
         ESP_LOGI(LOG_TAG, "[EMOTION_EFFECT] emotion=%d rgb=%u,%u,%u neck=%d",
@@ -808,19 +945,19 @@ struct SpeechEffectsRuntime {
     }
 
     void Tick(StackChan& sc, uint32_t now) {
-        if (!active || !owns_neck || !MotionAvailable(sc)) return;
+        if (!active || (!owns_neck && !neck_pending) || !MotionAvailable(sc)) return;
         const auto elapsed = now - changed_at;
         // Release the tracking hold as soon as the finite gesture is done.
         // The perception worker still avoids HTTP while audio is playing.
         const uint32_t finish_ms = preset.shake ? 2400 : preset.happy_sway ? 1250 :
             preset.nods ? preset.nods * 2 * preset.step_ms + 400 : 1200;
         if (elapsed >= finish_ms) {
-            if (!at_origin) Target(sc, 0, 0, 200);
-            owns_neck = false;
-            tracking_controller.SetSpeechPaused(false);
-            ESP_LOGI(LOG_TAG, "[EMOTION_EFFECT] gesture complete; tracking released");
+            StopNeck(now);
+            ESP_LOGI(LOG_TAG, "[EMOTION_EFFECT] gesture complete; awaiting exact stop");
             return;
         }
+        if (neck_pending && !StartNeck(sc, now)) return;
+        if (!owns_neck) return;
         if (preset.shake) {
             if (nod_step < 4 && elapsed >= (nod_step + 1) * kTestShakeStepMs) {
                 ++nod_step;
@@ -850,10 +987,9 @@ struct SpeechEffectsRuntime {
 
     void End(StackChan& sc) {
         if (active) {
-            if (MotionAvailable(sc) && owns_neck && !at_origin)
-                Target(sc, 0, 0, 200);
+            StopNeck(GetHAL().millis());
             if (speech_led_epoch.load() == led_epoch)
-                GetHAL().releaseConversationRgbColor();
+                ReleaseConversationLighting();
         }
         tracking_controller.SetSpeechPaused(false);
         tracking_controller.Invalidate();
@@ -873,11 +1009,10 @@ void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool inter
     const bool in_conversation = !idle.load() && !greeting && app.GetDeviceState() != kDeviceStateIdle;
     const bool allowed = allowed_phase && !interrupted_by_user && !in_conversation &&
         !r.cue_active && r.conversation.Pose() == ConversationPose::None &&
-        !manual_sleep_requested.load() && !quiet_mode::Active() &&
+        !manual_sleep.Pending() && !quiet_mode::Active() &&
         !dream_remark_cancel_requested.exchange(false);
-    const auto& bubble = sc.avatar().getKeyElements().speechBubble;
     const bool ready = voice::TickFollowup(now, allowed, state.phase == Phase::NapWake,
-                                          bubble && bubble->getVisible());
+                                          SubtitleController::PresentationPending());
     if (!voice::FollowupActive()) {
         dream_remark_motif = avatar_dream::Motif::None;
         dream_remark_cancel_requested.store(false);
@@ -899,7 +1034,59 @@ void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool inter
 }
 }
 
+ControllerEventManager& ManagedEvents() { return event_runtime.manager; }
+ControllerEvents& ManagedControllers() { return event_runtime.controllers; }
+
+// Existing sleep/wake and explicit gestures may still own the face/LEDs.
+// Their original presentation callbacks are delegates of that owner, not
+// competing claims. Only the normal display path needs a separate lease.
+bool ScenePresentationOwns(events::ResourceMask mask) {
+    auto owns = [&](events::Token token) {
+        return token && (event_runtime.manager.Resources().Held(token) & mask) == mask;
+    };
+    return r.own_face && (owns(scene_lease.token) || (r.cue_active && owns(r.cue_event)));
+}
+bool AcquireDisplayFace() {
+    return ScenePresentationOwns(SceneEvent::kFace) || display_face.Acquire(event_runtime.manager);
+}
+bool DisplayFaceOwned() { return display_face.Held(); }
+void ReleaseDisplayFace() { display_face.Release(); }
+
+
+// Audio-owner bridge: only the shared metadata ledger is accessed here.
+// No LVGL/servo work, no wait on the Stage1 update task.
+static_assert(static_cast<uint16_t>(AudioActivityType::Conversation) == events::Id(events::EventType::Conversation));
+static_assert(static_cast<uint16_t>(AudioActivityType::WakeReply) == events::Id(events::EventType::WakeReply));
+static_assert(static_cast<uint16_t>(AudioActivityType::Notification) == events::Id(events::EventType::Notification));
+static_assert(static_cast<uint16_t>(AudioActivityType::WakeReplyPreparation) == events::Id(events::EventType::WakeReplyPreparation));
+static_assert(static_cast<uint16_t>(AudioActivityType::Greeting) == events::Id(events::EventType::Greeting));
+static_assert(static_cast<uint16_t>(AudioActivityType::LowBattery) == events::Id(events::EventType::LowBattery));
+static_assert(kActivityAudioOutput == events::Mask(events::Resource::AudioOutput));
+static_assert(kActivityAudioInput == events::Mask(events::Resource::AudioInput));
+static_assert(kActivityLiveSession == events::Mask(events::Resource::LiveSession));
+static_assert(static_cast<uint8_t>(AudioActivityResult::Completed) == static_cast<uint8_t>(events::Result::Completed));
+static_assert(static_cast<uint8_t>(AudioActivityResult::Skipped) == static_cast<uint8_t>(events::Result::Skipped));
+extern "C" uint32_t stackchan_audio_event_begin(uint16_t type, uint32_t parent, uint32_t mask) {
+    return ManagedEvents().External().Begin(type, GetHAL().millis(), mask,
+        parent ? events::Token{events::Id(events::EventType::Conversation), parent} : events::Token{}).generation;
+}
+extern "C" bool stackchan_audio_event_acquire(uint16_t type, uint32_t generation, uint32_t mask) {
+    return ManagedEvents().External().Acquire({type,generation},mask);
+}
+extern "C" bool stackchan_audio_event_holds(uint16_t type, uint32_t generation, uint32_t mask) {
+    return (ManagedEvents().Resources().Held({type,generation}) & mask) == mask;
+}
+extern "C" void stackchan_audio_event_finish(uint16_t type, uint32_t generation, bool external, uint8_t result) {
+    if (external) ManagedEvents().External().Finish({type,generation}, GetHAL().millis(), static_cast<events::Result>(result));
+    else ManagedEvents().ReleaseCompletedExternalResources({type,generation}, SpeechEventBase::kResources);
+}
+
+
 void Start() {
+    if (!event_runtime.Initialize()) {
+        ESP_LOGE(LOG_TAG, "event registration failed");
+        return;
+    }
     tracking_controller.Invalidate();
     // Start after the StackChanAvatarDisplay has attached its avatar.
     quiet_mode::Init();
@@ -908,14 +1095,13 @@ void Start() {
     environment::Init();
     voice::Reset();
     CancelDreamRemark();
-    automatic_events.Reset();
     r = Runtime{};
     // 会話中の首そらしは起動時の有効化を0%にする。
-    r.gaze.SetEnabled(false);
-    ESP_LOGI(LOG_TAG, "[GAZE] boot neck glance=%s", r.gaze.Enabled() ? "enabled" : "disabled");
+    gaze_controller.SetEnabled(false);
+    ESP_LOGI(LOG_TAG, "[GAZE] boot neck glance=%s", gaze_controller.Enabled() ? "enabled" : "disabled");
     speech_effects = SpeechEffectsRuntime{};
     tracking_controller.Reset();
-    const Config config = LoadConfig();
+    const Config config = SettingsManager::Load();
     registered_wake_minute.store(config.wake_minute, std::memory_order_release);
     if (!r.schedule.SetConfig(config)) {
         ESP_LOGE(LOG_TAG, "stage-1 config rejected; using defaults");
@@ -928,7 +1114,7 @@ void Start() {
     wake_sequence_active.store(false);
     manual_motion.store(false); manual_led.store(false);
     queued_cue.store(-1); owns_auto.store(false);
-    manual_sleep_requested.store(false);
+    event_runtime.Reset(GetHAL().millis());
     // Re-enable stage-1 runtime for the controlled audio/WebSocket A/B test.
     // Keep the scene redraw rate limit in place.
     wake_reply_prepare_allowed.store(false);
@@ -967,25 +1153,26 @@ void Stop() {
     voice::Reset();
     voice::Stop();
     CancelDreamRemark();
-    automatic_events.Reset();
     r.RestoreNightBacklight();
+    r.Release(GetStackChan(), true);
+    r.FinishInterruptedCue(GetHAL().millis());
+    ReleaseDisplayFace();
+    ReleaseConversationLighting();
     r.ClearVisuals();
-    r.gaze.StopListeningGlance(GetStackChan().motion().yawServo(), tracking_controller);
+    gaze_controller.StopListeningGlance(GetStackChan().motion().yawServo(), tracking_controller);
+    event_runtime.Reset(GetHAL().millis());
     r = Runtime{};
     speech_effects = SpeechEffectsRuntime{};
     tracking_controller.Reset();
     queued_cue.store(-1);
     owns_auto.store(false);
-    manual_sleep_requested.store(false);
     wake_intents.store(0); sleep_wake_eligible.store(false);
     wake_sequence_active.store(false);
 }
 // Caller holds the same LVGL lock used by Update(), so scene state is serialized.
 Config GetConfig() { return r.schedule.GetConfig(); }
 bool SetConfig(const Config& config) {
-    if (!ValidConfig(config)) return false;
-    if (!SaveConfig(config)) return false;
-    if (!r.schedule.SetConfig(config)) return false;
+    if (!SettingsManager::Apply(r.schedule, config)) return false;
     registered_wake_minute.store(config.wake_minute, std::memory_order_release);
     // Saving settings is not user activity; keep the current scene intact.
     ESP_LOGI(LOG_TAG, "stage-1 config saved and applied");
@@ -1005,7 +1192,7 @@ void NoteEyeContact(bool contact, uint32_t captured) {
 void NotifyExternalSpeech() {
     // Xiaozhi owns the speech bubble once any ASR/system/TTS text arrives.
     // The end of a wake animation must never delete a newer subtitle.
-    r.own_speech = false;
+    r.own_speech = 0;
 }
 bool RequestWakeTouch(const char* source) {
     if (low_battery::Active()) return true;
@@ -1070,7 +1257,7 @@ void CancelForExternalChange(StackChan& sc, const char* source) {
     CancelDreamRemark();
     r.RestoreNightBacklight();
     r.Release(sc, true);
-    r.cue_active = false;
+    r.FinishInterruptedCue(GetHAL().millis());
     queued_cue.store(-1); // New explicit motion must not be followed by a stale gesture.
     r.phase = Phase::Boot;
     r.schedule.ResetScene();
@@ -1084,6 +1271,7 @@ void NotifyManualMotion() {
 }
 void NotifyManualLed() {
     GetHAL().cancelRandomRgb();
+    ReleaseConversationLighting();
     speech_led_epoch.fetch_add(1);
     if (owns_auto.load()) ESP_LOGW(LOG_TAG, "[SLEEP_DIAG] interrupt source=manual_led");
     manual_led.store(true); dream_remark_cancel_requested.store(true); interrupted.store(true);
@@ -1099,12 +1287,12 @@ void PrepareSpeechExpression(StackChan& sc, const char* source) {
 }
 void BeginSpeechTurn(StackChan& sc) {
     // 表情の切り替えとは別に、聞き取り開始ごとに首そらしを1回許可する。
-    r.gaze.BeginListening();
+    gaze_controller.BeginListening();
     speech_effects.Arm(sc);
 }
 void StartSpeechEffects(StackChan& sc, avatar::Emotion emotion) {
-    r.gaze.EndListening();
-    r.gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
+    gaze_controller.EndListening();
+    gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
     if (speech_effects.active) return;
     tracking_controller.PauseAll(sc);
     if (!speech_effects.armed) speech_effects.Arm(sc);
@@ -1123,8 +1311,8 @@ void SetConversationPose(StackChan& sc, ConversationPose pose) {
 }
 void BeginListeningComplete(StackChan& sc) {
     if (!enabled.load() || !sc.hasAvatar()) return;
-    r.gaze.EndListening();
-    r.gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
+    gaze_controller.EndListening();
+    gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
     if (r.conversation.Pose() != ConversationPose::Listening) return;
     r.BeginConversation(sc, ConversationPose::Thinking, GetHAL().millis());
     ESP_LOGI(LOG_TAG, "S3 face: listening nod -> thinking");
@@ -1138,22 +1326,21 @@ bool CanRunRgbTest() {
     return !low_battery::Active() && app.GetDeviceState() == kDeviceStateIdle &&
            !app.IsAnnouncementActive() && !voice::IsBusy() &&
            !IsAutonomousSceneActive() && !IsSleepSceneActive() &&
-           !IsWakeSequenceActive() && GetStackChan().hasAvatar();
+           !IsWakeSequenceActive() && queued_cue.load() < 0 && !scene_lease.pending_active.load() && GetStackChan().hasAvatar();
 }
 bool IsIdleServoMotionBlocked() {
     if (low_battery::Active()) return true;
     // Suppress ordinary random head movement for the entire scene and
     // at least 3000ms from theatre start, even for 2.8s skits.
     const uint32_t until = r.theatre_motion_protect_until;
-    return ResourceManager::IdleMotionBlocked(false, tracking_controller.Active(), tracking_controller.Stopping(),
+    return ActivityPolicy::IdleMotionBlocked(false, tracking_controller.Active(), tracking_controller.Stopping(),
         tracking_controller.PitchRequested(), tracking_controller.Pending(), owns_auto.load(),
-        voice::CurrentActivity().BlocksIndependent(), until, GetHAL().millis());
+        voice::CurrentActivity().BlocksIndependent() || queued_cue.load() >= 0 || scene_lease.pending_active.load(), until, GetHAL().millis());
 }
 bool RequestSleep() {
     if (low_battery::Active()) return false;
     if (!enabled.load()) return false;
-    manual_sleep_requested_at.store(GetHAL().millis());
-    manual_sleep_requested.store(true);
+    manual_sleep.Publish(GetHAL().millis());
     ESP_LOGI(LOG_TAG, "manual sleep queued until conversation playback completes");
     return true;
 }
@@ -1212,16 +1399,17 @@ bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
 // The board latches three fresh low-battery samples. All scene work stays
 // under the existing LVGL update lock; the PMIC timer performs only the final
 // storage-serialized, freshly verified power-off command.
-class PowerManager {
+class PowerController {
 public:
     bool Tick(StackChan& sc, uint32_t now);
 private:
     bool entered = false, motion_done = false, torque_released = false, app_mode_set = false;
     uint32_t entered_at = 0, scene_epoch = 0, last_motion_check = 0;
     stackchan::low_battery::Sequence sequence;
+    events::Token power_event_;
 };
-static PowerManager power_manager;
-bool PowerManager::Tick(StackChan& sc, uint32_t now) {
+static PowerController power_manager;
+bool PowerController::Tick(StackChan& sc, uint32_t now) {
     namespace low = stackchan::low_battery;
     auto& app = Application::GetInstance();
     const uint32_t current_epoch = low::Epoch();
@@ -1234,6 +1422,8 @@ bool PowerManager::Tick(StackChan& sc, uint32_t now) {
         sc.avatar().setEmotion(avatar::Emotion::Neutral);
         sc.avatar().clearSpeech();
         sc.avatar().mouth().setWeight(0);
+        if (power_event_) event_runtime.manager.Complete(power_event_, now, events::Result::Canceled);
+        power_event_ = {};
         tracking_controller.RestoreExternalPower();
         idle.store(app.GetDeviceState() == kDeviceStateIdle);
         interrupted.store(true);
@@ -1254,21 +1444,29 @@ bool PowerManager::Tick(StackChan& sc, uint32_t now) {
         r.scene_motion.SetRestore(false);
         speech_effects.owns_neck = false;
         speech_effects.End(sc);
-        r.gaze.EndListening();
-        r.gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
+        gaze_controller.EndListening();
+        gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
         CancelForExternalChange(sc, "low_battery");
+        ReleaseDisplayFace();
+        ReleaseConversationLighting();
         StopPersonSearch();
         tracking_controller.PausePitchAndCorrections(sc);
         tracking_controller.SetSpeechPaused(true);
         wake_intents.store(0);
         sleep_wake_eligible.store(false);
-        manual_sleep_requested.store(false);
+        event_runtime.Reset(GetHAL().millis());
         voice::Quiet();
         voice::Reset();
         environment::SetIdle(false);
-        sc.avatar().setModifyLock(true);
-        sc.avatar().setEmotion(avatar::Emotion::LowBattery);
-        sc.avatar().setSpeech(low::kPhrase);
+        auto enter_face = [&] {
+            sc.avatar().setModifyLock(true);
+            sc.avatar().setEmotion(avatar::Emotion::LowBattery);
+            sc.avatar().setSpeech(low::kPhrase);
+        };
+        if (!event_runtime.controllers.low_battery.Offer(event_runtime.manager, now,
+            [&](const events::Context&) { enter_face(); return events::Result::Running; }, &power_event_))
+            enter_face(); // Never delay the existing power protection path.
+        if (power_event_) event_runtime.manager.AcquireOptional(power_event_, SceneEvent::kFace);
         ESP_LOGI(LOG_TAG, "[LOW_BATTERY] phase=scene_started");
     }
     if (!app_mode_set) app_mode_set = app.SetLowBatteryMode(true);
@@ -1280,6 +1478,7 @@ bool PowerManager::Tick(StackChan& sc, uint32_t now) {
         if (tracking_controller.EndPerson(sc, true) &&
             sc.motion().yawServo().tryGetCurrentAngle(yaw) &&
             sc.motion().pitchServo().tryGetCurrentAngle(pitch)) {
+            if (power_event_) event_runtime.manager.AcquireOptional(power_event_, SceneEvent::kNeck);
             sc.motion().yawServo().trackWithSpeed(0, 100, &yaw);
             sc.motion().pitchServo().trackWithSpeed(0, 100, &pitch);
             motion_done = true;
@@ -1314,6 +1513,8 @@ bool PowerManager::Tick(StackChan& sc, uint32_t now) {
         sc.motion().setTorqueEnabled(false);
         torque_released = true;
         low::MarkReady(scene_epoch);
+        if (power_event_) event_runtime.manager.Complete(power_event_, now);
+        power_event_ = {};
         ESP_LOGI(LOG_TAG, "[LOW_BATTERY] phase=ready_for_power_off");
     }
     return true;
@@ -1334,41 +1535,56 @@ static void LogNapSchedule(Clock& clock) {
     if (notice.deferred)
         ESP_LOGI(LOG_TAG, "[NAP] phase=deferred");
 }
-static void LogNapProgress(const State& state, unsigned chance) {
+static void LogNapProgress(const State& state, unsigned chance, events::Token token) {
     static Phase previous = Phase::Awake;
+    static events::Token nap_token;
+    if (token.type == events::Id(events::EventType::Nap)) nap_token = token;
+    const auto id = static_cast<unsigned>(nap_token.generation);
     if (state.nap_draw != NapDraw::None) {
-        ESP_LOGI(LOG_TAG, "[NAP] phase=%s chance=%u",
-                 state.nap_draw == NapDraw::Won ? "draw_won" : "draw_missed", chance);
+        if (state.nap_draw == NapDraw::Won)
+            ESP_LOGI(LOG_TAG, "[NAP] phase=draw_won managed_id=%u chance=%u", id, chance);
+        else
+            ESP_LOGI(LOG_TAG, "[NAP] phase=draw_missed chance=%u", chance);
     }
     if (state.phase == previous) return;
     switch (state.phase) {
         case Phase::NapDrowsy:
             if (state.nap_draw == NapDraw::None)
-                ESP_LOGI(LOG_TAG, "[NAP] phase=preparing");
+                ESP_LOGI(LOG_TAG, "[NAP] phase=preparing managed_id=%u", id);
             break;
         case Phase::NapYawn:
             break;
         case Phase::NapSleep:
-            ESP_LOGI(LOG_TAG, "[NAP] phase=asleep");
+            ESP_LOGI(LOG_TAG, "[NAP] phase=asleep managed_id=%u", id);
             break;
         case Phase::NapWake: {
             const char* cause = state.wake_reason == WakeReason::Timer ? "timer" :
                 state.wake_reason == WakeReason::Word ? "wake_word" : "touch";
-            ESP_LOGI(LOG_TAG, "[NAP] phase=woke cause=%s", cause);
+            ESP_LOGI(LOG_TAG, "[NAP] phase=woke managed_id=%u cause=%s", id, cause);
+            nap_token = {};
             break;
         }
         default:
             if (previous == Phase::NapDrowsy || previous == Phase::NapYawn ||
                 previous == Phase::NapSleep)
-                ESP_LOGI(LOG_TAG, "[NAP] phase=canceled");
+                ESP_LOGI(LOG_TAG, "[NAP] phase=canceled managed_id=%u", id);
+            nap_token = {};
             break;
     }
     previous = state.phase;
 }
 
 void Update(StackChan& sc) {
-    if (!enabled.load() || !sc.hasAvatar()) return;
     const uint32_t now = GetHAL().millis();
+    if (!enabled.load() || !sc.hasAvatar()) {
+        // Stop() removes visual state before the screen is destroyed, but
+        // asynchronous audio/servo acknowledgements may arrive afterward.
+        // Keep their ownership/terminal cleanup alive without starting work.
+        event_runtime.manager.ServiceCleanup(now);
+        return;
+    }
+    if (manual_sleep.Service(now))
+        ESP_LOGW(LOG_TAG, "manual sleep request expired before standby");
     if (power_manager.Tick(sc, now)) return;
     quiet_mode::Tick();
     // While sleeping, the quiet mark is part of the rest face and must not
@@ -1381,7 +1597,7 @@ void Update(StackChan& sc) {
          r.conversation.Pose() != ConversationPose::None ||
          wake_sequence_active.load()))
         r.SyncQuietMark(sc, false);
-    const bool environment_idle = ResourceManager::EnvironmentAllowed(CurrentResources());
+    const bool environment_idle = ActivityPolicy::EnvironmentAllowed(CurrentResources());
     environment::SetIdle(environment_idle);
     // Weather-change detection shares the existing one-second environment
     // tick; it never adds a fetch, worker or independent speech scheduler.
@@ -1408,25 +1624,28 @@ void Update(StackChan& sc) {
     }
     if (manual_led.exchange(false)) r.led_held = true;
     // 昼寝中は一般の割り込みでシーンを破棄しない。起床要求は上で処理済み。
-    if (event && r.schedule.CurrentPhase() != Phase::NapSleep && (r.own_face || r.cue_active)) {
+    if (event && r.schedule.CurrentPhase() != Phase::NapSleep && (r.own_face || r.cue_active || scene_lease.pending_active.load())) {
         if (IsSleepSceneActive() || r.phase == Phase::NightTemporary || r.phase == Phase::NightPending)
             ESP_LOGW(LOG_TAG, "[SLEEP_DIAG] reset source=interrupt phase=%d standby=%d wake_bits=%u",
                      static_cast<int>(r.phase), idle.load(), static_cast<unsigned>(wake_bits));
         r.Release(sc, true); // explicit LED/neck ownership is respected by Release
-        r.cue_active = false;
+        r.FinishInterruptedCue(now);
         r.phase = Phase::Boot;
         r.schedule.ResetScene();
     }
     int cue = queued_cue.exchange(-1);
     if (cue >= 0 && cue < static_cast<int>(Cue::Count)) {
         // An automatic scene that began after queueing keeps ownership.
-        if (!r.own_face && !r.cue_active)
-            r.BeginCue(sc, static_cast<Cue>(cue), now);
-        else ESP_LOGW(LOG_TAG, "cue skipped: autonomous scene is active");
+        if (!r.own_face && !r.cue_active) {
+            if (!TryStartGesture(sc, static_cast<Cue>(cue), now)) {
+                int empty = -1;
+                queued_cue.compare_exchange_strong(empty, cue);
+            }
+        } else ESP_LOGW(LOG_TAG, "cue skipped: autonomous scene is active");
     }
     tracking_controller.Tick(sc, now, motion_interrupted,
-        r.cue_active || r.scene_motion.Owned() || IsWakeSequenceActive() || Runtime::Sleeping(r.phase) ||
-        Runtime::SleepPreparing(r.phase), r.gaze);
+        r.cue_active || queued_cue.load() >= 0 || scene_lease.pending_active.load() || r.scene_motion.Owned() || IsWakeSequenceActive() || Runtime::Sleeping(r.phase) ||
+        Runtime::SleepPreparing(r.phase), gaze_controller);
     if (speech_effects.active) {
         if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking)
             speech_effects.Tick(sc, now);
@@ -1465,39 +1684,58 @@ void Update(StackChan& sc) {
     // Preserve the brief S3 wake animation without blocking microphone I/O.
     const bool pose_standby = standby || accepted_wake || wake_sequence_active.load();
     const auto voice_activity = voice::CurrentActivity();
-    const bool linked_event_pending = voice_activity.followup_pending || manual_sleep_requested.load();
+    const bool linked_event_pending = voice_activity.followup_pending || manual_sleep.Pending() || queued_cue.load() >= 0;
     const bool sleep_home_ready = r.SleepHomeReady(sc, now);
     // Use the application state in addition to the display's standby flag.
     // Only consult physical motion for a due nap, avoiding periodic UART reads.
     const auto resources = CurrentResources();
     // Preserve the short circuit: do not read motion feedback unless earlier
     // admission conditions allow a due nap.
-    bool nap_blocked = ResourceManager::NapBlocked(resources, event, accepted_wake,
+    bool nap_blocked = ActivityPolicy::NapBlocked(resources, event, accepted_wake,
         motion_interrupted, Application::GetInstance().GetDeviceState() == kDeviceStateIdle,
         sc.motion().isModifyLocked(), sc.avatar().isModifyLocked(), false);
     if (!nap_blocked && r.schedule.NapDue(now) && r.phase == Phase::Awake)
         nap_blocked = sc.motion().isMoving();
-    State state = r.schedule.Step({now,minute,valid,pose_standby,event,esp_random(),
+    if (scene_lease.pending && (r.schedule.CurrentPhase() != scene_lease.pending->phase ||
+        !valid || (!pose_standby && !wake_sequence_active.load()))) {
+        scene_lease.ClearPending();
+        if (r.phase != Phase::NapWake && r.phase != Phase::NightWake && r.phase != Phase::MorningWake)
+            wake_sequence_active.store(false);
+        if (!valid || !pose_standby) r.schedule.ResetScene();
+    }
+    const bool delayed = scene_lease.pending.has_value();
+    State state = delayed ? *scene_lease.pending : r.schedule.Step({now,minute,valid,pose_standby,event,esp_random(),
                                    voice_activity.AudioReserved(),
                                    linked_event_pending, sleep_home_ready, nap_blocked});
     // Keep S3's explicit "寝て良いよ" separate from temporary quiet mode.
     // Never turn off the face/neck while the Live reply is still speaking.
-    if (manual_sleep_requested.load()) {
-        if (static_cast<uint32_t>(now - manual_sleep_requested_at.load()) > 60000) {
-            manual_sleep_requested.store(false);
-            ESP_LOGW(LOG_TAG, "manual sleep request expired before standby");
-        } else if (valid && standby && !event && !accepted_wake &&
-                   !wake_sequence_active.load() && !voice::CurrentActivity().AudioReserved() &&
-                   wake_intents.load() == 0 &&
-                   !r.cue_active && r.conversation.Pose() == ConversationPose::None &&
-                   r.schedule.RequestSleep(now, minute, true)) {
-            manual_sleep_requested.store(false);
-            state = r.schedule.Step({now,minute,true,true,false,esp_random(),false,false,sleep_home_ready});
-            ESP_LOGI(LOG_TAG, "manual sleep started: phase=%d", static_cast<int>(state.phase));
-        }
+    if (!delayed && manual_sleep.TryStart(r.schedule, now, minute, valid,
+            standby && !event && !accepted_wake &&
+            !wake_sequence_active.load() && !voice::CurrentActivity().AudioReserved() &&
+            wake_intents.load() == 0 && !r.cue_active &&
+            r.conversation.Pose() == ConversationPose::None)) {
+        state = r.schedule.Step({now,minute,true,true,false,esp_random(),false,false,sleep_home_ready});
+        ESP_LOGI(LOG_TAG, "manual sleep started: phase=%d", static_cast<int>(state.phase));
     }
+    const Phase old_phase = r.phase;
+    const Kind old_kind = r.kind;
+    const auto previous_dream = avatar_dream::Last();
+    if (!BeginManagedScene(sc, state, now)) {
+        scene_lease.Defer(state);
+        if (state.phase == Phase::NapWake || state.phase == Phase::NightWake || state.phase == Phase::MorningWake)
+            wake_sequence_active.store(true);
+        // Existing clock selection remains valid; no repeat of the nap draw.
+        LogNapSchedule(r.schedule);
+        automatic_events.Tick({r.phase, now, weather_check_due, false, false}, false);
+        return;
+    }
+    if (delayed) {
+        r.schedule.PresentationStarted(now);
+        state.phase_elapsed_ms = 0;
+    }
+    scene_lease.ClearPending();
     LogNapSchedule(r.schedule);
-    LogNapProgress(state, r.schedule.GetConfig().nap_chance);
+    LogNapProgress(state, r.schedule.GetConfig().nap_chance, scene_lease.token);
     if (!status_logged || now - last_status_log_at >= 60000) {
         ESP_LOGI(LOG_TAG, "runtime phase=%d kind=%d standby=%d clock_valid=%d minute=%u auto=%d",
                  static_cast<int>(state.phase), static_cast<int>(state.kind),
@@ -1505,18 +1743,17 @@ void Update(StackChan& sc) {
         status_logged = true;
         last_status_log_at = now;
     }
-    if (state.phase != r.phase || state.kind != r.kind) {
+    if (state.phase != old_phase || state.kind != old_kind) {
         ESP_LOGI(LOG_TAG, "phase transition %d/%d -> %d/%d standby=%d",
-                 static_cast<int>(r.phase), static_cast<int>(r.kind),
+                 static_cast<int>(old_phase), static_cast<int>(old_kind),
                  static_cast<int>(state.phase), static_cast<int>(state.kind), standby);
     }
-    const Phase old_phase = r.phase;
     // Snapshot the last *displayed* motif before Begin() discards the old
     // dream scene. Never link a non-timer wake or an unshown motif.
     if (old_phase == Phase::NapSleep && state.phase == Phase::NapWake &&
         state.wake_reason == WakeReason::Timer) {
         CancelDreamRemark();
-        const auto dream = avatar_dream::Last();
+        const auto dream = previous_dream;
         if (dream != avatar_dream::Motif::None && !quiet_mode::Active() &&
             voice::Current() && voice::Current()->timer[0] &&
             esp_random() % 100 < 30) {
@@ -1531,25 +1768,26 @@ void Update(StackChan& sc) {
         else
             ESP_LOGW(LOG_TAG, "sleep prepare: settle timeout; no further home command");
     }
-    r.Begin(sc, state.phase, state.kind, now);
-    VoiceTick(old_phase, state, now);
-    const bool monologue_eligible = ResourceManager::IndependentVoiceAllowed(
+    VoiceTick(old_phase, state, now, scene_lease.token);
+    const bool monologue_eligible = ActivityPolicy::IndependentVoiceAllowed(
         CurrentResources(), valid, event, accepted_wake,
         state.phase == Phase::Awake && old_phase == Phase::Awake);
     // Weather updates during night, nap, quiet or explicit transitions are
     // folded into the baseline, never delivered later as stale alerts.
     const bool weather_active = valid && state.phase == Phase::Awake &&
         old_phase == Phase::Awake && !quiet_mode::Active() && !event &&
-        !accepted_wake && !wake_sequence_active.load() && !manual_sleep_requested.load();
+        !accepted_wake && !wake_sequence_active.load() && !manual_sleep.Pending();
     automatic_events.Tick({state.phase, now, weather_check_due, weather_active, true}, monologue_eligible);
     DreamRemarkTick(sc, state, now, event && !Application::GetInstance().IsAnnouncementActive());
     r.TickNightBacklight(now);
-    if (state.phase == Phase::NapWake || state.phase == Phase::NightWake ||
-        state.phase == Phase::MorningWake)
-        r.TickWake(sc, state.phase_elapsed_ms);
-    if (Runtime::SleepYawn(state.phase)) r.TickSleepYawn(sc, state.phase_elapsed_ms, now);
-    if (state.phase == Phase::NapDrowsy && standby)
-        r.TickNapDoze(sc, state.phase_elapsed_ms, now);
+    if (scene_lease.token && event_runtime.manager.Status(scene_lease.token.type) == events::State::Running) {
+        scene_lease.TrackMotion(sc, now, [&] {
+            if (state.phase == Phase::NapWake || state.phase == Phase::NightWake || state.phase == Phase::MorningWake)
+                r.TickWake(sc, state.phase_elapsed_ms);
+            if (Runtime::SleepYawn(state.phase)) r.TickSleepYawn(sc, state.phase_elapsed_ms, now);
+            if (state.phase == Phase::NapDrowsy && standby) r.TickNapDoze(sc, state.phase_elapsed_ms, now);
+        });
+    }
     wake_reply_prepare_allowed.store(state.phase == Phase::Awake);
     wake_reply_play_allowed.store(state.phase == Phase::Awake || state.phase == Phase::Theatre);
     sleep_wake_eligible.store(state.phase == Phase::NapSleep ||

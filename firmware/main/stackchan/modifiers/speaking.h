@@ -9,6 +9,7 @@
 #include <smooth_ui_toolkit.hpp>
 #include <hal/hal.h>
 #include "../speech_mouth.h"
+#include "../port_stage1/port_stage1.h"
 #include <cstdint>
 
 namespace stackchan {
@@ -60,7 +61,7 @@ public:
         // Reuse the existing mouth feature; actual speaker PCM controls
         // StackChan speech, while legacy callers retain timed animation.
         if (_follow_pcm) {
-            stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
+            if (stage1::AcquireDisplayFace()) stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
         } else if (now >= _next_mouth_tick) {
             _next_mouth_tick = now + _mouth_interval_ms;
             animate_mouth(stackchan.avatar());

@@ -91,3 +91,57 @@ add_executable(event_manager_test event_manager_test.cpp)
 target_include_directories(event_manager_test PRIVATE ../main)
 target_compile_features(event_manager_test PRIVATE cxx_std_17)
 add_test(NAME event_manager_test COMMAND $<TARGET_FILE:event_manager_test>)
+
+# Draft common lifecycle core; keep the existing automatic-event tests intact.
+add_executable(event_lifecycle_core_test event_lifecycle_core_test.cpp)
+target_include_directories(event_lifecycle_core_test PRIVATE ../main)
+target_compile_features(event_lifecycle_core_test PRIVATE cxx_std_17)
+add_test(NAME event_lifecycle_core_test COMMAND $<TARGET_FILE:event_lifecycle_core_test>)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/speech_event_lifecycle.h")
+    add_executable(managed_speech_event_test managed_speech_event_test.cpp)
+    target_include_directories(managed_speech_event_test PRIVATE ../main ../xiaozhi-esp32/main)
+    target_compile_features(managed_speech_event_test PRIVATE cxx_std_17)
+    add_test(NAME managed_speech_event_test COMMAND $<TARGET_FILE:managed_speech_event_test>)
+endif()
+
+add_executable(manual_sleep_event_test manual_sleep_event_test.cpp)
+target_include_directories(manual_sleep_event_test PRIVATE ../main)
+target_compile_features(manual_sleep_event_test PRIVATE cxx_std_17)
+add_test(NAME manual_sleep_event_test COMMAND $<TARGET_FILE:manual_sleep_event_test>)
+
+add_executable(controller_events_test controller_events_test.cpp)
+target_include_directories(controller_events_test PRIVATE ../main)
+target_compile_features(controller_events_test PRIVATE cxx_std_17)
+add_test(NAME controller_events_test COMMAND $<TARGET_FILE:controller_events_test>)
+
+find_package(Threads REQUIRED)
+add_executable(external_event_test external_event_test.cpp)
+target_include_directories(external_event_test PRIVATE ../main)
+target_compile_features(external_event_test PRIVATE cxx_std_17)
+target_link_libraries(external_event_test PRIVATE Threads::Threads)
+add_test(NAME external_event_test COMMAND $<TARGET_FILE:external_event_test>)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/network_manager.h")
+    add_executable(network_manager_test network_manager_test.cpp)
+    target_include_directories(network_manager_test PRIVATE ../xiaozhi-esp32/main)
+    target_compile_features(network_manager_test PRIVATE cxx_std_17)
+    add_test(NAME network_manager_test COMMAND $<TARGET_FILE:network_manager_test>)
+endif()
+
+add_executable(caption_presentation_test caption_presentation_test.cpp)
+target_include_directories(caption_presentation_test PRIVATE ../main)
+target_compile_features(caption_presentation_test PRIVATE cxx_std_17)
+add_test(NAME caption_presentation_test COMMAND $<TARGET_FILE:caption_presentation_test>)
+
+# Compile the real controller and facade using test-only transport/HAL adapters.
+# This does not replace the separate ESP-IDF firmware build.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/audio_activity_lifecycle.h")
+    add_executable(speech_controller_integration_test
+        speech_controller_integration_test.cpp
+        ../main/stackchan/controllers/speech/speech_controller.cpp
+        ../main/stackchan/port_stage1/voice_client.cpp)
+    target_include_directories(speech_controller_integration_test PRIVATE speech_controller_stubs ../main ../xiaozhi-esp32/main)
+    target_compile_features(speech_controller_integration_test PRIVATE cxx_std_17)
+    add_test(NAME speech_controller_integration_test COMMAND $<TARGET_FILE:speech_controller_integration_test>)
+endif()

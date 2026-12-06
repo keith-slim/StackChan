@@ -9,6 +9,7 @@
 #include <lvgl.h>
 #include <smooth_lvgl.hpp>
 #include <memory>
+#include "../../../controllers/subtitle/caption_presentation.h"
 
 namespace stackchan::avatar {
 
@@ -94,6 +95,9 @@ public:
 
     void setSpeech(std::string_view text) override;
     void clearSpeech() override;
+    uint32_t presentationRevision() const override { return presentation_.Revision(); }
+    bool reservePresentation() override;
+    void releaseUnusedPresentation() override { presentation_.ReleaseReservation(); }
     void setVisible(bool visible) override;
     void setTextFont(void* font) override;
     std::vector<std::string> splitSubtitle(std::string_view text) const override;
@@ -108,6 +112,7 @@ private:
     std::unique_ptr<uitk::lvgl_cpp::Container> _bubble;
     std::unique_ptr<uitk::lvgl_cpp::Label> _text;
     uint32_t _display_duration_ms = 1700;
+    stage1::CaptionPresentation presentation_;
 };
 
 }  // namespace stackchan::avatar

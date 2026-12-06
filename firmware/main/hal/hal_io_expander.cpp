@@ -98,6 +98,18 @@ bool Hal::startRandomRgbTest()
     return true;
 }
 
+bool Hal::isRandomRgbTestRequested()
+{
+    return _io_expander && _rgb_controller.TestRandomRequested();
+}
+
+void Hal::stopRandomRgbTest()
+{
+    if (!_io_expander) return;
+    _rgb_controller.SetTestRandom(false);
+    refreshRgb();
+}
+
 void Hal::cancelRandomRgb()
 {
     if (!_io_expander) return;

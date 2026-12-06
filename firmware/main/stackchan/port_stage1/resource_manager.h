@@ -5,7 +5,7 @@ namespace stackchan::stage1 {
 // A single admission policy, fed with the existing state owners' snapshots.
 // These predicates do not acquire hardware or change priorities. Physical
 // servo command ownership remains with Motion/Servo's revision mechanism.
-class ResourceManager {
+class ActivityPolicy {
 public:
     struct Activity {
         bool standby = false;
