@@ -215,7 +215,6 @@ void StackChanPerception::OnWakeWordDetected()
     // Only an actual wake from idle can start a pre-conversation greeting.
     if (display_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle)
         display_->ArmWakeFaceSmile();
-    stackchan::stage1::SetPerceptionInitialViewPending(true);
     snapshot_end_ = written_frames_.load(std::memory_order_acquire);
     if (worker_running_) {
         // 前のHTTP要求が戻り次第、新しいウェイクワードの追従を開始する。
@@ -229,7 +228,6 @@ void StackChanPerception::OnWakeWordDetected()
     if (xTaskCreateWithCaps(WorkerEntry, "perception", 12288, this, 2, &task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
         pdPASS) {
         worker_running_ = false;
-        stackchan::stage1::SetPerceptionInitialViewPending(false);
         ESP_LOGW(kTag, "Could not start PSRAM perception worker");
     }
 }
@@ -256,17 +254,14 @@ void StackChanPerception::WorkerEntry(void* context)
             }
             if (self->stop_requested_.load(std::memory_order_acquire)) {
                 self->worker_running_ = false;
-                stackchan::stage1::SetPerceptionInitialViewPending(false);
                 break;
             }
-            stackchan::stage1::SetPerceptionInitialViewPending(true);
             snapshot = self->snapshot_end_;
         }
         self->RunWorker(snapshot);
         std::lock_guard<std::mutex> lock(self->worker_mutex_);
         if (!self->restart_requested_) {
             self->worker_running_ = false;
-            stackchan::stage1::SetPerceptionInitialViewPending(false);
             break;
         }
     }
@@ -493,7 +488,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             // 人物には、通常の顔・身体追従をそのまま適用する。
             if (tracking_face || tracking_body) {
                 initial_view_pending = false;
-                stackchan::stage1::SetPerceptionInitialViewPending(false);
                 doa.DiscardUnstarted();
                 ESP_LOGI(kTag, "[PERSON_SEARCH] initial view found %s", tracking_face ? "face" : "body");
             } else {
@@ -517,7 +511,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 ESP_LOGI(kTag, "[PERSON_SEARCH] initial view empty; starting sweep yaw=%d", wake_yaw_delta);
                 stackchan::stage1::RequestWakeSearchPitch();
                 stackchan::stage1::StartPersonSearch(wake_yaw_delta);
-                stackchan::stage1::SetPerceptionInitialViewPending(false);
                 continue;
             }
         }

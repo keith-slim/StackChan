@@ -144,11 +144,6 @@ public:
     bool Active() const { return search_active.load(); }
     bool Stopping() const { return search_cancel.load(); }
     bool PitchRequested() const { return face_pitch_requested.load(); }
-    void SetInitialViewPending(bool pending) { initial_view_pending_.store(pending); }
-    bool SpeechNeckMustYield(bool conversation_speaking, bool local_reply) const {
-        return SpeechNeckYieldsToSearch(conversation_speaking, local_reply, initial_view_pending_.load(),
-                                      Active(), Stopping(), PitchRequested(), wake_pitch_pending.load());
-    }
     void Reset() {
         speech_tracking_paused.store(false);
         if (!person_event_) person_search = PersonSearch{};
@@ -302,7 +297,6 @@ private:
     PerceptionMailbox perception_looks;
     std::atomic<uint32_t> eye_contact_at{0};
     std::atomic<bool> speech_tracking_paused{false};
-    std::atomic<bool> initial_view_pending_{false};
     // Worker publishes requests/results; only the existing Stage1 update owns servos.
     std::atomic<uint32_t> search_start_epoch{0};
     std::atomic<int> search_start{0}; // signed DOA or a reserved search request

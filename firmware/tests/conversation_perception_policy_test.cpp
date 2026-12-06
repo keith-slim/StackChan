@@ -13,6 +13,12 @@ int main() {
         assert(WakeFaceMayShow(state, false) ==
             (state == kDeviceStateListening || state == kDeviceStateSpeaking));
         assert(!WakeFaceMayShow(state, true));
+        // The neck gesture is suppressed in every conversation state, even
+        // when the face is centered and no servo correction is pending.
+        assert(SpeechNeckYieldsToTracking(state, false) ==
+            (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+             state == kDeviceStateSpeaking || state == kDeviceStateNotifying));
+        assert(!SpeechNeckYieldsToTracking(state, true));
         for (bool standalone : {false, true}) {
             for (bool low_battery : {false, true}) {
                 for (bool neck_busy : {false, true}) {
@@ -23,12 +29,5 @@ int main() {
                 }
             }
         }
-    }
-    for (unsigned mask=0; mask<32; ++mask) {
-        const bool initial=mask&1, search=mask&2, stopping=mask&4, pitch=mask&8, wake=mask&16;
-        assert(SpeechNeckYieldsToSearch(true,false,initial,search,stopping,pitch,wake) == (mask!=0));
-        assert(SpeechNeckYieldsToSearch(true,true,initial,search,stopping,pitch,wake));
-        assert(!SpeechNeckYieldsToSearch(false,false,initial,search,stopping,pitch,wake));
-        assert(!SpeechNeckYieldsToSearch(false,true,initial,search,stopping,pitch,wake));
     }
 }

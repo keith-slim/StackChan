@@ -837,12 +837,9 @@ struct SpeechEffectsRuntime {
         pitch_revision = sc.motion().pitchServo().getCommandRevision();
     }
 
-    bool SearchHasPriority() const {
+    bool TrackingHasPriority() const {
         auto& app = Application::GetInstance();
-        const bool standalone = app.IsStandaloneSpeechActive();
-        return tracking_controller.SpeechNeckMustYield(
-            ConversationPerceptionAllowed(app.GetDeviceState(), standalone),
-            app.IsAnnouncementActive() && !standalone);
+        return SpeechNeckYieldsToTracking(app.GetDeviceState(), app.IsStandaloneSpeechActive());
     }
 
     bool SceneAvailable() const {
@@ -871,7 +868,7 @@ struct SpeechEffectsRuntime {
         // command still owned by this speech, then wait for both axes.
         auto& sc = GetStackChan();
         if (neck_event == context.token) {
-            if (owns_neck && !at_origin && !SearchHasPriority() && CanCommand(sc))
+            if (owns_neck && !at_origin && !TrackingHasPriority() && CanCommand(sc))
                 IssueTarget(sc, 0, 0, 200, context.now);
             neck_event = {};
             owns_neck = neck_pending = false;
@@ -894,7 +891,7 @@ struct SpeechEffectsRuntime {
         return !motion_blocked;
     }
     bool StartNeck(StackChan& sc, uint32_t now) {
-        if (SearchHasPriority() || !MotionAvailable(sc)) return false;
+        if (TrackingHasPriority() || !MotionAvailable(sc)) return false;
         auto& manager = event_runtime.manager;
         auto& gesture = event_runtime.controllers.gesture;
         if (!manager.ResourcesAvailable(GestureEvent::kNeck)) return false;
@@ -918,7 +915,7 @@ struct SpeechEffectsRuntime {
     }
     void Target(StackChan& sc, int yaw, int pitch, int speed) {
         if (!neck_event || !MotionAvailable(sc)) return;
-        if (SearchHasPriority()) {
+        if (TrackingHasPriority()) {
             StopNeck(GetHAL().millis(), events::Result::Canceled);
             return;
         }
@@ -938,7 +935,12 @@ struct SpeechEffectsRuntime {
             else
                 SetConversationLighting(preset.red, preset.green, preset.blue);
         }
-        if (MotionAvailable(sc)) {
+        if (TrackingHasPriority()) {
+            // Conversation emotions still update the LED and face, but do
+            // not reserve the neck or retry a suppressed gesture.
+            if (neck_event || owns_neck || neck_pending)
+                StopNeck(now, events::Result::Canceled);
+        } else if (MotionAvailable(sc)) {
             if (preset.speed == 0) {
                 if (owns_neck && !at_origin) Target(sc, 0, 0, 200);
                 neck_pending = false;
@@ -957,14 +959,15 @@ struct SpeechEffectsRuntime {
     }
 
     void Tick(StackChan& sc, uint32_t now) {
-        if (!active || (!owns_neck && !neck_pending) || !MotionAvailable(sc)) return;
-        const auto elapsed = now - changed_at;
-        // Search may have been requested after the gesture acquired its axes.
-        // Yield without issuing a competing return-to-origin command.
-        if (owns_neck && SearchHasPriority()) {
+        if (!active || (!owns_neck && !neck_pending)) return;
+        // A standalone gesture may be interrupted by a conversation. Yield
+        // without issuing a competing return-to-origin command or retry.
+        if (TrackingHasPriority()) {
             StopNeck(now, events::Result::Canceled);
             return;
         }
+        if (!MotionAvailable(sc)) return;
+        const auto elapsed = now - changed_at;
         // Release the tracking hold as soon as the finite gesture is done.
         const uint32_t finish_ms = preset.shake ? 2400 : preset.happy_sway ? 1250 :
             preset.nods ? preset.nods * 2 * preset.step_ms + 400 : 1200;
@@ -1379,7 +1382,6 @@ bool RequestCue(const char* id) {
 }
 
 bool IsSpeechTrackingPaused() { return low_battery::Active() || tracking_controller.SpeechPaused(); }
-void SetPerceptionInitialViewPending(bool pending) { tracking_controller.SetInitialViewPending(pending); }
 void RequestWakeSearchPitch() {
     if (low_battery::Active()) return;
     tracking_controller.RequestWakePitch();

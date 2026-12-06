@@ -19,10 +19,9 @@ constexpr ConversationPerceptionMode ResolveConversationPerception(
 constexpr bool WakeFaceMayShow(DeviceState state, bool standalone) {
     return !standalone && (state == kDeviceStateListening || state == kDeviceStateSpeaking);
 }
-constexpr bool SpeechNeckYieldsToSearch(bool conversation_active, bool local_reply,
-                                       bool initial_view, bool search, bool stopping,
-                                       bool pitch_search, bool wake_pitch) {
-    return conversation_active &&
-        (local_reply || initial_view || search || stopping || pitch_search || wake_pitch);
+// Reserve neck control for search/tracking throughout the conversation,
+// including the intervals between face/body corrections.
+constexpr bool SpeechNeckYieldsToTracking(DeviceState state, bool standalone) {
+    return ConversationPerceptionAllowed(state, standalone);
 }
 } // namespace stackchan::stage1
