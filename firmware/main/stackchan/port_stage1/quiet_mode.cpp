@@ -11,10 +11,23 @@ namespace {
 constexpr char kNamespace[] = "sc_quiet";
 constexpr char kSettingsKey[] = "settings_v1";
 constexpr char kTag[] = "STAGE1-QUIET";
-std::mutex state_mutex, write_mutex;
-Settings settings;
-bool observed_active = false;
-void ObserveLocked(bool voice_command) {
+class QuietModeController {
+public:
+    void Init();
+    Status GetStatus();
+    bool Active();
+    uint32_t RemainingSeconds();
+    void Tick();
+    esp_err_t Apply(const Request& request, bool voice_command = false);
+    bool SetMinutes(int minutes);
+private:
+    void ObserveLocked(bool voice_command);
+    std::mutex state_mutex, write_mutex;
+    Settings settings;
+    bool observed_active = false;
+};
+QuietModeController quiet_controller;
+void QuietModeController::ObserveLocked(bool voice_command) {
     const bool active = Evaluate(settings, std::time(nullptr)).active;
     if (active == observed_active) return;
     observed_active = active;
@@ -24,7 +37,7 @@ void ObserveLocked(bool voice_command) {
 }
 }
 
-void Init() {
+void QuietModeController::Init() {
     std::lock_guard<std::mutex> writer(write_mutex);
     Settings loaded;
     nvs_handle_t handle;
@@ -47,20 +60,20 @@ void Init() {
     settings = loaded;
     observed_active = false;
 }
-Status GetStatus() {
+Status QuietModeController::GetStatus() {
     std::lock_guard<std::mutex> lock(state_mutex);
     return Evaluate(settings, std::time(nullptr));
 }
-bool Active() { return GetStatus().active; }
-uint32_t RemainingSeconds() {
+bool QuietModeController::Active() { return GetStatus().active; }
+uint32_t QuietModeController::RemainingSeconds() {
     const auto status = GetStatus();
     return status.active ? status.until - status.now : 0;
 }
-void Tick() {
+void QuietModeController::Tick() {
     std::lock_guard<std::mutex> lock(state_mutex);
     ObserveLocked(false);
 }
-esp_err_t Apply(const Request& request, bool voice_command) {
+esp_err_t QuietModeController::Apply(const Request& request, bool voice_command) {
     const bool requires_clock = request.action != Action::Cancel &&
         !(request.action == Action::Schedule && !request.enabled);
     std::lock_guard<std::mutex> writer(write_mutex);
@@ -90,11 +103,18 @@ esp_err_t Apply(const Request& request, bool voice_command) {
     stackchan_nvs_commit_observer();
     return ESP_OK;
 }
-bool SetMinutes(int minutes) {
+bool QuietModeController::SetMinutes(int minutes) {
     if (minutes < 0 || minutes > 1440) return false;
     Request request;
     request.action = minutes ? Action::Minutes : Action::Cancel;
     request.minutes = minutes;
     return Apply(request) == ESP_OK;
 }
+void Init() { quiet_controller.Init(); }
+Status GetStatus() { return quiet_controller.GetStatus(); }
+bool Active() { return quiet_controller.Active(); }
+uint32_t RemainingSeconds() { return quiet_controller.RemainingSeconds(); }
+void Tick() { quiet_controller.Tick(); }
+esp_err_t Apply(const Request& request, bool voice_command) { return quiet_controller.Apply(request, voice_command); }
+bool SetMinutes(int minutes) { return quiet_controller.SetMinutes(minutes); }
 } // namespace stackchan::stage1::quiet_mode

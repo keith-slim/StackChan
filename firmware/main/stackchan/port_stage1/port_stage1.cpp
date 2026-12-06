@@ -1,7 +1,7 @@
 // Stage-1 orchestration and persistent settings; no Gemini protocol changes.
 #include "port_stage1.h"
 #include <stackchan/config/low_battery.h>
-#include "perception_mailbox.h"
+#include "tracking_controller.h"
 #include "stage1_clock.h"
 #include "rest_face.h"
 #include "dream_face.h"
@@ -16,7 +16,9 @@
 #include "quiet_mark.h"
 #include "environment.h"
 #include "weather_face.h"
-#include "weather_changes.h"
+#include "automatic_events.h"
+#include "resource_manager.h"
+#include "scene_controllers.h"
 #include "speech_effects.h"
 #include <stackchan/avatar/skins/default/default.h>
 #include <stackchan/avatar/face_snapshot.h>
@@ -57,127 +59,7 @@ std::atomic<bool> owns_auto{false};
 std::atomic<int> queued_cue{-1};
 std::atomic<bool> manual_sleep_requested{false};
 std::atomic<uint32_t> manual_sleep_requested_at{0};
-PerceptionMailbox perception_looks;
-std::atomic<uint32_t> eye_contact_at{0};
-std::atomic<bool> speech_tracking_paused{false};
-// Worker publishes requests/results; only the existing Stage1 update owns servos.
-std::atomic<uint32_t> search_start_epoch{0};
-constexpr int kSearchZero = 1001, kSearchResume = 1002;
-std::atomic<int> search_start{0}; // signed DOA or a reserved search request
-std::atomic<int> last_yaw_direction{0}; // last issued perception yaw direction
-std::atomic<bool> search_cancel{false};
-std::atomic<uint32_t> search_cancel_tick{0};
-std::atomic<bool> search_active{false};
-std::atomic<bool> wake_pitch_pending{false};
-// The same owned command and feedback path is used by yaw and pitch search.
-constexpr int kPerceptionRate = 200; // tenths of a degree per second
-constexpr int kFaceTrackingRate = 300; // face following only
-constexpr int kFacePitchSearchRate = 200; // vertical face search only
-constexpr int kPersonSearchRate = 400; // horizontal search only
-// Physical servo resolution and settled offset differ by axis (0.1-degree units).
-constexpr int kYawArrivalTolerance = 30;
-constexpr int kPitchArrivalTolerance = 20;
-// Yaw stopped 1.2-1.8 degrees short in the measured native sweeps.
-// Use a 2-degree outward command allowance inside the existing mechanical limits.
-constexpr int kYawEndpointAllowance = 20;
-static bool search_arrived(int actual, int target, int tolerance) {
-    return std::abs(actual - target) <= tolerance;
-}
-static int search_endpoint_command(int target, int direction, int allowance, int lower, int upper) {
-    return std::clamp(target + direction * allowance, lower, upper);
-}
-struct OwnedTracking {
-    bool commanded = false;
-    uint32_t revision = 0;
-    uint32_t last_poll = 0, last_sample = 0;
-    int last_angle = 0;
-    bool sampled = false;
-    uint32_t stationary_since = 0;
-    int stationary_angle = 0;
-    bool stationary = false;
-    void Issue(motion::Servo& servo, int target, uint32_t now, int rate = kPerceptionRate,
-               const int* measured_start = nullptr) {
-        revision = servo.trackWithSpeed(target, rate, measured_start);
-        commanded = true;
-        last_poll = now;
-        sampled = false;
-        stationary = false;
-    }
-    bool Superseded(motion::Servo& servo) const {
-        return commanded && servo.getCommandRevision() != revision;
-    }
-    void Stop(motion::Servo& servo, const int* measured_stop = nullptr) {
-        if (commanded) servo.stopTrackingIfOwned(revision, measured_stop);
-        commanded = false;
-        sampled = false;
-    }
-    bool Sample(motion::Servo& servo, uint32_t now, int& angle, const char* axis) {
-        // Use the same feedback interval as the existing torque check.
-        if (now - last_poll < 200) return false;
-        last_poll = now;
-        if (!servo.tryGetCurrentAngle(angle)) {
-            stationary = false;
-            return false;
-        }
-        if (!stationary || std::abs(angle - stationary_angle) > 5) {
-            stationary = true;
-            stationary_since = now;
-            stationary_angle = angle;
-        }
-        if (sampled && now != last_sample) {
-            const float rate = (angle - last_angle) * 100.0f / (now - last_sample);
-            ESP_LOGI("STAGE1", "[TRACK_FEEDBACK] axis=%s actual=%d deg_per_sec=%.2f", axis, angle, rate);
-        } else {
-            ESP_LOGI("STAGE1", "[TRACK_FEEDBACK] axis=%s actual=%d", axis, angle);
-        }
-        sampled = true;
-        last_sample = now;
-        last_angle = angle;
-        return true;
-    }
-    bool Stalled(uint32_t now) const {
-        return stationary && now - stationary_since >= 750;
-    }
-};
-OwnedTracking perception_yaw, perception_pitch;
-struct PersonSearch : OwnedTracking {
-    enum Phase { First = 1, Reverse, Return };
-    Phase phase = First;
-    enum class Finish { None, Turn, End };
-    Finish finish = Finish::None;
-    int finish_angle = 0;
-    bool abnormal_end = false;
-    int direction = 1, origin = 0, target = 0;
-    bool running = false;
-    bool pausing = false;
-    uint32_t epoch = 0;
-    bool StopOwned(StackChan& sc) {
-        if (!commanded) return true;
-        if (!sc.motion().yawServo().stopHardwareSweep(revision)) return false;
-        commanded = false;
-        sampled = false;
-        return true;
-    }
-    bool End(StackChan& sc, bool stop) {
-        if (stop && !StopOwned(sc)) return false;
-        *this = PersonSearch{};
-        search_active.store(false);
-        return true;
-    }
-    void Pause(StackChan& sc) {
-        if (!running || !commanded) return;
-        if (!Superseded(sc.motion().yawServo())) sc.motion().yawServo().requestHardwareStop("pause");
-        pausing = !StopOwned(sc);
-    }
-};
-PersonSearch person_search;
-std::atomic<bool> face_pitch_requested{false};
-std::atomic<uint32_t> face_pitch_epoch{0};
-struct FacePitchSearch : OwnedTracking {
-    bool upward = true;
-    void Pause(StackChan& sc) { Stop(sc.motion().pitchServo()); }
-};
-FacePitchSearch face_pitch_search;
+TrackingController tracking_controller(speech_motion_epoch);
 // LVGL is owned by Update(). Head pad/voice tasks only set these flags.
 std::atomic<uint8_t> wake_intents{0}; // touch=1, wake word=2
 std::atomic<bool> sleep_wake_eligible{false};
@@ -186,6 +68,8 @@ std::atomic<bool> wake_reply_play_allowed{false};
 std::atomic<bool> wake_sequence_active{false};
 constexpr const char* LOG_TAG = "STAGE1";
 constexpr const char* CONFIG_NS = "sc_stage1";
+
+AutomaticEventManager automatic_events;
 
 bool ValidConfig(const Config& c) {
     return c.wake_minute < 1440 && c.sleep_minute < 1440 &&
@@ -262,7 +146,7 @@ bool SaveConfig(const Config& cfg) {
 // Scene-specific payload only. The shared voice manager owns the dependency,
 // completion receipt, deadline and release of the linked event.
 avatar_dream::Motif dream_remark_motif = avatar_dream::Motif::None;
-weather::Changes weather_changes;
+
 std::atomic<bool> dream_remark_cancel_requested{false};
 void CancelDreamRemark(const char* reason = "interrupted") {
     voice::CancelFollowup(reason);
@@ -347,48 +231,28 @@ enum class Cue : int { Nod, ShakeHead, TiltHead, Happy, Surprise, Shy, Count };
 const char* const cue_names[] = {"nod", "shake_head", "tilt_head", "happy_move", "surprise_move", "shy_move"};
 
 struct Runtime {
+    TheatreController theatre;
     bool scene_face_saved = false;
     avatar::FaceSnapshot saved_face;
     // The S3 conversation face owns only visuals; stage-1 still owns
     // scheduling, servo actions, sleep and the existing chat/audio flow.
-    ConversationPose conversation_pose = ConversationPose::None;
-    bool conversation_saved = false;
-    avatar::FaceSnapshot conversation_face;
-    uint32_t conversation_at = 0, listening_nod_at = 0;
-    bool listening_nod = false;
-    uint32_t eye_contact_since = 0, last_averted_at = 0;
-    OwnedTracking gaze_yaw;
-    std::unique_ptr<avatar::ShyDecorator> gaze_blush;
-    enum class GlancePhase : uint8_t { Turning, Holding, Returning };
-    GlancePhase gaze_phase = GlancePhase::Turning;
-    uint32_t gaze_phase_at = 0;
-    int gaze_origin = 0, gaze_target = 0;
-    bool gaze_enabled = false, gaze_listening = false, averted_this_listen = false;
-    std::unique_ptr<AvatarThinkingFace> thinking_face;
+    ConversationFaceController conversation;
+    GazeController gaze;
     Clock schedule;
     Phase phase = Phase::Boot;
     Kind kind = Kind::None;
     uint32_t phase_at = 0;
     uint32_t last_draw_at = 0;
-    bool motion_held = false;
-    uitk::Vector2i sleep_home_origin{0, 0};
-    bool sleep_yawn_return_started = false;
-    uint8_t nap_doze_step = 0;
-    int nap_doze_pitch = 0;
-    // S3 night sleep keeps its face visible for 3 s, then turns off only the
-    // backlight. Never persist this transient brightness to NVS.
-    bool night_light_armed = false, night_light_off = false;
-    uint32_t night_light_due = 0;
-    uint8_t night_light_original = 0;
+    SceneMotionController scene_motion;
+    SleepController sleep;
+    NightBacklightController night_backlight;
     bool led_held = false;
     bool own_face = false;
     bool own_led = false;
-    bool own_neck = false;
     bool cue_active = false;
     Cue cue = Cue::Nod;
     uint32_t cue_at = 0;
     uint8_t cue_step = 0;
-    uint8_t wake_step = 0;
     uint32_t last_sleep_elapsed = 0;
     bool waking_from_sleep = false;
     bool own_speech = false;
@@ -400,9 +264,7 @@ struct Runtime {
     bool startled_right_visible = true;
     bool startled_mouth_visible = true;
     // Theatre/actions keep their final position; sleep retains prior behaviour.
-    bool restore_neck_on_release = false;
     uint32_t theatre_motion_protect_until = 0;
-    uitk::Vector2i saved_angles{0, 0};
     std::unique_ptr<AvatarRestFace> rest;
     std::unique_ptr<AvatarDreamFace> dream;
     std::unique_ptr<AvatarQuietMark> quiet_mark;
@@ -441,22 +303,8 @@ struct Runtime {
         weather_face->Render(appearance, now);
     }
 
-    void RestoreNightBacklight() {
-        if (night_light_off) {
-            GetHAL().setBackLightBrightness(night_light_original, false);
-            ESP_LOGI(LOG_TAG, "night sleep backlight restored: %u", night_light_original);
-        }
-        night_light_armed = night_light_off = false;
-        night_light_due = 0;
-    }
-    void TickNightBacklight(uint32_t now) {
-        if (!night_light_armed || night_light_off || phase != Phase::NightSleep ||
-            static_cast<int32_t>(now - night_light_due) < 0) return;
-        // Ensure the sleeping face is visible for the full grace period.
-        GetHAL().setBackLightBrightness(0, false);
-        night_light_off = true;
-        ESP_LOGI(LOG_TAG, "night sleep backlight off (3s after sleep face)");
-    }
+    void RestoreNightBacklight() { night_backlight.RestoreNightBacklight(); }
+    void TickNightBacklight(uint32_t now) { night_backlight.TickNightBacklight(now, phase); }
     static bool Sleeping(Phase p) {
         return p == Phase::NapSleep || p == Phase::NightSleep;
     }
@@ -467,19 +315,22 @@ struct Runtime {
         return p == Phase::NapDrowsy || p == Phase::NightDrowsy ||
                p == Phase::NightMessage || SleepYawn(p);
     }
-    static uitk::Vector2i Home(motion::Motion& motion) {
-        const auto yaw = motion.yawServo().getAngleLimit();
-        const auto pitch = motion.pitchServo().getAngleLimit();
-        return {uitk::clamp(0, yaw.x, yaw.y), uitk::clamp(0, pitch.x, pitch.y)};
-    }
+    static uitk::Vector2i Home(motion::Motion& motion) { return SleepController::Home(motion); }
     void MoveSleepHome(motion::Motion& motion, int numerator, int denominator,
                        uint32_t duration, uint32_t now) {
-        const auto home = Home(motion);
-        const int yaw = sleep_home_origin.x + (home.x - sleep_home_origin.x) * numerator / denominator;
-        const int pitch = sleep_home_origin.y + (home.y - sleep_home_origin.y) * numerator / denominator;
-        motion.moveWithDuration(yaw, pitch, duration, now);
-        ESP_LOGI(LOG_TAG, "sleep prepare: phase=%d target=(%d,%d) duration=%u",
-                 static_cast<int>(phase), yaw, pitch, static_cast<unsigned>(duration));
+        sleep.MoveSleepHome(motion, numerator, denominator, duration, now, phase);
+    }
+    void TickNapDoze(StackChan& sc, uint32_t elapsed, uint32_t now) {
+        sleep.TickNapDoze(sc, elapsed, now, scene_motion.Held(), schedule.DrowsyDurationMs());
+    }
+    void TickSleepYawn(StackChan& sc, uint32_t elapsed, uint32_t now) {
+        sleep.TickSleepYawn(sc, elapsed, now, scene_motion.Held());
+    }
+    bool SleepHomeReady(StackChan& sc, uint32_t now) {
+        return sleep.SleepHomeReady(sc, now, phase, phase_at, scene_motion.Held());
+    }
+    void TickWake(StackChan& sc, uint32_t elapsed) {
+        sleep.TickWake(sc, elapsed, scene_motion.Held(), phase, scene_motion);
     }
     static bool Auto(Phase p) {
         return p == Phase::Theatre || p == Phase::NapDrowsy || p == Phase::NapYawn ||
@@ -489,18 +340,13 @@ struct Runtime {
     }
     void EndConversation(StackChan& sc) {
         if (Application::GetInstance().GetDeviceState() != kDeviceStateListening)
-            StopListeningGlance(sc.motion().yawServo());
-        if (conversation_pose == ConversationPose::None) return;
-        thinking_face.reset();
-        if (conversation_saved) conversation_face.Restore(sc.avatar());
-        conversation_saved = false;
-        listening_nod = false;
-        conversation_pose = ConversationPose::None;
+            gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
+        conversation.End(sc);
     }
     void BeginConversation(StackChan& sc, ConversationPose pose, uint32_t now) {
         if (pose == ConversationPose::None) { EndConversation(sc); return; }
-        if (conversation_pose == pose) return;
-        if (!conversation_saved) {
+        if (conversation.Pose() == pose) return;
+        if (!conversation.Saved()) {
             if (phase == Phase::NightSleep || phase == Phase::NightTemporary)
                 ESP_LOGW(LOG_TAG, "[SLEEP_DIAG] reset source=conversation_pose phase=%d pose=%d",
                          static_cast<int>(phase), static_cast<int>(pose));
@@ -511,160 +357,9 @@ struct Runtime {
             queued_cue.store(-1);
             phase = Phase::Boot;
             schedule.ResetScene();
-            auto& av = sc.avatar();
-            conversation_face = avatar::FaceSnapshot::Capture(av);
-            conversation_saved = true;
-            // S3 conversation poses replace previous emotions/decorations,
-            // not just their eye and mouth geometry. Restore on exit.
-            av.setEmotion(avatar::Emotion::Neutral);
+            conversation.Capture(sc);
         }
-        if (pose == ConversationPose::Listening) {
-            thinking_face.reset();
-            listening_nod = false;
-        }
-        conversation_pose = pose;
-        conversation_at = now;
-        if (pose == ConversationPose::Thinking) {
-            listening_nod = true;
-            listening_nod_at = now;
-        }
-    }
-    void StopListeningGlance(motion::Servo& yaw, const char* result = "canceled",
-                              const int* measured_stop = nullptr) {
-        if (!gaze_yaw.commanded) return;
-        gaze_yaw.Stop(yaw, measured_stop);
-        gaze_blush.reset();
-        perception_looks.Invalidate();
-        ESP_LOGI(LOG_TAG, "[SERVO_GAZE] phase=end axis=yaw result=%s", result);
-        ESP_LOGI(LOG_TAG, "[GAZE] phase=ended result=%s", result);
-    }
-    bool TickListeningGlance(StackChan& sc, uint32_t now, bool available) {
-        constexpr int kGlanceAngle = 450; // 45 degrees in servo angle units
-        constexpr uint32_t kGlanceHoldMs = 1000, kGlanceArrivalTimeoutMs = 3000;
-        auto& motion = sc.motion();
-        auto& yaw = motion.yawServo();
-        if (!gaze_enabled || !available || !gaze_listening) {
-            eye_contact_since = 0;
-            StopListeningGlance(yaw);
-            return false;
-        }
-        if (gaze_yaw.commanded) {
-            if (gaze_yaw.Superseded(yaw)) {
-                StopListeningGlance(yaw);
-                return false;
-            }
-            const auto elapsed = now - gaze_phase_at;
-            if (gaze_phase == GlancePhase::Holding) {
-                if (elapsed >= kGlanceHoldMs) {
-                    gaze_yaw.Issue(yaw, gaze_origin, now, kFaceTrackingRate);
-                    gaze_phase = GlancePhase::Returning;
-                    gaze_phase_at = now;
-                    ESP_LOGI(LOG_TAG, "[SERVO_GAZE] phase=return axis=yaw target=%d rate=%d",
-                             gaze_origin, kFaceTrackingRate);
-                }
-                return true;
-            }
-            const bool returning = gaze_phase == GlancePhase::Returning;
-            if (now - gaze_yaw.last_poll >= 200) {
-                gaze_yaw.last_poll = now;
-                int actual = 0;
-                if (yaw.tryGetCurrentAngle(actual)) {
-                    const bool settled = gaze_yaw.sampled && std::abs(actual - gaze_yaw.last_angle) <= 5;
-                    gaze_yaw.last_angle = actual;
-                    gaze_yaw.sampled = true;
-                    if (search_arrived(actual, returning ? gaze_origin : gaze_target, kYawArrivalTolerance)) {
-                        if (returning) {
-                            StopListeningGlance(yaw, "completed", &actual);
-                            return false;
-                        }
-                        if (settled) {
-                            gaze_phase = GlancePhase::Holding;
-                            gaze_phase_at = GetHAL().millis();
-                            ESP_LOGI(LOG_TAG, "[SERVO_GAZE] phase=hold axis=yaw actual=%d target=%d",
-                                     actual, gaze_target);
-                            return true;
-                        }
-                    }
-                } else {
-                    gaze_yaw.sampled = false;
-                }
-            }
-            if (elapsed >= kGlanceArrivalTimeoutMs) {
-                StopListeningGlance(yaw, "timeout");
-                return false;
-            }
-            return true;
-        }
-        const uint32_t contact = eye_contact_at.load();
-        if (!contact || static_cast<int32_t>(now - contact) > 700) {
-            eye_contact_since = 0;
-            return false;
-        }
-        if (!eye_contact_since) eye_contact_since = now;
-        if (averted_this_listen || now - eye_contact_since < 2200 ||
-            (last_averted_at && now - last_averted_at < 12000)) return false;
-
-        if (!yaw.tryGetCurrentAngle(gaze_origin)) {
-            eye_contact_since = 0;
-            return false;
-        }
-        const auto limits = yaw.getAngleLimit();
-        gaze_origin = std::clamp(gaze_origin, limits.x, limits.y);
-        const bool can_turn_left = gaze_origin - limits.x >= kGlanceAngle;
-        const bool can_turn_right = limits.y - gaze_origin >= kGlanceAngle;
-        if (!can_turn_left && !can_turn_right) {
-            eye_contact_since = 0;
-            return false;
-        }
-        const bool turn_right = can_turn_right && (!can_turn_left || (esp_random() & 1));
-        gaze_target = gaze_origin + (turn_right ? kGlanceAngle : -kGlanceAngle);
-        // 顔追従の指示を破棄し、首が戻るまで上下左右の追従を保留する。
-        perception_looks.Invalidate();
-        perception_yaw.Stop(yaw, &gaze_origin);
-        perception_pitch.Stop(motion.pitchServo());
-        gaze_yaw.Issue(yaw, gaze_target, now, kFaceTrackingRate, &gaze_origin);
-        averted_this_listen = true;
-        last_averted_at = now;
-        gaze_phase = GlancePhase::Turning;
-        gaze_phase_at = now;
-        const bool blush = (esp_random() & 1) != 0;
-        if (blush && sc.avatar().getEmotion() != avatar::Emotion::Happy) {
-            auto& avatar = static_cast<avatar::DefaultAvatar&>(sc.avatar());
-            gaze_blush = std::make_unique<avatar::ShyDecorator>(avatar.getPanel()->get());
-        }
-        ESP_LOGI(LOG_TAG, "[SERVO_GAZE] phase=start axis=yaw from=%d target=%d rate=%d",
-                 gaze_origin, gaze_target, kFaceTrackingRate);
-        ESP_LOGI(LOG_TAG, "[GAZE] phase=started blush=%d", blush);
-        return true;
-    }
-    void DrawConversation(StackChan& sc, uint32_t now) {
-        auto& av = sc.avatar();
-        const bool nodding = conversation_pose == ConversationPose::Thinking &&
-                             listening_nod &&
-                             now - listening_nod_at < avatar_nod::DURATION_MS;
-        if (conversation_pose == ConversationPose::Thinking && !nodding) {
-            listening_nod = false;
-            // Reuse S3's dedicated eyes, mouth and three-dot thinking cloud.
-            for (auto* feature : {&av.leftEye(), &av.rightEye(), &av.mouth()})
-                feature->setVisible(false);
-            if (!thinking_face)
-                thinking_face = std::make_unique<AvatarThinkingFace>(lv_screen_active());
-            thinking_face->Render(false, 0, now - conversation_at);
-            return;
-        }
-        thinking_face.reset();
-        for (auto* feature : {&av.leftEye(), &av.rightEye(), &av.mouth()})
-            feature->setVisible(true);
-        const bool blink = (now - conversation_at) % avatar_config::CONVERSATION_BLINK_PERIOD_MS >=
-            avatar_config::CONVERSATION_BLINK_PERIOD_MS - avatar_config::CONVERSATION_BLINK_MS;
-        const int offset = nodding ? avatar_nod::Offset(now - listening_nod_at) : -5;
-        for (auto* eye : {&av.leftEye(), &av.rightEye()}) {
-            eye->setPosition({0, offset});
-            eye->setSize(nodding ? 0 : 6);
-            eye->setWeight(blink && !nodding ? 0 : 100);
-        }
-        av.mouth().setPosition({0, nodding ? offset : 0});
-        av.mouth().setWeight(0);
+        conversation.SetPose(pose, now);
     }
     void ClearVisuals() {
         last_draw_at = 0;
@@ -711,12 +406,9 @@ struct Runtime {
         // Theatre and explicit gestures finish at their final servo position.
         // Restore only the existing sleep/wake sequence when not overridden.
         if (SleepPreparing(phase) || Sleeping(phase)) sc.motion().cancelTimedMove();
-        if (own_neck && restore && restore_neck_on_release && !motion_held)
-            sc.motion().moveWithSpeed(saved_angles.x, saved_angles.y, 120);
-        own_face = own_led = own_neck = false;
-        restore_neck_on_release = false;
-        sleep_yawn_return_started = false;
-        motion_held = false; // Manual override belongs to a scene, not permanently.
+        scene_motion.Release(sc.motion(), restore);
+        own_face = own_led = false;
+        sleep.ResetYawn();
         owns_auto.store(false);
     }
     void Begin(StackChan& sc, Phase next, Kind next_kind, uint32_t now) {
@@ -725,7 +417,7 @@ struct Runtime {
         if ((SleepPreparing(phase) || Sleeping(phase)) &&
             !SleepPreparing(next) && !Sleeping(next)) {
             sc.motion().cancelTimedMove();
-            sleep_yawn_return_started = false;
+            sleep.ResetYawn();
         }
         // Preserve the pre-automation face/pose across a multi-step night/nap scene.
         const bool continuing = own_face && Auto(next);
@@ -746,12 +438,7 @@ struct Runtime {
         phase = next;
         kind = next_kind;
         phase_at = now;
-        if (next == Phase::NightSleep) {
-            night_light_original = GetHAL().getBackLightBrightness();
-            night_light_armed = true;
-            night_light_off = false;
-            night_light_due = now + 3000; // S3 NIGHT_SLEEP_BACKLIGHT_DELAY_MS
-        }
+        if (next == Phase::NightSleep) night_backlight.Arm(now);
         if (!Auto(next)) return;
         // Preserve the complete baseline once across a multi-phase scene.
         if (!continuing) {
@@ -760,25 +447,25 @@ struct Runtime {
         }
         own_face = true;
         owns_auto.store(true);
-        restore_neck_on_release = next != Phase::Theatre;
+        scene_motion.SetRestore(next != Phase::Theatre);
         if (next == Phase::Theatre) theatre_motion_protect_until = now + 3000;
         if (next == Phase::NapWake || next == Phase::NightWake ||
             next == Phase::MorningWake) {
-            wake_step = 0;
+            sleep.ResetWake();
             wake_sequence_active.store(true);
         }
         auto& av = sc.avatar();
         auto& motion = sc.motion();
         // Autonomous motion never overrides a retained explicit neck position.
         auto move = [&](int yaw, int pitch, int speed) {
-            if (motion_held) return;
-            if (!own_neck) { saved_angles = motion.getCurrentAngles(); own_neck = true; }
+            if (scene_motion.Held()) return;
+            scene_motion.Acquire(motion);
             motion.moveWithSpeed(yaw, pitch, speed);
         };
         auto move_relative = [&](int yaw_delta, int pitch_delta, int speed) {
-            if (motion_held) return;
+            if (scene_motion.Held()) return;
             const auto origin = motion.getCurrentAngles();
-            if (!own_neck) { saved_angles = origin; own_neck = true; }
+            scene_motion.AcquireAt(origin);
             motion.moveRelativeFrom(origin, yaw_delta, pitch_delta, speed);
         };
         auto say = [&](const char* words) {
@@ -808,11 +495,11 @@ struct Runtime {
             }
         } else if (next == Phase::NapDrowsy || next == Phase::NightDrowsy) {
             av.setEmotion(avatar::Emotion::Sleepy);
-            nap_doze_step = 0;
-            if (!motion_held) {
-                sleep_home_origin = motion.getCurrentAngles();
-                if (!own_neck) { saved_angles = sleep_home_origin; own_neck = true; }
-                sleep_yawn_return_started = false;
+            sleep.ResetDoze();
+            if (!scene_motion.Held()) {
+                sleep.SetOrigin(motion.getCurrentAngles());
+                scene_motion.AcquireAt(sleep.Origin());
+                sleep.ResetYawn();
                 // Identical movement for nap and night, scaled to this scene's time.
                 MoveSleepHome(motion, 2, 3, schedule.DrowsyDurationMs() - 300, now);
             }
@@ -820,17 +507,17 @@ struct Runtime {
             ESP_LOGI(LOG_TAG, "sleep action: drowsy");
         } else if (next == Phase::NightMessage) {
             av.setEmotion(avatar::Emotion::Sleepy);
-            if (!motion_held) MoveSleepHome(motion, 5, 6, kNightMessageMinMs - 300, now);
+            if (!scene_motion.Held()) MoveSleepHome(motion, 5, 6, kNightMessageMinMs - 300, now);
             say(voice::Current() ? voice::Current()->bedtime : "そろそろ寝るね。おやすみなさい。");
             color(28,18,20);
             ESP_LOGI(LOG_TAG, "S3 bedtime message");
         } else if (next == Phase::NapYawn || next == Phase::NightYawn) {
             av.setEmotion(avatar::Emotion::Sleepy);
-            if (!motion_held) {
-                if (!own_neck) { saved_angles = motion.getCurrentAngles(); own_neck = true; }
+            if (!scene_motion.Held()) {
+                scene_motion.Acquire(motion);
                 const auto home = Home(motion);
                 const auto limit = motion.pitchServo().getAngleLimit();
-                sleep_yawn_return_started = false;
+                sleep.ResetYawn();
                 motion.yawServo().moveWithDuration(home.x, kSleepYawnMs - 500, now);
                 // Keep the downward yawn gesture on both sleep paths.
                 const int dip = uitk::clamp(motion.getCurrentPitchAngle() - 85, limit.x, limit.y);
@@ -839,11 +526,11 @@ struct Runtime {
             ESP_LOGI(LOG_TAG, "sleep action: yawn");
         } else if (Sleeping(next)) {
             av.setEmotion(avatar::Emotion::Sleepy);
-            if (!own_neck) { saved_angles = motion.getCurrentAngles(); own_neck = true; }
+            scene_motion.Acquire(motion);
             // All sleep entry paths have completed the preparation/yawn.
             // Never launch a fresh fast home command after the sleeping face.
             motion.cancelTimedMove();
-            sleep_yawn_return_started = false;
+            sleep.ResetYawn();
             // S3 sleep state: all 12 neck LEDs must be dark. Explicit sleep
             // overrides any colour left by an earlier autonomous animation.
             own_led = true;
@@ -872,8 +559,8 @@ struct Runtime {
                 say(voice::Current() ? voice::Current()->wake_word : "あ、呼んだ？ 聞いてるよ。");
             else if (last_wake_reason != WakeReason::Touch)
                 say(voice::Current() ? voice::Current()->timer : "よく寝た。そろそろ起きるね。");
-            if (!motion_held) {
-                if (!own_neck) { saved_angles = motion.getCurrentAngles(); own_neck = true; }
+            if (!scene_motion.Held()) {
+                scene_motion.Acquire(motion);
                 motion.moveRelativeFrom(motion.getCurrentAngles(), 0, 150, 330);
             }
             color(90,80,65);
@@ -883,130 +570,13 @@ struct Runtime {
             // then returns to the normal face with the morning greeting.
             av.setEmotion(avatar::Emotion::Sleepy);
             say(voice::Current() ? voice::Current()->morning : "おはよう。今日もよろしくね。");
-            if (!motion_held) {
-                if (!own_neck) { saved_angles = motion.getCurrentAngles(); own_neck = true; }
+            if (!scene_motion.Held()) {
+                scene_motion.Acquire(motion);
                 motion.moveRelativeFrom(motion.getCurrentAngles(), 0, 90, 170);
             }
             color(65,48,28);
             ESP_LOGI(LOG_TAG, "S3 morning: sleepy face and greeting");
         }
-    }
-    void TickNapDoze(StackChan& sc, uint32_t elapsed, uint32_t now) {
-        if (motion_held || schedule.DrowsyDurationMs() != kNapDrowsyMs) return;
-        auto& motion = sc.motion();
-        if (motion.isModifyLocked() || sc.avatar().isModifyLocked()) return;
-        auto& pitch = motion.pitchServo();
-        const auto limit = pitch.getAngleLimit();
-        if ((nap_doze_step == 0 && elapsed >= 5800 && elapsed < 6500) ||
-            (nap_doze_step == 2 && elapsed >= 10700 && elapsed < 11400)) {
-            if (!pitch.tryGetCurrentAngle(nap_doze_pitch)) return;
-            pitch.moveWithDuration(std::clamp(nap_doze_pitch - 45, limit.x, limit.y), 380, now);
-            ++nap_doze_step;
-        } else if (nap_doze_step == 1 && elapsed >= 6360) {
-            nap_doze_step = 2;
-            pitch.moveWithDuration(nap_doze_pitch, 270, now);
-            sc.avatar().setEmotion(avatar::Emotion::Surprise);
-            constexpr unsigned kDrowsyReplyChancePercent = 20;
-            if (const auto* config = voice::Current();
-                config && !voice::IsBusy() && esp_random() % 100 < kDrowsyReplyChancePercent) {
-                voice::Request(*config, "drowsy_reply", "……起きてるよ。");
-            }
-        } else if (nap_doze_step >= 2 && nap_doze_step < 4 && elapsed >= 11400) {
-            nap_doze_step = 4;
-            sc.avatar().setEmotion(avatar::Emotion::Sleepy);
-            const int target = sleep_home_origin.y + (Home(motion).y - sleep_home_origin.y) * 2 / 3;
-            const uint32_t remain = kNapDrowsyMs > elapsed + 300 ? kNapDrowsyMs - elapsed - 300 : 300;
-            pitch.moveWithDuration(target, remain, now);
-        }
-        if (nap_doze_step == 2 && elapsed >= 7200 && sc.avatar().getEmotion() == avatar::Emotion::Surprise)
-            sc.avatar().setEmotion(avatar::Emotion::Sleepy);
-    }
-    void TickSleepYawn(StackChan& sc, uint32_t elapsed, uint32_t now) {
-        if (motion_held || sleep_yawn_return_started || elapsed < 1200) return;
-        sleep_yawn_return_started = true;
-        auto& motion = sc.motion();
-        const auto home = Home(motion);
-        // Leave 500ms for physical settling, not an additional sleep delay.
-        const uint32_t finish = kSleepYawnMs - 500;
-        motion.pitchServo().moveWithDuration(home.y, elapsed < finish ? finish - elapsed : 500, now);
-        ESP_LOGI(LOG_TAG, "sleep prepare: final yawn target=(%d,%d)", home.x, home.y);
-    }
-    bool SleepHomeReady(StackChan& sc, uint32_t now) {
-        // Poll movement only at the end of the yawn. Do not block the
-        // scheduler while a servo is settling or if it has stalled.
-        if (!SleepYawn(phase) || motion_held) return true;
-        if (now - phase_at < kSleepYawnMs || !sleep_yawn_return_started) return false;
-        return !sc.motion().isMoving();
-    }
-    void TickWake(StackChan& sc, uint32_t elapsed) {
-        if (motion_held) return;
-        // Staged wake movement, independent of render rate. The scheduler
-        // releases ownership at 2800ms and retains the existing final restore.
-        if (elapsed >= 1100 && wake_step == 0) {
-            wake_step = 1;
-            if (phase == Phase::MorningWake)
-                sc.avatar().setEmotion(avatar::Emotion::Neutral);
-            sc.motion().moveRelativeFrom(saved_angles, 0, 35, 190);
-        }
-        if (elapsed >= 2050 && wake_step == 1) {
-            wake_step = 2;
-            sc.motion().moveRelativeFrom(saved_angles, 0, 0, 180);
-            // The final wake step already requests the saved position.
-            // Avoid commanding that same pose again on scene release.
-            restore_neck_on_release = false;
-        }
-    }
-    void ApplyTheatreFace(StackChan& sc, const State& s) {
-        if (s.phase != Phase::Theatre || s.kind == Kind::Yawn) return;
-        // Ported from S3-stackchan AvatarBehavior::UpdateIdlePose(). The
-        // original firmware's static emotions alone do not animate a skit.
-        const uint32_t elapsed = s.phase_elapsed_ms;
-        int y = 0, mouth = 0, size = 0;
-        int eye = (s.kind == Kind::Idea || s.kind == Kind::Shy) ? 72 :
-                  (s.kind == Kind::Stretch ? 35 :
-                  (s.kind == Kind::Hungry ? 70 : 75));
-        switch (s.kind) {
-        case Kind::Sneeze:
-            if (elapsed >= 600 && elapsed < 1000) { eye = 25; mouth = 35; y = -15; }
-            else if (elapsed >= 1000 && elapsed < 1250) { eye = 0; mouth = 100; y = 45; }
-            break;
-        case Kind::Hiccup: {
-            const uint32_t beat = elapsed % 750;
-            if (elapsed < 2250 && beat >= 250 && beat < 400) {
-                y = -40; mouth = 65; eye = 100;
-            }
-            break;
-        }
-        case Kind::Hungry:
-            mouth = elapsed % 1100 < 220 ? 25 : 0;
-            break;
-        case Kind::Stretch:
-            if (elapsed < 1700) {
-                const float pulse = std::sin(elapsed * 3.141592654f / 1700.0f);
-                y = -static_cast<int>(pulse * 55);
-                size = static_cast<int>(pulse * 18);
-                mouth = static_cast<int>(pulse * 65);
-            }
-            break;
-        case Kind::Idea:
-            if (elapsed < 600) { eye = 55; mouth = 15; }
-            else if (elapsed < 1100) { eye = 100; size = 15; mouth = 45; }
-            break;
-        case Kind::Shy:
-            eye = elapsed % 700 < 180 ? 20 : 72;
-            mouth = elapsed % 900 < 350 ? 30 : 0;
-            break;
-        default: break;
-        }
-        for (auto* feature : {&sc.avatar().leftEye(), &sc.avatar().rightEye()}) {
-            feature->setPosition({0, y});
-            feature->setWeight(eye);
-            feature->setSize(size);
-            feature->setRotation(0);
-        }
-        sc.avatar().mouth().setPosition({0, y});
-        sc.avatar().mouth().setWeight(mouth);
-        sc.avatar().mouth().setRotation(0);
     }
     void Draw(StackChan& sc, const State& s) {
         const bool asleep = Sleeping(s.phase);
@@ -1060,14 +630,13 @@ struct Runtime {
             scene_face_saved = true;
         }
         auto& motion = sc.motion();
-        saved_angles = motion.getCurrentAngles();
-        own_neck = true;
-        restore_neck_on_release = false;
+        scene_motion.Capture(motion.getCurrentAngles());
+        scene_motion.SetRestore(false);
         ESP_LOGI(LOG_TAG, "servo action begin: %s face=%d", cue_names[static_cast<int>(request)], own_face);
         auto preset = [&](int delta_yaw, int delta_pitch, int speed, avatar::Emotion face,
                           uint8_t r, uint8_t g, uint8_t b) {
             if (own_face) sc.avatar().setEmotion(face);
-            motion.moveRelativeFrom(saved_angles, delta_yaw, delta_pitch, speed);
+            motion.moveRelativeFrom(scene_motion.Saved(), delta_yaw, delta_pitch, speed);
             if (own_face && !led_held) {
                 own_led = true;
                 sc.leftNeonLight().setColor(r,g,b);
@@ -1109,17 +678,17 @@ struct Runtime {
             if (cue_step < 4 && elapsed >= (cue_step + 1) * kTestShakeStepMs) {
                 ++cue_step;
                 const auto target = TestShakeTarget(cue_step);
-                motion.moveRelativeFrom(saved_angles, target.yaw, target.pitch, target.speed);
+                motion.moveRelativeFrom(scene_motion.Saved(), target.yaw, target.pitch, target.speed);
             }
         } else if (cue == Cue::Nod) {
             // A deeper nod than the previous -80 unit movement.
             if (cue_step == 0 && elapsed >= 650) {
-                motion.moveRelativeFrom(saved_angles, 0, 0, 270);
+                motion.moveRelativeFrom(scene_motion.Saved(), 0, 0, 270);
                 cue_step = 1;
             }
         } else if (cue_step == 0 && elapsed >= 400) {
             cue_step = 1;
-            if (cue == Cue::Happy) motion.moveRelativeFrom(saved_angles, kTestHappySecond.yaw, kTestHappySecond.pitch, kTestHappySecond.speed);
+            if (cue == Cue::Happy) motion.moveRelativeFrom(scene_motion.Saved(), kTestHappySecond.yaw, kTestHappySecond.pitch, kTestHappySecond.speed);
         }
         const uint32_t finish_ms =
             cue == Cue::ShakeHead ? 2400 :
@@ -1142,6 +711,13 @@ struct Runtime {
     }
 };
 Runtime r;
+
+ResourceManager::Activity CurrentResources() {
+    const auto activity = voice::CurrentActivity();
+    return {idle.load(), activity.AudioReserved(), activity.followup_pending,
+            r.conversation.Pose() != ConversationPose::None, r.cue_active,
+            wake_sequence_active.load(), manual_sleep_requested.load()};
+}
 
 struct SpeechEffectsRuntime {
     bool armed = false;
@@ -1176,13 +752,13 @@ struct SpeechEffectsRuntime {
         auto& motion = sc.motion();
         if (speech_motion_epoch.load() != motion_epoch || r.cue_active ||
             queued_cue.load() >= 0 ||
-            !SceneAvailable() || r.own_neck || motion.isModifyLocked() || sc.avatar().isModifyLocked() ||
+            !SceneAvailable() || r.scene_motion.Owned() || motion.isModifyLocked() || sc.avatar().isModifyLocked() ||
             (owns_neck && (yaw_revision != motion.yawServo().getCommandRevision() ||
                            pitch_revision != motion.pitchServo().getCommandRevision()))) {
             // A newer owner must never be undone by a delayed speech restore.
             motion_blocked = true;
             owns_neck = false;
-            speech_tracking_paused.store(false);
+            tracking_controller.SetSpeechPaused(false);
         }
         return !motion_blocked;
     }
@@ -1215,8 +791,8 @@ struct SpeechEffectsRuntime {
                 if (owns_neck && !at_origin) Target(sc, 0, 0, 200);
             } else {
                 if (!owns_neck) {
-                    speech_tracking_paused.store(true);
-                    perception_looks.Invalidate();
+                    tracking_controller.SetSpeechPaused(true);
+                    tracking_controller.Invalidate();
                     origin = motion.getCurrentAngles();
                     owns_neck = true;
                     yaw_revision = motion.yawServo().getCommandRevision();
@@ -1241,7 +817,7 @@ struct SpeechEffectsRuntime {
         if (elapsed >= finish_ms) {
             if (!at_origin) Target(sc, 0, 0, 200);
             owns_neck = false;
-            speech_tracking_paused.store(false);
+            tracking_controller.SetSpeechPaused(false);
             ESP_LOGI(LOG_TAG, "[EMOTION_EFFECT] gesture complete; tracking released");
             return;
         }
@@ -1279,8 +855,8 @@ struct SpeechEffectsRuntime {
             if (speech_led_epoch.load() == led_epoch)
                 GetHAL().releaseConversationRgbColor();
         }
-        speech_tracking_paused.store(false);
-        perception_looks.Invalidate();
+        tracking_controller.SetSpeechPaused(false);
+        tracking_controller.Invalidate();
         *this = SpeechEffectsRuntime{};
     }
 };
@@ -1296,7 +872,7 @@ void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool inter
     const bool allowed_phase = state.phase == Phase::NapWake || state.phase == Phase::Awake;
     const bool in_conversation = !idle.load() && !greeting && app.GetDeviceState() != kDeviceStateIdle;
     const bool allowed = allowed_phase && !interrupted_by_user && !in_conversation &&
-        !r.cue_active && r.conversation_pose == ConversationPose::None &&
+        !r.cue_active && r.conversation.Pose() == ConversationPose::None &&
         !manual_sleep_requested.load() && !quiet_mode::Active() &&
         !dream_remark_cancel_requested.exchange(false);
     const auto& bubble = sc.avatar().getKeyElements().speechBubble;
@@ -1324,7 +900,7 @@ void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool inter
 }
 
 void Start() {
-    perception_looks.Invalidate();
+    tracking_controller.Invalidate();
     // Start after the StackChanAvatarDisplay has attached its avatar.
     quiet_mode::Init();
     voice::Init();
@@ -1332,20 +908,13 @@ void Start() {
     environment::Init();
     voice::Reset();
     CancelDreamRemark();
-    weather_changes = weather::Changes{};
+    automatic_events.Reset();
     r = Runtime{};
     // 会話中の首そらしは起動時の有効化を0%にする。
-    r.gaze_enabled = false;
-    ESP_LOGI(LOG_TAG, "[GAZE] boot neck glance=%s", r.gaze_enabled ? "enabled" : "disabled");
+    r.gaze.SetEnabled(false);
+    ESP_LOGI(LOG_TAG, "[GAZE] boot neck glance=%s", r.gaze.Enabled() ? "enabled" : "disabled");
     speech_effects = SpeechEffectsRuntime{};
-    speech_tracking_paused.store(false);
-    person_search = PersonSearch{};
-    face_pitch_search = FacePitchSearch{};
-    perception_yaw = OwnedTracking{};
-    perception_pitch = OwnedTracking{};
-    face_pitch_requested.store(false);
-    search_start.store(0); search_cancel.store(false); search_active.store(false);
-    wake_pitch_pending.store(false);
+    tracking_controller.Reset();
     const Config config = LoadConfig();
     registered_wake_minute.store(config.wake_minute, std::memory_order_release);
     if (!r.schedule.SetConfig(config)) {
@@ -1388,7 +957,7 @@ void Start() {
 void Stop() {
     GetHAL().cancelRandomRgb();
     enabled.store(false);
-    perception_looks.Invalidate();
+    tracking_controller.Invalidate();
     environment::SetIdle(false);
     Application::GetInstance().SetWakeWordAnnouncementProvider({});
     Application::GetInstance().ConfigureWakeReply("");
@@ -1398,20 +967,13 @@ void Stop() {
     voice::Reset();
     voice::Stop();
     CancelDreamRemark();
-    weather_changes = weather::Changes{};
+    automatic_events.Reset();
     r.RestoreNightBacklight();
     r.ClearVisuals();
-    r.StopListeningGlance(GetStackChan().motion().yawServo());
+    r.gaze.StopListeningGlance(GetStackChan().motion().yawServo(), tracking_controller);
     r = Runtime{};
     speech_effects = SpeechEffectsRuntime{};
-    speech_tracking_paused.store(false);
-    person_search = PersonSearch{};
-    face_pitch_search = FacePitchSearch{};
-    perception_yaw = OwnedTracking{};
-    perception_pitch = OwnedTracking{};
-    face_pitch_requested.store(false);
-    search_start.store(0); search_cancel.store(false); search_active.store(false);
-    wake_pitch_pending.store(false);
+    tracking_controller.Reset();
     queued_cue.store(-1);
     owns_auto.store(false);
     manual_sleep_requested.store(false);
@@ -1438,7 +1000,7 @@ void OnStandby(bool ready) {
     }
 }
 void NoteEyeContact(bool contact, uint32_t captured) {
-    eye_contact_at.store(contact ? captured : 0);
+    tracking_controller.NoteEyeContact(contact, captured);
 }
 void NotifyExternalSpeech() {
     // Xiaozhi owns the speech bubble once any ASR/system/TTS text arrives.
@@ -1515,7 +1077,7 @@ void CancelForExternalChange(StackChan& sc, const char* source) {
     interrupted.store(true); // Reset the idle scene even if the caller is a touch event.
 }
 void NotifyManualMotion() {
-    perception_looks.Invalidate();
+    tracking_controller.Invalidate();
     speech_motion_epoch.fetch_add(1);
     if (owns_auto.load()) ESP_LOGW(LOG_TAG, "[SLEEP_DIAG] interrupt source=manual_motion");
     manual_motion.store(true); dream_remark_cancel_requested.store(true); interrupted.store(true);
@@ -1537,20 +1099,14 @@ void PrepareSpeechExpression(StackChan& sc, const char* source) {
 }
 void BeginSpeechTurn(StackChan& sc) {
     // 表情の切り替えとは別に、聞き取り開始ごとに首そらしを1回許可する。
-    r.gaze_listening = true;
-    r.eye_contact_since = 0;
-    r.averted_this_listen = false;
+    r.gaze.BeginListening();
     speech_effects.Arm(sc);
 }
 void StartSpeechEffects(StackChan& sc, avatar::Emotion emotion) {
-    r.gaze_listening = false;
-    r.StopListeningGlance(sc.motion().yawServo());
+    r.gaze.EndListening();
+    r.gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
     if (speech_effects.active) return;
-    perception_looks.Invalidate();
-    person_search.Pause(sc);
-    face_pitch_search.Pause(sc);
-    perception_yaw.Stop(sc.motion().yawServo());
-    perception_pitch.Stop(sc.motion().pitchServo());
+    tracking_controller.PauseAll(sc);
     if (!speech_effects.armed) speech_effects.Arm(sc);
     speech_effects.active = true;
     speech_effects.Set(sc, emotion, GetHAL().millis());
@@ -1567,14 +1123,14 @@ void SetConversationPose(StackChan& sc, ConversationPose pose) {
 }
 void BeginListeningComplete(StackChan& sc) {
     if (!enabled.load() || !sc.hasAvatar()) return;
-    r.gaze_listening = false;
-    r.StopListeningGlance(sc.motion().yawServo());
-    if (r.conversation_pose != ConversationPose::Listening) return;
+    r.gaze.EndListening();
+    r.gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
+    if (r.conversation.Pose() != ConversationPose::Listening) return;
     r.BeginConversation(sc, ConversationPose::Thinking, GetHAL().millis());
     ESP_LOGI(LOG_TAG, "S3 face: listening nod -> thinking");
 }
 bool IsConversationFaceActive() {
-    return r.conversation_pose != ConversationPose::None;
+    return r.conversation.Pose() != ConversationPose::None;
 }
 bool IsAutonomousSceneActive() { return owns_auto.load(); }
 bool CanRunRgbTest() {
@@ -1589,9 +1145,9 @@ bool IsIdleServoMotionBlocked() {
     // Suppress ordinary random head movement for the entire scene and
     // at least 3000ms from theatre start, even for 2.8s skits.
     const uint32_t until = r.theatre_motion_protect_until;
-    return search_active.load() || search_cancel.load() || face_pitch_requested.load() ||
-           perception_looks.Pending() || owns_auto.load() || voice::CurrentActivity().BlocksIndependent() ||
-           (until != 0 && static_cast<int32_t>(GetHAL().millis() - until) < 0);
+    return ResourceManager::IdleMotionBlocked(false, tracking_controller.Active(), tracking_controller.Stopping(),
+        tracking_controller.PitchRequested(), tracking_controller.Pending(), owns_auto.load(),
+        voice::CurrentActivity().BlocksIndependent(), until, GetHAL().millis());
 }
 bool RequestSleep() {
     if (low_battery::Active()) return false;
@@ -1609,76 +1165,64 @@ bool RequestCue(const char* id) {
         int empty = -1;
         // Refuse overlapping requests rather than replacing a queued action.
         if (!queued_cue.compare_exchange_strong(empty, i)) return false;
-        perception_looks.Invalidate();
+        tracking_controller.Invalidate();
         speech_motion_epoch.fetch_add(1);
         return true;
     }
     return false;
 }
 
-bool IsSpeechTrackingPaused() { return low_battery::Active() || speech_tracking_paused.load(); }
+bool IsSpeechTrackingPaused() { return low_battery::Active() || tracking_controller.SpeechPaused(); }
 void RequestWakeSearchPitch() {
     if (low_battery::Active()) return;
-    last_yaw_direction.store(0);
-    wake_pitch_pending.store(true);
+    tracking_controller.RequestWakePitch();
 }
 void StartPersonSearch(int yaw_delta) {
     if (low_battery::Active()) return;
-    perception_looks.Invalidate();
-    search_active.store(true);
-    search_start_epoch.store(speech_motion_epoch.load());
-    search_start.store(yaw_delta == 0 ? kSearchZero : std::clamp(yaw_delta, -700, 700));
+    tracking_controller.StartPerson(yaw_delta == 0 ? kSearchZero : std::clamp(yaw_delta, -700, 700));
 }
 void ResumePersonSearch() {
     if (low_battery::Active()) return;
-    perception_looks.Invalidate();
-    search_active.store(true);
-    search_start_epoch.store(speech_motion_epoch.load());
-    search_start.store(kSearchResume);
+    tracking_controller.StartPerson(kSearchResume);
 }
 void StartFacePitchSearch() {
     if (low_battery::Active()) return;
-    perception_looks.Invalidate();
-    face_pitch_epoch.store(speech_motion_epoch.load());
-    face_pitch_requested.store(true);
+    tracking_controller.StartPitch();
 }
-void StopFacePitchSearch() { if (face_pitch_requested.exchange(false)) perception_looks.Invalidate(); }
-bool IsFacePitchSearchRequested() { return face_pitch_requested.load(); }
+void StopFacePitchSearch() { tracking_controller.StopPitch(); }
+bool IsFacePitchSearchRequested() { return tracking_controller.PitchRequested(); }
 void StopPersonSearch() {
-    perception_looks.Invalidate();
-    StopFacePitchSearch();
-    wake_pitch_pending.store(false);
-    search_start.store(0);
-    search_cancel_tick.store(GetHAL().millis());
-    search_cancel.store(true);
-    ESP_LOGI(LOG_TAG, "[SWEEP_STOP_REQUEST] tick=%lu", static_cast<unsigned long>(search_cancel_tick.load()));
-    search_active.store(false);
+    tracking_controller.StopPerson();
 }
-bool IsPersonSearchActive() { return search_active.load(); }
-bool IsPersonSearchStopping() { return search_cancel.load(); }
+bool IsPersonSearchActive() { return tracking_controller.Active(); }
+bool IsPersonSearchStopping() { return tracking_controller.Stopping(); }
 
 
-uint32_t PerceptionGeneration() { return perception_looks.Generation(); }
+uint32_t PerceptionGeneration() { return tracking_controller.Generation(); }
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking) {
     const auto generation = PerceptionGeneration();
     return RequestPerceptionLook(yaw_delta, pitch_delta, face_tracking, GetHAL().millis(), generation);
 }
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
                            uint32_t captured, uint32_t generation) {
-    if (low_battery::Active() || !enabled.load() || speech_tracking_paused.load() || search_active.load() ||
-        search_cancel.load()) return false;
-    return perception_looks.Publish({std::clamp(yaw_delta, -900, 900),
-        std::clamp(pitch_delta, -450, 450), face_tracking, captured, generation}, GetHAL().millis());
+    if (low_battery::Active() || !enabled.load()) return false;
+    return tracking_controller.Publish(yaw_delta, pitch_delta, face_tracking, captured, generation);
 }
 
 // The board latches three fresh low-battery samples. All scene work stays
 // under the existing LVGL update lock; the PMIC timer performs only the final
 // storage-serialized, freshly verified power-off command.
-static bool TickLowBattery(StackChan& sc, uint32_t now) {
+class PowerManager {
+public:
+    bool Tick(StackChan& sc, uint32_t now);
+private:
+    bool entered = false, motion_done = false, torque_released = false, app_mode_set = false;
+    uint32_t entered_at = 0, scene_epoch = 0, last_motion_check = 0;
+    stackchan::low_battery::Sequence sequence;
+};
+static PowerManager power_manager;
+bool PowerManager::Tick(StackChan& sc, uint32_t now) {
     namespace low = stackchan::low_battery;
-    static bool entered = false, motion_done = false, torque_released = false, app_mode_set = false;
-    static uint32_t entered_at = 0, scene_epoch = 0, last_motion_check = 0;
-    static low::Sequence sequence;
     auto& app = Application::GetInstance();
     const uint32_t current_epoch = low::Epoch();
     if (!(current_epoch & 1U) || (entered && scene_epoch != current_epoch)) {
@@ -1690,11 +1234,7 @@ static bool TickLowBattery(StackChan& sc, uint32_t now) {
         sc.avatar().setEmotion(avatar::Emotion::Neutral);
         sc.avatar().clearSpeech();
         sc.avatar().mouth().setWeight(0);
-        speech_tracking_paused.store(false);
-        search_cancel.store(false);
-        person_search = PersonSearch{};
-        face_pitch_search = FacePitchSearch{};
-        perception_looks.Invalidate();
+        tracking_controller.RestoreExternalPower();
         idle.store(app.GetDeviceState() == kDeviceStateIdle);
         interrupted.store(true);
         entered = false;
@@ -1711,17 +1251,15 @@ static bool TickLowBattery(StackChan& sc, uint32_t now) {
         sc.prepareFaceTakeover();
         // Do not let an old sleep or speech gesture restore its previous neck
         // pose just before the slow return to the calibrated home.
-        r.restore_neck_on_release = false;
+        r.scene_motion.SetRestore(false);
         speech_effects.owns_neck = false;
         speech_effects.End(sc);
-        r.gaze_listening = false;
-        r.StopListeningGlance(sc.motion().yawServo());
+        r.gaze.EndListening();
+        r.gaze.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
         CancelForExternalChange(sc, "low_battery");
         StopPersonSearch();
-        face_pitch_search.Pause(sc);
-        perception_yaw.Stop(sc.motion().yawServo());
-        perception_pitch.Stop(sc.motion().pitchServo());
-        speech_tracking_paused.store(true);
+        tracking_controller.PausePitchAndCorrections(sc);
+        tracking_controller.SetSpeechPaused(true);
         wake_intents.store(0);
         sleep_wake_eligible.store(false);
         manual_sleep_requested.store(false);
@@ -1739,7 +1277,7 @@ static bool TickLowBattery(StackChan& sc, uint32_t now) {
         // A native sweep must be stopped before issuing another target.
         // Never initiate the farewell move from interpolated fallback data.
         int yaw = 0, pitch = 0;
-        if (person_search.End(sc, true) &&
+        if (tracking_controller.EndPerson(sc, true) &&
             sc.motion().yawServo().tryGetCurrentAngle(yaw) &&
             sc.motion().pitchServo().tryGetCurrentAngle(pitch)) {
             sc.motion().yawServo().trackWithSpeed(0, 100, &yaw);
@@ -1831,14 +1369,8 @@ static void LogNapProgress(const State& state, unsigned chance) {
 void Update(StackChan& sc) {
     if (!enabled.load() || !sc.hasAvatar()) return;
     const uint32_t now = GetHAL().millis();
-    if (TickLowBattery(sc, now)) return;
+    if (power_manager.Tick(sc, now)) return;
     quiet_mode::Tick();
-    // Evaluate the monologue deadline exactly once, after the actual
-    // event/scene decision (including the early-return conversation paths).
-    const auto tick_monologue = [&](Phase phase, bool available) {
-        if (const auto* config = voice::Current())
-            voice::TickMonologue(*config, phase, available, now);
-    };
     // While sleeping, the quiet mark is part of the rest face and must not
     // disappear just because an announcement/transport becomes busy.
     // Explicit wake and conversation still control their own overlay.
@@ -1846,12 +1378,10 @@ void Update(StackChan& sc) {
                              !wake_sequence_active.load();
     if (!quiet_sleep &&
         (!quiet_mode::Active() || !idle.load() || voice::CurrentActivity().AudioReserved() ||
-         r.conversation_pose != ConversationPose::None ||
+         r.conversation.Pose() != ConversationPose::None ||
          wake_sequence_active.load()))
         r.SyncQuietMark(sc, false);
-    const bool environment_idle = idle.load() && !voice::CurrentActivity().AudioReserved() &&
-                                  r.conversation_pose == ConversationPose::None &&
-                                  !r.cue_active && !wake_sequence_active.load();
+    const bool environment_idle = ResourceManager::EnvironmentAllowed(CurrentResources());
     environment::SetIdle(environment_idle);
     // Weather-change detection shares the existing one-second environment
     // tick; it never adds a fetch, worker or independent speech scheduler.
@@ -1861,21 +1391,6 @@ void Update(StackChan& sc) {
         r.environment_poll_at = now;
         environment::Poll();
     }
-    const auto poll_weather_change = [&](bool active, bool available) {
-        if (!weather_check_due) return false;
-        const int64_t time_us = esp_timer_get_time();
-        weather_changes.Observe(environment::ReadAppearance(), time_us, active);
-        if (!available || !weather_changes.Ready(time_us)) return false;
-        const auto* config = voice::Current();
-        // Distinct local log identity; Xiaozhi sends the unchanged
-        // monologue request over the existing transport.
-        if (!config || !voice::Request(*config, "weather_change", weather_changes.Text()))
-            return false;
-        weather_changes.Accepted(time_us);
-        ESP_LOGI(LOG_TAG, "[WEATHER_CHANGE] phase=requested transport=monologue text=%s",
-                 weather_changes.Text());
-        return true;
-    };
     bool event = interrupted.exchange(false);
     const uint8_t wake_bits = wake_intents.exchange(0);
     const WakeReason requested = (wake_bits & 2) ? WakeReason::Word :
@@ -1886,9 +1401,9 @@ void Update(StackChan& sc) {
     if (accepted_wake || wake_sequence_active.load()) event = false;
     const bool motion_interrupted = manual_motion.exchange(false);
     if (motion_interrupted) {
-        r.motion_held = true;
+        r.scene_motion.Hold();
         // A newer manual command takes precedence over ongoing animations.
-        if (r.cue_active) r.restore_neck_on_release = false;
+        if (r.cue_active) r.scene_motion.SetRestore(false);
         queued_cue.store(-1);
     }
     if (manual_led.exchange(false)) r.led_held = true;
@@ -1909,259 +1424,9 @@ void Update(StackChan& sc) {
             r.BeginCue(sc, static_cast<Cue>(cue), now);
         else ESP_LOGW(LOG_TAG, "cue skipped: autonomous scene is active");
     }
-    // Handle search before ordinary corrections, so detection cancels the
-    // sweep even when the detected face needs no positional correction.
-    auto& ps = person_search;
-    auto& search_motion = sc.motion();
-    auto& search_yaw = search_motion.yawServo();
-    search_yaw.setSweepCancelFlag(&search_cancel);
-    const auto search_limits = search_yaw.getAngleLimit();
-    const int search_margin = std::min(200, (search_limits.y - search_limits.x) / 2);
-    const int sweep_left = search_limits.x + search_margin;
-    const int sweep_right = search_limits.y - search_margin;
-    const auto device_state = Application::GetInstance().GetDeviceState();
-    const bool search_blocked = device_state == kDeviceStateSpeaking || speech_tracking_paused.load() ||
-        r.cue_active || r.own_neck || IsWakeSequenceActive() || Runtime::Sleeping(r.phase) ||
-        Runtime::SleepPreparing(r.phase) || search_motion.isModifyLocked() || sc.avatar().isModifyLocked();
-    const bool can_glance = device_state == kDeviceStateListening && !search_blocked &&
-        !motion_interrupted && !ps.running && !search_start.load() && !search_cancel.load() &&
-        !face_pitch_requested.load() && !face_pitch_search.commanded && !wake_pitch_pending.load();
-    const bool gaze_moving = r.TickListeningGlance(sc, now, can_glance);
-    if (search_cancel.load()) {
-        perception_looks.Invalidate();
-        if (ps.End(sc, true)) {
-            perception_yaw.Stop(search_yaw);
-            perception_pitch.Stop(search_motion.pitchServo());
-            ESP_LOGI(LOG_TAG, "[SWEEP_DETECT_STOP] elapsed_ms=%lu", static_cast<unsigned long>(GetHAL().millis() - search_cancel_tick.load()));
-            search_cancel.store(false);
-        }
-    }
-    if (!search_blocked && !gaze_moving && wake_pitch_pending.exchange(false)) {
-        const auto pitch_limits = search_motion.pitchServo().getAngleLimit();
-        const int target = std::clamp(100, pitch_limits.x, pitch_limits.y);
-        search_motion.movePitchWithSpeed(target, 150);
-        ESP_LOGI(LOG_TAG, "[PERSON_SEARCH] wake pitch=%d", target);
-    }
-    const int start = (search_blocked || gaze_moving || search_cancel.load()) ? 0 : search_start.exchange(0);
-    if (start != 0 && !ps.End(sc, true)) search_start.store(start);
-    else if (start != 0) {
-        perception_yaw.Stop(search_yaw);
-        perception_pitch.Stop(search_motion.pitchServo());
-        const bool resume = start == kSearchResume;
-        const int delta = (resume || start == kSearchZero) ? 0 : start;
-        perception_looks.Invalidate();
-        ps.running = true;
-        ps.direction = (resume ? last_yaw_direction.load() : delta) < 0 ? -1 : 1;
-        int measured_origin = 0;
-        if (!search_yaw.tryGetCurrentAngle(measured_origin)) {
-            ps.running = false;
-            search_start.store(start);
-        }
-        ps.origin = std::clamp(measured_origin + delta, search_limits.x, search_limits.y);
-        ps.target = ps.direction > 0 ? sweep_right : sweep_left;
-        // Already at or beyond the first boundary: start the opposite leg.
-        // Keep the original origin and first-direction semantics for the return.
-        if (ps.running && (ps.direction > 0 ? measured_origin >= sweep_right - kYawArrivalTolerance
-                                            : measured_origin <= sweep_left + kYawArrivalTolerance)) {
-            ps.phase = PersonSearch::Reverse;
-            ps.target = ps.direction > 0 ? sweep_left : sweep_right;
-        }
-        ps.epoch = search_start_epoch.load();
-        search_active.store(true);
-        if (ps.running) ESP_LOGI(LOG_TAG, "[PERSON_SEARCH] start direction=%d phase=%d target=%d return=%d limits=%d,%d resume=%d rate=%d",
-                 ps.phase == PersonSearch::Reverse ? -ps.direction : ps.direction, ps.phase, ps.target, ps.origin, search_limits.x, search_limits.y, resume, kPersonSearchRate);
-    }
-    if (ps.running && !search_cancel.load()) {
-        if (ps.epoch != speech_motion_epoch.load()) {
-            // An epoch can change before an explicit actuator command arrives.
-            // Stop the native sweep if we still own it; otherwise respect the new owner.
-            ps.End(sc, !ps.Superseded(search_yaw));
-        } else if (search_blocked || ps.pausing) {
-            ps.Pause(sc);
-            if (!ps.commanded) ps.pausing = false;
-        } else {
-            int current = 0;
-            if (ps.Superseded(search_yaw)) {
-                if (ps.finish == PersonSearch::Finish::End) {
-                    ESP_LOGI(LOG_TAG, "[PERSON_SEARCH] %s actual=%d target=%d ownership_released=1", ps.abnormal_end ? "aborted: stationary" : "arrival recorded", ps.finish_angle, ps.target);
-                } else ESP_LOGI(LOG_TAG, "[PERSON_SEARCH] cancelled: revision=%u current=%u", ps.revision, search_yaw.getCommandRevision());
-                ps.End(sc, false); // stall protection or another owner
-            } else if (ps.finish == PersonSearch::Finish::None && ps.commanded &&
-                       ps.Sample(search_yaw, now, current, "yaw")) {
-                // Compare actual feedback to the logical boundary, not the
-                // compensated physical command. Normal endpoint settlement is arrival.
-                const bool reached = search_arrived(current, ps.target, kYawArrivalTolerance);
-                if (!reached && ps.Stalled(now)) {
-                    ESP_LOGW(LOG_TAG, "[SWEEP_STATIONARY] yaw=%d target=%d phase=%d", current, ps.target, ps.phase);
-                    ps.finish = PersonSearch::Finish::End;
-                    ps.abnormal_end = true;
-                    ps.finish_angle = current;
-                } else if (reached) {
-                    ps.finish = ps.phase == PersonSearch::Return
-                        ? PersonSearch::Finish::End : PersonSearch::Finish::Turn;
-                    ps.finish_angle = current;
-                }
-            }
-            if (ps.running && ps.finish == PersonSearch::Finish::End) {
-                if (ps.commanded) search_yaw.requestHardwareStop(ps.abnormal_end ? "search_stalled" : "search_complete");
-                if (ps.StopOwned(sc)) {
-                    ESP_LOGI(LOG_TAG, "[PERSON_SEARCH] %s actual=%d target=%d", ps.abnormal_end ? "aborted: stationary" : "complete", ps.finish_angle, ps.target);
-                    ps.End(sc, false);
-                }
-            } else if (ps.running && ps.finish == PersonSearch::Finish::Turn && !search_cancel.load()) {
-                const auto next_phase = ps.phase == PersonSearch::First ? PersonSearch::Reverse : PersonSearch::Return;
-                const int next_target = next_phase == PersonSearch::Reverse
-                    ? (ps.direction > 0 ? sweep_left : sweep_right) : ps.origin;
-                // A direct retarget replaces the previous position instruction.
-                // Never insert a hold command in between the two segments.
-                const int command_target = next_phase == PersonSearch::Return ? next_target
-                    : search_endpoint_command(next_target, -ps.direction, kYawEndpointAllowance, search_limits.x, search_limits.y);
-                if (search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision, ps.commanded)) {
-                    ps.commanded = true;
-                    ps.phase = next_phase;
-                    ps.target = next_target;
-                    ps.finish = PersonSearch::Finish::None;
-                    ps.last_poll = now;
-                    ps.sampled = false;
-                    ps.stationary = false;
-                    last_yaw_direction.store(next_target < ps.finish_angle ? -1 : 1);
-                    ESP_LOGI(LOG_TAG, "[PERSON_SEARCH] phase=%d yaw=%d target=%d command=%d tolerance=%d", ps.phase, ps.finish_angle, ps.target, command_target, kYawArrivalTolerance);
-                }
-            }
-            // Initial move and each reversal use the same command path.
-            // Issue the next target in this update, without a wait state.
-            if (ps.running && !ps.commanded && ps.finish == PersonSearch::Finish::None && !search_cancel.load()) {
-                ps.target = std::clamp(ps.target, search_limits.x, search_limits.y);
-                // Preserve the direction of the segment actually issued, including reversals.
-                const int direction = ps.phase == PersonSearch::Reverse ? -ps.direction : ps.direction;
-                if (ps.phase != PersonSearch::Return) {
-                    last_yaw_direction.store(direction);
-                } else {
-                    int actual = 0;
-                    if (search_yaw.tryGetCurrentAngle(actual) && actual != ps.target)
-                        last_yaw_direction.store(ps.target < actual ? -1 : 1);
-                }
-                const int command_target = ps.phase == PersonSearch::Return ? ps.target
-                    : search_endpoint_command(ps.target, direction, kYawEndpointAllowance, search_limits.x, search_limits.y);
-                if (search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision)) {
-                    ps.commanded = true;
-                    ps.last_poll = now;
-                    ps.sampled = false;
-                    ps.stationary = false;
-                    ESP_LOGI(LOG_TAG, "[PERSON_SEARCH] segment phase=%d target=%d command=%d tolerance=%d", ps.phase, ps.target, command_target, kYawArrivalTolerance);
-                }
-            }
-        }
-    }
-    // Body found: keep yaw fixed and sweep pitch using the shared smooth rate limiter.
-    auto& fps = face_pitch_search;
-    auto& search_pitch = search_motion.pitchServo();
-    if (device_state == kDeviceStateIdle || Application::GetInstance().GetDeviceState() == kDeviceStateIdle)
-        face_pitch_requested.store(false);
-    if (!face_pitch_requested.load() || face_pitch_epoch.load() != speech_motion_epoch.load()) {
-        if (fps.commanded) {
-            fps.Pause(sc);
-            ESP_LOGI(LOG_TAG, "[FACE_PITCH_SEARCH] stop pitch=%d", search_pitch.getCurrentAngle());
-        }
-        fps = FacePitchSearch{};
-        if (face_pitch_epoch.load() != speech_motion_epoch.load()) face_pitch_requested.store(false);
-    } else if (search_blocked || gaze_moving || ps.running || search_cancel.load()) {
-        fps.Pause(sc);
-    } else {
-        if (fps.Superseded(search_pitch)) {
-            // A different owner (including stall protection) superseded this target.
-            fps.commanded = false;
-            face_pitch_requested.store(false);
-            ESP_LOGI(LOG_TAG, "[FACE_PITCH_SEARCH] cancelled: revision=%u current=%u", fps.revision, search_pitch.getCommandRevision());
-        } else {
-            int measured = 0;
-            const auto limits = search_pitch.getAngleLimit();
-            const int upper = std::min(static_cast<int>(limits.y), 600); // face search only: 60 degrees
-            const int lower = std::clamp(100, limits.x, upper); // face search ends at 10 degrees
-            const int goal = fps.upward ? upper : lower;
-            bool segment_sample_valid = false;
-            // Pitch has a 0.3125-degree hardware position quantum and can
-            // settle slightly short of the requested endpoint. Reverse on
-            // measured arrival within the pitch tolerance, not animation state.
-            const bool valid_sample = fps.commanded && fps.Sample(search_pitch, now, measured, "pitch");
-            const bool reached = valid_sample && search_arrived(measured, goal, kPitchArrivalTolerance);
-            if (valid_sample && !reached && fps.Stalled(now) && !search_pitch.isTrackingCommandActive()) {
-                fps.Stop(search_pitch, &measured);
-                face_pitch_requested.store(false);
-                ESP_LOGW(LOG_TAG, "[FACE_PITCH_SEARCH] aborted: stationary actual=%d target=%d", measured, goal);
-            } else if (reached) {
-                segment_sample_valid = true;
-                fps.Stop(search_pitch, &measured);
-                ESP_LOGI(LOG_TAG, "[FACE_PITCH_SEARCH] segment complete actual=%d target=%d", measured, goal);
-                if (fps.upward) {
-                    fps.upward = false;
-                } else {
-                    face_pitch_requested.store(false);
-                    ESP_LOGI(LOG_TAG, "[FACE_PITCH_SEARCH] complete: no face; returning to body tracking pitch=%d target=%d", measured, lower);
-                }
-            }
-            if (!fps.commanded && face_pitch_requested.load() &&
-                Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
-                int current = measured;
-                const bool measured_ok = segment_sample_valid || search_pitch.tryGetCurrentAngle(current);
-                if (measured_ok && fps.upward && current >= upper - kPitchArrivalTolerance) fps.upward = false;
-                const int target = fps.upward ? upper : lower;
-                if (lower < upper && measured_ok) {
-                    // At both existing search bounds there is no safe outward
-                    // allowance. Start from measured feedback and use the bound
-                    // itself rather than moving outside the permitted range.
-                    fps.Issue(search_pitch, target, now, kFacePitchSearchRate, &current);
-                    ESP_LOGI(LOG_TAG, "[FACE_PITCH_SEARCH] pitch=%d measured=%d target=%d tolerance=%d rate=%d", current, measured_ok, target, kPitchArrivalTolerance, kFacePitchSearchRate);
-                } else if (lower >= upper) {
-                    face_pitch_requested.store(false);
-                    ESP_LOGI(LOG_TAG, "[FACE_PITCH_SEARCH] no available pitch range; returning to body tracking");
-                }
-            }
-        }
-    }
-    if (search_blocked) {
-        perception_looks.Invalidate();
-        perception_yaw.Stop(search_yaw);
-        perception_pitch.Stop(search_pitch);
-    }
-    if (!gaze_moving) {
-        PerceptionLook look;
-        const bool motion_available = !search_blocked && !ps.running && !search_cancel.load() && !face_pitch_requested.load();
-        const auto result = perception_looks.Take(GetHAL().millis(), motion_available, look);
-        if (result == PerceptionMailbox::Result::Expired) {
-            ESP_LOGW(LOG_TAG, "perception look expired while motion was busy");
-        } else if (result == PerceptionMailbox::Result::Ready) {
-            auto& motion = sc.motion();
-            auto& yaw = motion.yawServo();
-            auto& pitch = motion.pitchServo();
-            const int yaw_delta = look.yaw;
-            const int pitch_delta = look.pitch;
-            const bool face = look.face;
-            const auto correct = [&](motion::Servo& servo, OwnedTracking& owned, int delta, const char* axis) {
-                if (look.generation != PerceptionGeneration() || !IsPerceptionFresh(GetHAL().millis(), look.captured)) return;
-                if (delta == 0) {
-                    owned.Stop(servo);
-                    return;
-                }
-                int actual = 0;
-                if (!servo.tryGetCurrentAngle(actual)) {
-                    ESP_LOGW(LOG_TAG, "[TRACK_CORRECTION] axis=%s skipped: no measured position", axis);
-                    return;
-                }
-                if (look.generation != PerceptionGeneration() || !IsPerceptionFresh(GetHAL().millis(), look.captured)) return;
-                const auto limits = servo.getAngleLimit();
-                const int target = std::clamp(actual + delta, limits.x, limits.y);
-                if (&servo == &yaw && target != actual)
-                    last_yaw_direction.store(target < actual ? -1 : 1);
-                const int rate = face ? kFaceTrackingRate : kPerceptionRate;
-                owned.Issue(servo, target, now, rate, &actual);
-                ESP_LOGI(LOG_TAG, "[TRACK_CORRECTION] kind=%s axis=%s actual=%d target=%d rate=%d",
-                         face ? "face" : "body", axis, actual, target, rate);
-            };
-            correct(yaw, perception_yaw, yaw_delta, "yaw");
-            correct(pitch, perception_pitch, pitch_delta, "pitch");
-        }
-    }
+    tracking_controller.Tick(sc, now, motion_interrupted,
+        r.cue_active || r.scene_motion.Owned() || IsWakeSequenceActive() || Runtime::Sleeping(r.phase) ||
+        Runtime::SleepPreparing(r.phase), r.gaze);
     if (speech_effects.active) {
         if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking)
             speech_effects.Tick(sc, now);
@@ -2176,8 +1441,7 @@ void Update(StackChan& sc) {
         r.schedule.MaintainNapSchedule(now, minute, valid, esp_random(), true);
         LogNapSchedule(r.schedule);
         r.schedule.DiscardDueTheatre(now, esp_random());
-        tick_monologue(r.phase, false);
-        poll_weather_change(false, false);
+        automatic_events.Tick({r.phase, now, weather_check_due, false, false}, false);
         r.SyncQuietMark(sc, false);
         r.TickCue(sc, now);
         r.SyncWeather(sc, now, true);
@@ -2185,14 +1449,13 @@ void Update(StackChan& sc) {
     }
     // Explicit conversation state always wins over idle skits and sleep
     // previews; it is released on SPEAKING/STANDBY or other status changes.
-    if (r.conversation_pose != ConversationPose::None) {
+    if (r.conversation.Pose() != ConversationPose::None) {
         r.schedule.MaintainNapSchedule(now, minute, valid, esp_random(), true);
         LogNapSchedule(r.schedule);
         r.schedule.DiscardDueTheatre(now, esp_random());
-        tick_monologue(r.phase, false);
-        poll_weather_change(false, false);
+        automatic_events.Tick({r.phase, now, weather_check_due, false, false}, false);
         r.SyncQuietMark(sc, false);
-        r.DrawConversation(sc, now);
+        r.conversation.DrawConversation(sc, now);
         r.SyncWeather(sc, now, false);
         return;
     }
@@ -2206,10 +1469,14 @@ void Update(StackChan& sc) {
     const bool sleep_home_ready = r.SleepHomeReady(sc, now);
     // Use the application state in addition to the display's standby flag.
     // Only consult physical motion for a due nap, avoiding periodic UART reads.
-    const bool nap_blocked = !standby || event || accepted_wake || wake_sequence_active.load() ||
-        motion_interrupted || Application::GetInstance().GetDeviceState() != kDeviceStateIdle ||
-        sc.motion().isModifyLocked() || sc.avatar().isModifyLocked() ||
-        (r.schedule.NapDue(now) && r.phase == Phase::Awake && sc.motion().isMoving());
+    const auto resources = CurrentResources();
+    // Preserve the short circuit: do not read motion feedback unless earlier
+    // admission conditions allow a due nap.
+    bool nap_blocked = ResourceManager::NapBlocked(resources, event, accepted_wake,
+        motion_interrupted, Application::GetInstance().GetDeviceState() == kDeviceStateIdle,
+        sc.motion().isModifyLocked(), sc.avatar().isModifyLocked(), false);
+    if (!nap_blocked && r.schedule.NapDue(now) && r.phase == Phase::Awake)
+        nap_blocked = sc.motion().isMoving();
     State state = r.schedule.Step({now,minute,valid,pose_standby,event,esp_random(),
                                    voice_activity.AudioReserved(),
                                    linked_event_pending, sleep_home_ready, nap_blocked});
@@ -2222,7 +1489,7 @@ void Update(StackChan& sc) {
         } else if (valid && standby && !event && !accepted_wake &&
                    !wake_sequence_active.load() && !voice::CurrentActivity().AudioReserved() &&
                    wake_intents.load() == 0 &&
-                   !r.cue_active && r.conversation_pose == ConversationPose::None &&
+                   !r.cue_active && r.conversation.Pose() == ConversationPose::None &&
                    r.schedule.RequestSleep(now, minute, true)) {
             manual_sleep_requested.store(false);
             state = r.schedule.Step({now,minute,true,true,false,esp_random(),false,false,sleep_home_ready});
@@ -2266,27 +1533,15 @@ void Update(StackChan& sc) {
     }
     r.Begin(sc, state.phase, state.kind, now);
     VoiceTick(old_phase, state, now);
-    const bool monologue_eligible = valid && standby && !event && !accepted_wake &&
-        !wake_sequence_active.load() && !voice::CurrentActivity().BlocksIndependent() &&
-        !manual_sleep_requested.load() &&
-        state.phase == Phase::Awake && old_phase == Phase::Awake;
+    const bool monologue_eligible = ResourceManager::IndependentVoiceAllowed(
+        CurrentResources(), valid, event, accepted_wake,
+        state.phase == Phase::Awake && old_phase == Phase::Awake);
     // Weather updates during night, nap, quiet or explicit transitions are
     // folded into the baseline, never delivered later as stale alerts.
     const bool weather_active = valid && state.phase == Phase::Awake &&
         old_phase == Phase::Awake && !quiet_mode::Active() && !event &&
         !accepted_wake && !wake_sequence_active.load() && !manual_sleep_requested.load();
-    const bool weather_announced = poll_weather_change(weather_active, monologue_eligible);
-    bool conversation_remarked = false;
-    // Only Application's server-authorized ordinary PCM completion can
-    // provide this one-shot session ID; never infer from Speaking/Idle.
-    const auto* remark_config = voice::Current();
-    const auto remark_session = Application::GetInstance().TakeDueConversationRemark(
-        monologue_eligible && !weather_announced, quiet_mode::Active());
-    constexpr unsigned kConversationRemarkChancePercent = 30;
-    if (!remark_session.empty() && remark_config && remark_config->monologue_enabled &&
-        esp_random() % 100 < kConversationRemarkChancePercent)
-        conversation_remarked = voice::Request(*remark_config, "conversation_remark", remark_session.c_str());
-    tick_monologue(state.phase, monologue_eligible && !weather_announced && !conversation_remarked);
+    automatic_events.Tick({state.phase, now, weather_check_due, weather_active, true}, monologue_eligible);
     DreamRemarkTick(sc, state, now, event && !Application::GetInstance().IsAnnouncementActive());
     r.TickNightBacklight(now);
     if (state.phase == Phase::NapWake || state.phase == Phase::NightWake ||
@@ -2306,7 +1561,7 @@ void Update(StackChan& sc) {
     const uint32_t draw_interval_ms = voice::SleepSoundPlaying() ? 30 : 100;
     if (r.own_face && (r.last_draw_at == 0 || now - r.last_draw_at >= draw_interval_ms)) {
         r.Draw(sc, state);
-        r.ApplyTheatreFace(sc, state);
+        r.theatre.ApplyTheatreFace(sc, state);
         r.last_draw_at = now;
     }
     // During sleep, keep the quiet decoration attached to the rest face
@@ -2318,7 +1573,7 @@ void Update(StackChan& sc) {
                                 !wake_sequence_active.load();
     r.SyncQuietMark(sc, sleeping_quiet ||
         (quiet_active && standby && !r.cue_active &&
-         r.conversation_pose == ConversationPose::None &&
+         r.conversation.Pose() == ConversationPose::None &&
          !voice::CurrentActivity().AudioReserved() && !r.own_speech &&
          !wake_sequence_active.load()));
     // Autonomous faces still own their full expression. Ordinary speech only

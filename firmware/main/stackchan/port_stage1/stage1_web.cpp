@@ -31,9 +31,8 @@ extern "C" bool stackchan_sd_nvs_backup_pending(void);
 namespace stackchan::stage1::web {
 namespace {
 constexpr const char* TAG = "STAGE1-WEB";
-httpd_handle_t server = nullptr;
-std::atomic<bool> attempted{false};
-std::atomic<bool> ready{false};
+
+
 // HTTPD task stack is allocated in PSRAM; retain headroom for lwIP and kernel objects.
 constexpr size_t MIN_FREE_INTERNAL = 12000;
 constexpr size_t MIN_FREE_PSRAM = 16384;
@@ -2099,15 +2098,25 @@ esp_err_t MonitorPost(httpd_req_t* req) {
     return result;
 }
 
-bool IsReady() { return ready.load(); }
+class WebConfigController {
+public:
+    bool IsReady() const { return ready.load(); }
+    bool Start();
+private:
+    httpd_handle_t server = nullptr;
+    std::atomic<bool> attempted{false};
+    std::atomic<bool> ready{false};
+    uint32_t last_attempt_ms = 0;
+};
+static WebConfigController web_controller;
+bool IsReady() { return web_controller.IsReady(); }
 
-bool Start() {
+bool WebConfigController::Start() {
     // Only called by Application's main event loop, before activation or
     // on a later retry. Never compete with the Wi-Fi provisioning HTTPD.
     if (attempted.load()) return true;
     auto& wifi = WifiManager::GetInstance();
     if (!wifi.IsInitialized() || !wifi.IsConnected() || wifi.IsConfigMode()) return false;
-    static uint32_t last_attempt_ms = 0;
     const uint32_t now = GetHAL().millis();
     if (last_attempt_ms && uint32_t(now - last_attempt_ms) < 30000) return false;
     last_attempt_ms = now;
@@ -2223,4 +2232,5 @@ bool Start() {
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
     return true;
 }
+bool Start() { return web_controller.Start(); }
 }

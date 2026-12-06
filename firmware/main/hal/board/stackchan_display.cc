@@ -241,6 +241,7 @@ StackChanAvatarDisplay::~StackChanAvatarDisplay()
 {
     ESP_LOGI(TAG, "Destroying StackChanAvatarDisplay");
     HideSetupQr();
+    subtitles_.ResetSubtitleQueue();
     battery_indicator_.reset();
     stackchan::stage1::Stop(); // Remove scene children before LVGL / avatar teardown.
     if (idle_recovery_timer_) {
@@ -357,10 +358,10 @@ void StackChanAvatarDisplay::SetupUI()
             self->is_sleeping_));
         if (!decision.audio_finished) return;
         self->EndWakeFaceSmile();
-        if (self->speaking_modifier_id_ >= 0 || self->subtitle_speaking_ ||
-            self->speech_emotion_active_) {
+        if (self->speaking_modifier_id_ >= 0 || self->subtitles_.Speaking() ||
+            self->expressions_.Active()) {
             ESP_LOGW(TAG, "[IDLE_RECOVERY] completing missed speech end (mouth=%d subtitle=%d)",
-                     self->speaking_modifier_id_ >= 0, self->subtitle_speaking_);
+                     self->speaking_modifier_id_ >= 0, self->subtitles_.Speaking());
             self->FinishSpeakingAnimation();
         }
         // Restore both idle modifiers and the StackChan update cadence.
@@ -404,35 +405,35 @@ void StackChanAvatarDisplay::CreateIdleMotionModifier()
     }
 }
 
-bool StackChanAvatarDisplay::ShowWakeFaceSmile()
+bool StackChanAvatarDisplay::ExpressionController::ShowWakeFaceSmile(StackChanAvatarDisplay& display)
 {
     if (stackchan::low_battery::Active()) return false;
     // Called by the existing perception worker, never the audio feed task.
     if (!wake_face_armed_.load() || Application::GetInstance().GetDeviceState() != kDeviceStateListening)
         return false;
-    if (!Lock(10)) return false;
+    if (!display.Lock(10)) return false;
     auto& sc = GetStackChan();
     bool shown = false;
     if (wake_face_armed_.load() && !wake_face_active_ && !wake_face_waiting_neutral_ &&
         sc.hasAvatar() && Application::GetInstance().GetDeviceState() == kDeviceStateListening &&
-        !Application::GetInstance().IsAnnouncementActive() && !is_sleeping_ &&
+        !Application::GetInstance().IsAnnouncementActive() && !display.is_sleeping_ &&
         !stackchan::stage1::IsSleepSceneActive() && !stackchan::stage1::IsWakeSequenceActive()) {
         // The listening pose otherwise redraws neutral eye/mouth geometry on every update.
         stackchan::stage1::SetConversationPose(sc, stackchan::stage1::ConversationPose::None);
         sc.prepareFaceTakeover();
         wake_face_before_ = sc.avatar().getEmotion();
         sc.avatar().setEmotion(Emotion::Happy);
-        if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(blink_modifier_id_)))
+        if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(display.blink_modifier_id_)))
             blink->resyncEyeWeights();
         wake_face_active_ = true;
         shown = true;
         ESP_LOGI(TAG, "[EMOTION] wake face found: happy");
     }
-    Unlock();
+    display.Unlock();
     return shown;
 }
 
-void StackChanAvatarDisplay::EndWakeFaceSmile(bool resume_listening)
+void StackChanAvatarDisplay::ExpressionController::EndWakeFaceSmile(StackChanAvatarDisplay& display, bool resume_listening)
 {
     // All callers already hold the display lock (including the LVGL idle timer).
     wake_face_armed_.store(false);
@@ -443,7 +444,7 @@ void StackChanAvatarDisplay::EndWakeFaceSmile(bool resume_listening)
     if (!sc.hasAvatar()) return;
     if (sc.avatar().getEmotion() == Emotion::Happy) {
         sc.avatar().setEmotion(wake_face_before_);
-        if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(blink_modifier_id_)))
+        if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(display.blink_modifier_id_)))
             blink->resyncEyeWeights();
     }
     // Preserve the existing listening-complete nod and thinking animation.
@@ -451,6 +452,15 @@ void StackChanAvatarDisplay::EndWakeFaceSmile(bool resume_listening)
         !stackchan::stage1::IsWakeSequenceActive())
         stackchan::stage1::SetConversationPose(sc, stackchan::stage1::ConversationPose::Listening);
     ESP_LOGI(TAG, "[EMOTION] wake face smile ended");
+}
+
+bool StackChanAvatarDisplay::ShowWakeFaceSmile()
+{
+    return expressions_.ShowWakeFaceSmile(*this);
+}
+void StackChanAvatarDisplay::EndWakeFaceSmile(bool resume_listening)
+{
+    expressions_.EndWakeFaceSmile(*this, resume_listening);
 }
 
 void StackChanAvatarDisplay::FinishSpeakingAnimation()
@@ -466,20 +476,15 @@ void StackChanAvatarDisplay::FinishSpeakingAnimation()
         if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_)))
             blink->resyncEyeWeights();
         ESP_LOGI(TAG, "[SLEEP_DIAG] restored nap face after speech");
-    } else if (speech_emotion_active_) {
-        avatar.setEmotion(speech_emotion_before_);
+    } else if (expressions_.Active()) {
+        avatar.setEmotion(expressions_.Before());
         if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_)))
             blink->resyncEyeWeights();
         ESP_LOGI(TAG, "[EMOTION] restored after reply");
     }
-    speech_emotion_active_ = false;
-    speech_emotion_explicit_ = false;
+    expressions_.ResetSpeech();
 
-    if (subtitle_speaking_) {
-        subtitle_speaking_ = false;
-        subtitle_preview_shown_ = false;
-        BeginSubtitleReview();
-    }
+    subtitles_.FinishPlayback();
     if (speaking_modifier_id_ < 0) return;
     stackchan.removeModifier(speaking_modifier_id_);
     speaking_modifier_id_ = -1;
@@ -514,7 +519,7 @@ void StackChanAvatarDisplay::ReconcileIdleLifecycle(bool device_idle)
 
     auto& sc = GetStackChan();
     if (!idle) {
-        idle_non_neutral_pending_ = false;
+        expressions_.ClearIdlePending();
         if (idle_motion_modifier_id_ >= 0) {
             sc.removeModifier(idle_motion_modifier_id_);
             idle_motion_modifier_id_ = -1;
@@ -532,21 +537,17 @@ void StackChanAvatarDisplay::ReconcileIdleLifecycle(bool device_idle)
     const bool new_idle_expression = idle_expression_modifier_id_ < 0 ||
         !sc.getModifier(idle_expression_modifier_id_);
     if (sc.avatar().isModifyLocked() || sc.avatar().getEmotion() == Emotion::Neutral) {
-        idle_non_neutral_pending_ = false;
+        expressions_.ClearIdlePending();
     } else {
         const uint32_t now = GetHAL().millis();
-        if (!idle_non_neutral_pending_) {
-            idle_non_neutral_since_ = now;
-            idle_non_neutral_pending_ = true;
-        }
-        if (new_idle_expression || now - idle_non_neutral_since_ >= 15000) {
+        if (expressions_.IdleRestoreDue(now, new_idle_expression)) {
             sc.prepareFaceTakeover();
             sc.avatar().setEmotion(Emotion::Neutral);
             sc.avatar().leftEye().setSize(0);
             sc.avatar().rightEye().setSize(0);
             if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(blink_modifier_id_)))
                 blink->resyncEyeWeights();
-            idle_non_neutral_pending_ = false;
+            expressions_.ClearIdlePending();
             ESP_LOGI(TAG, "[IDLE_RECOVERY] residual expression restored to neutral");
         }
     }
@@ -589,8 +590,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
     // CONNECTING/LISTENING each emit a normal neutral UI callback.
     // Consume only that callback; subsequent LLM emotions (even neutral)
     // end the temporary greeting before the normal speech emotion is saved.
-    const bool wake_ui_neutral = wake_face_waiting_neutral_ && strcmp(emotion, "neutral") == 0;
-    wake_face_waiting_neutral_ = false;
+    const bool wake_ui_neutral = expressions_.ConsumeWakeNeutral(strcmp(emotion, "neutral") == 0);
     if (!wake_ui_neutral) EndWakeFaceSmile();
 
     // Audio can enter idle and start a queued sleep scene before its final
@@ -616,7 +616,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
     // wake word. Do not erase the S3 startled wake animation in that window.
     if (!stackchan::stage1::IsWakeSequenceActive() &&
         !Application::GetInstance().IsAnnouncementActive()) {
-        if (speech_conversation_running_)
+        if (expressions_.Running())
             stackchan::stage1::PrepareSpeechExpression(stackchan, "set_emotion");
         else
             stackchan::stage1::CancelForExternalChange(stackchan, "set_emotion");
@@ -651,7 +651,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
         // S3 distinguishes a sleepy *spoken emotion* from the sleep state.
         // Keep the legacy Zzz/servo action for explicit non-conversation
         // requests, but never move the neck or clear subtitles for speech.
-        if (!speech_conversation_running_) {
+        if (!expressions_.Running()) {
             avatar.setSpeech("Zzz…");
             is_sleeping_ = true;
 
@@ -673,11 +673,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
         // This path is used by protocol llm.emotion as well as explicit app
         // commands. Preserve the first pre-reply face if a text cue was
         // already inferred; the explicit emotion always takes precedence.
-        if (!speech_emotion_active_) {
-            speech_emotion_before_ = previous_emotion;
-            speech_emotion_active_ = true;
-        }
-        speech_emotion_explicit_ = true;
+        expressions_.Capture(previous_emotion, true);
         ESP_LOGI(TAG, "[EMOTION] explicit=%s", emotion);
         if (!stackchan::stage1::IsWakeSequenceActive() &&
             !stackchan::stage1::IsSleepSceneActive())
@@ -694,7 +690,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
 }
 
 
-void StackChanAvatarDisplay::ResetSubtitleQueue()
+void StackChanAvatarDisplay::SubtitleController::ResetSubtitleQueue()
 {
     subtitle_queue_.clear();
     subtitle_memory_sampled_ = false;
@@ -715,7 +711,7 @@ void StackChanAvatarDisplay::ResetSubtitleQueue()
     }
 }
 
-void StackChanAvatarDisplay::BeginSubtitleReview()
+void StackChanAvatarDisplay::SubtitleController::BeginSubtitleReview()
 {
     // Review only unread captions; if all played live, keep the last one
     // visible for a reading interval before hiding the bubble.
@@ -736,7 +732,7 @@ void StackChanAvatarDisplay::BeginSubtitleReview()
     if (subtitle_timer_ == nullptr) {
         subtitle_timer_ = lv_timer_create(
             [](lv_timer_t* timer) {
-                auto* self = static_cast<StackChanAvatarDisplay*>(
+                auto* self = static_cast<SubtitleController*>(
                     lv_timer_get_user_data(timer));
                 self->AdvanceSubtitle();
             }, 100, this);
@@ -745,23 +741,7 @@ void StackChanAvatarDisplay::BeginSubtitleReview()
              static_cast<unsigned>(subtitle_queue_.size()));
 }
 
-void StackChanAvatarDisplay::PauseSubtitleReview()
-{
-    if (!subtitle_reviewing_) return;
-    subtitle_reviewing_ = false;
-    subtitle_displaying_ = false;
-    subtitle_until_ms_ = 0;
-    if (subtitle_timer_ != nullptr) {
-        lv_timer_delete(subtitle_timer_);
-        subtitle_timer_ = nullptr;
-    }
-    // The remaining segments belong to an earlier response and will be
-    // reviewed after the current audio finishes. Never discard them here.
-    ESP_LOGI(TAG, "[SUBTITLE] review paused (%u parts retained)",
-             static_cast<unsigned>(subtitle_queue_.size()));
-}
-
-void StackChanAvatarDisplay::AdvanceSubtitle()
+void StackChanAvatarDisplay::SubtitleController::AdvanceSubtitle()
 {
     if (stackchan::low_battery::Active() || !subtitle_reviewing_) return;
     const uint32_t now = lv_tick_get();
@@ -805,7 +785,7 @@ void StackChanAvatarDisplay::AdvanceSubtitle()
              static_cast<unsigned>(subtitle_queue_.size()));
 }
 
-void StackChanAvatarDisplay::AdvanceLiveSubtitle(uint32_t played_ms, bool at_phrase_boundary)
+void StackChanAvatarDisplay::SubtitleController::AdvanceLiveSubtitle(uint32_t played_ms, bool at_phrase_boundary)
 {
     if (!subtitle_speaking_ || subtitle_queue_.empty()) return;
     if (subtitle_playback_started_) {
@@ -846,6 +826,130 @@ void StackChanAvatarDisplay::AdvanceLiveSubtitle(uint32_t played_ms, bool at_phr
              static_cast<unsigned>(subtitle_queue_.size()), text.c_str());
 }
 
+void StackChanAvatarDisplay::SubtitleController::BeginPlayback()
+{
+    if (subtitle_prestart_queued_) {
+        // The new response has already delivered text before SPEAKING.
+        // Reset PCM timing but keep those new captions for the first tick.
+        auto pending = std::move(subtitle_queue_);
+        ResetSubtitleQueue();
+        subtitle_queue_ = std::move(pending);
+        ESP_LOGI(TAG, "[SUBTITLE] preserved %u pre-start parts",
+                 static_cast<unsigned>(subtitle_queue_.size()));
+    } else {
+        // No new pre-start text: only the old response's unread captions
+        // can be present, so discard them on the new speech boundary.
+        if (!subtitle_queue_.empty() || subtitle_reviewing_) {
+            ESP_LOGI(TAG,
+                     "[SUBTITLE] discard stale captions on new speech (%u parts)",
+                     static_cast<unsigned>(subtitle_queue_.size()));
+        }
+        ResetSubtitleQueue();
+    }
+    subtitle_speaking_ = true;
+}
+void StackChanAvatarDisplay::SubtitleController::FinishPlayback()
+{
+    if (subtitle_speaking_) {
+        subtitle_speaking_ = false;
+        subtitle_preview_shown_ = false;
+        BeginSubtitleReview();
+    }
+}
+void StackChanAvatarDisplay::SubtitleController::ClearForLowBattery()
+{
+    ResetSubtitleQueue();
+    subtitle_speaking_ = false;
+    startup_hint_text_.clear();
+}
+void StackChanAvatarDisplay::SubtitleController::OnProgress(const char* role, const char* content)
+{
+    if (!subtitle_speaking_) return;
+    const bool at_phrase_boundary = strcmp(role, "assistant_pause") == 0;
+    char* end = nullptr;
+    const auto played = std::strtoul(content, &end, 10);
+    if (end == content || *end != '\0') return;
+    const uint32_t played_ms = static_cast<uint32_t>(played);
+    // Remember PCM progress even if the first subtitle has not arrived yet.
+    // The next assistant message can then display its first phrase immediately.
+    subtitle_pcm_started_ = true;
+    subtitle_latest_playback_ms_ = played_ms;
+    AdvanceLiveSubtitle(played_ms, at_phrase_boundary);
+}
+void StackChanAvatarDisplay::SubtitleController::Append(const char* content)
+{
+    auto& stackchan = GetStackChan();
+    if (!subtitle_speaking_ && !subtitle_prestart_queued_) {
+        // The first text packet of the upcoming response may arrive while
+        // we are still LISTENING. Discard only the old response's review,
+        // then retain all pre-start packets until SPEAKING begins.
+        ESP_LOGI(TAG,
+                 "[SUBTITLE] new response text before speaking; old review=%u parts",
+                 static_cast<unsigned>(subtitle_queue_.size()));
+        ResetSubtitleQueue();
+        subtitle_prestart_queued_ = true;
+    }
+
+    // Diagnostic only: sample the first text packet's parsing/queueing
+    // allocations. No changes to allocator, containers, or TTS timing.
+    const bool measure_memory = !subtitle_memory_sampled_;
+    const size_t internal_before = measure_memory
+        ? heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : 0;
+    const size_t largest_before = measure_memory
+        ? heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : 0;
+    const size_t psram_before = measure_memory
+        ? heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : 0;
+
+    std::string incoming(content);
+    std::replace(incoming.begin(), incoming.end(), '\n', ' ');
+    std::replace(incoming.begin(), incoming.end(), '\r', ' ');
+    const auto& bubble = stackchan.avatar().getKeyElements().speechBubble;
+    const auto segments = bubble
+        ? bubble->splitSubtitle(incoming)
+        : std::vector<std::string>{incoming};
+
+    // Live playback consumes this queue; post-speech review shows only
+    // any unread remainder, never the complete answer a second time.
+    for (const auto& segment : segments) {
+        if (!segment.empty()) subtitle_queue_.emplace_back(segment.data(), segment.size());
+    }
+    if (measure_memory) {
+        subtitle_memory_sampled_ = true;
+        ESP_LOGI(TAG,
+                 "[MEM_SUBTITLE] first_packet bytes=%u parts=%u "
+                 "internal=%u->%u largest=%u->%u psram=%u->%u",
+                 static_cast<unsigned>(incoming.size()),
+                 static_cast<unsigned>(subtitle_queue_.size()),
+                 static_cast<unsigned>(internal_before),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(largest_before),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 static_cast<unsigned>(psram_before),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+    }
+
+    // If PCM is already playing, display the first queued phrase now,
+    // instead of waiting for the next 180-ms progress notification.
+    if (subtitle_speaking_ && subtitle_pcm_started_ && !subtitle_playback_started_) {
+        AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
+    }
+}
+bool StackChanAvatarDisplay::SubtitleController::KeepReviewOnClear() const
+{
+    if (subtitle_reviewing_ && (subtitle_displaying_ || !subtitle_queue_.empty())) {
+        ESP_LOGI(TAG, "[SUBTITLE] keep review on chat clear (%u parts remaining)",
+                 static_cast<unsigned>(subtitle_queue_.size()));
+        return true;
+    }
+    return false;
+}
+bool StackChanAvatarDisplay::SubtitleController::RemoveHint(const char* text)
+{
+    if (startup_hint_text_.empty() || startup_hint_text_ != text) return false;
+    startup_hint_text_.clear();
+    return true;
+}
+
 void StackChanAvatarDisplay::SetChatMessage(
     const char* role, const char* content)
 {
@@ -869,15 +973,15 @@ void StackChanAvatarDisplay::SetChatMessage(
     // Boot fallback is a local hint, not an audio-synchronised TTS subtitle.
     // Never park it in the normal assistant queue waiting for SPEAKING.
     if (strcmp(role, "startup_hint") == 0) {
-        ResetSubtitleQueue();
+        subtitles_.ResetSubtitleQueue();
         stackchan::stage1::NotifyExternalSpeech();
-        startup_hint_text_ = content;
+        subtitles_.SetHint(content);
         stackchan.avatar().setSpeech(content);
         return;
     }
     if (strcmp(role, "assistant") == 0 || strcmp(role, "user") == 0 ||
         strcmp(role, "system") == 0) {
-        startup_hint_text_.clear();
+        subtitles_.ClearHint();
     }
 
     // During touch wake, the WebSocket CONNECTING transition sends an empty
@@ -902,23 +1006,13 @@ void StackChanAvatarDisplay::SetChatMessage(
             stackchan::stage1::BeginListeningComplete(stackchan);
     } else if (strcmp(role, "system") == 0) {
         // システム表示は従来どおり優先
-        ResetSubtitleQueue();
+        subtitles_.ResetSubtitleQueue();
         stackchan.avatar().setSpeech(content);
 
 
     } else if (strcmp(role, "assistant_tick") == 0 ||
                strcmp(role, "assistant_pause") == 0) {
-        if (!subtitle_speaking_) return;
-        const bool at_phrase_boundary = strcmp(role, "assistant_pause") == 0;
-        char* end = nullptr;
-        const auto played = std::strtoul(content, &end, 10);
-        if (end == content || *end != '\0') return;
-        const uint32_t played_ms = static_cast<uint32_t>(played);
-        // Remember PCM progress even if the first subtitle has not arrived yet.
-        // The next assistant message can then display its first phrase immediately.
-        subtitle_pcm_started_ = true;
-        subtitle_latest_playback_ms_ = played_ms;
-        AdvanceLiveSubtitle(played_ms, at_phrase_boundary);
+        subtitles_.OnProgress(role, content);
 
     } else if (strcmp(role, "assistant") == 0) {
         if (content[0] == '\0') return;
@@ -929,17 +1023,14 @@ void StackChanAvatarDisplay::SetChatMessage(
         // The existing protocol can stream TTS sentence text without an
         // llm.emotion packet. Match S3's conservative speech heuristics,
         // but never override a model-specified emotion in this reply.
-        if (!speech_emotion_explicit_ && !stackchan::stage1::IsWakeSequenceActive() &&
+        if (!expressions_.Explicit() && !stackchan::stage1::IsWakeSequenceActive() &&
             !Application::GetInstance().IsAnnouncementActive()) {
             avatar::Emotion inferred;
             if (stackchan::stage1::SpeechEmotionFromText(content, inferred) &&
                 stackchan.avatar().getEmotion() != inferred) {
                 stackchan::stage1::PrepareSpeechExpression(stackchan, "text_emotion_fallback");
                 stackchan.prepareFaceTakeover();
-                if (!speech_emotion_active_) {
-                    speech_emotion_before_ = stackchan.avatar().getEmotion();
-                    speech_emotion_active_ = true;
-                }
+                expressions_.Capture(stackchan.avatar().getEmotion());
                 stackchan.avatar().setEmotion(inferred);
                 if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_)))
                     blink->resyncEyeWeights();
@@ -948,60 +1039,7 @@ void StackChanAvatarDisplay::SetChatMessage(
             }
         }
 
-        if (!subtitle_speaking_ && !subtitle_prestart_queued_) {
-            // The first text packet of the upcoming response may arrive while
-            // we are still LISTENING. Discard only the old response's review,
-            // then retain all pre-start packets until SPEAKING begins.
-            ESP_LOGI(TAG,
-                     "[SUBTITLE] new response text before speaking; old review=%u parts",
-                     static_cast<unsigned>(subtitle_queue_.size()));
-            ResetSubtitleQueue();
-            subtitle_prestart_queued_ = true;
-        }
-
-        // Diagnostic only: sample the first text packet's parsing/queueing
-        // allocations. No changes to allocator, containers, or TTS timing.
-        const bool measure_memory = !subtitle_memory_sampled_;
-        const size_t internal_before = measure_memory
-            ? heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : 0;
-        const size_t largest_before = measure_memory
-            ? heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : 0;
-        const size_t psram_before = measure_memory
-            ? heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : 0;
-
-        std::string incoming(content);
-        std::replace(incoming.begin(), incoming.end(), '\n', ' ');
-        std::replace(incoming.begin(), incoming.end(), '\r', ' ');
-        const auto& bubble = stackchan.avatar().getKeyElements().speechBubble;
-        const auto segments = bubble
-            ? bubble->splitSubtitle(incoming)
-            : std::vector<std::string>{incoming};
-
-        // Live playback consumes this queue; post-speech review shows only
-        // any unread remainder, never the complete answer a second time.
-        for (const auto& segment : segments) {
-            if (!segment.empty()) subtitle_queue_.emplace_back(segment.data(), segment.size());
-        }
-        if (measure_memory) {
-            subtitle_memory_sampled_ = true;
-            ESP_LOGI(TAG,
-                     "[MEM_SUBTITLE] first_packet bytes=%u parts=%u "
-                     "internal=%u->%u largest=%u->%u psram=%u->%u",
-                     static_cast<unsigned>(incoming.size()),
-                     static_cast<unsigned>(subtitle_queue_.size()),
-                     static_cast<unsigned>(internal_before),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-                     static_cast<unsigned>(largest_before),
-                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-                     static_cast<unsigned>(psram_before),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
-        }
-
-        // If PCM is already playing, display the first queued phrase now,
-        // instead of waiting for the next 180-ms progress notification.
-        if (subtitle_speaking_ && subtitle_pcm_started_ && !subtitle_playback_started_) {
-            AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
-        }
+        subtitles_.Append(content);
 
     }
 }
@@ -1013,10 +1051,7 @@ void StackChanAvatarDisplay::RemoveChatMessage(const char* role, const char* con
     if (!stackchan.hasAvatar()) return;
     DisplayLockGuard lock(this);
     if (stackchan::low_battery::Active()) return;
-    if (!startup_hint_text_.empty() && startup_hint_text_ == content) {
-        startup_hint_text_.clear();
-        stackchan.avatar().clearSpeech();
-    }
+    if (subtitles_.RemoveHint(content)) stackchan.avatar().clearSpeech();
 }
 
 void StackChanAvatarDisplay::ClearChatMessages()
@@ -1031,14 +1066,10 @@ void StackChanAvatarDisplay::ClearChatMessages()
 
     // The network may disconnect while the user is still reading the
     // post-speech subtitle review. Keep the timer and unread text alive.
-    if (subtitle_reviewing_ && (subtitle_displaying_ || !subtitle_queue_.empty())) {
-        ESP_LOGI(TAG, "[SUBTITLE] keep review on chat clear (%u parts remaining)",
-                 static_cast<unsigned>(subtitle_queue_.size()));
-        return;
-    }
+    if (subtitles_.KeepReviewOnClear()) return;
 
-    startup_hint_text_.clear();
-    ResetSubtitleQueue();
+    subtitles_.ClearHint();
+    subtitles_.ResetSubtitleQueue();
     stackchan::stage1::NotifyExternalSpeech();
     stackchan.avatar().clearSpeech();
 
@@ -1227,11 +1258,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         stackchan::speech_mouth::SetPlaying(speaking);
         _is_xiaozhi_idle.store(strcmp(status, Lang::Strings::STANDBY) == 0);
         if (_is_xiaozhi_idle.load()) _is_xiaozhi_ready = true;
-        ResetSubtitleQueue();
-        subtitle_speaking_ = false;
-        startup_hint_text_.clear();
-        wake_face_armed_.store(false);
-        wake_face_active_ = wake_face_waiting_neutral_ = false;
+        subtitles_.ClearForLowBattery();
+        expressions_.ResetWakeFace();
         if (preview_image_) {
             esp_timer_stop(preview_timer_);
             lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
@@ -1241,7 +1269,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             stackchan.removeModifier(speaking_modifier_id_);
             speaking_modifier_id_ = -1;
         }
-        speech_emotion_active_ = speech_emotion_explicit_ = false;
+        expressions_.ResetSpeech();
         return;
     }
 
@@ -1264,7 +1292,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     // through connecting/listening. End it for normal speech or standby.
     const bool local_reply = strcmp(status, Lang::Strings::SPEAKING) == 0 && IsLocalWakeReply();
     if (may_be_word && !standalone_speech) {
-        wake_face_waiting_neutral_ = wake_face_armed_.load();
+        expressions_.WaitWakeNeutral();
     } else if (!local_reply) {
         EndWakeFaceSmile();
     }
@@ -1276,9 +1304,9 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         ESP_LOGI(TAG, "[SLEEP_DIAG] ignored status during nap: %s", status);
         return;
     }
-    speech_conversation_running_ =
+    expressions_.SetRunning(
         strcmp(status, Lang::Strings::LISTENING) == 0 ||
-        strcmp(status, Lang::Strings::SPEAKING) == 0;
+        strcmp(status, Lang::Strings::SPEAKING) == 0);
     // CONNECTING is only a transport state for touch-wake speech: do not
     // display a "connecting" bubble before audio-synced subtitles arrive.
     const bool preserve_touch_caption =
@@ -1294,7 +1322,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             stackchan::stage1::CancelForExternalChange(stackchan, "display_status");
     }
     if (strcmp(status, Lang::Strings::STANDBY) != 0)
-        startup_hint_text_.clear();
+        subtitles_.ClearHint();
 
     // Bridge the existing Xiaozhi state transitions to the S3 avatar only.
     // No new speech transport, microphone task or swipe gesture handler.
@@ -1316,25 +1344,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         GetHAL().releaseConversationRgbColor();
 
     } else if (strcmp(status, Lang::Strings::SPEAKING) == 0) {
-        if (subtitle_prestart_queued_) {
-            // The new response has already delivered text before SPEAKING.
-            // Reset PCM timing but keep those new captions for the first tick.
-            auto pending = std::move(subtitle_queue_);
-            ResetSubtitleQueue();
-            subtitle_queue_ = std::move(pending);
-            ESP_LOGI(TAG, "[SUBTITLE] preserved %u pre-start parts",
-                     static_cast<unsigned>(subtitle_queue_.size()));
-        } else {
-            // No new pre-start text: only the old response's unread captions
-            // can be present, so discard them on the new speech boundary.
-            if (!subtitle_queue_.empty() || subtitle_reviewing_) {
-                ESP_LOGI(TAG,
-                         "[SUBTITLE] discard stale captions on new speech (%u parts)",
-                         static_cast<unsigned>(subtitle_queue_.size()));
-            }
-            ResetSubtitleQueue();
-        }
-        subtitle_speaking_ = true;
+        subtitles_.BeginPlayback();
         stackchan::speech_mouth::SetPlaying(true);
         if (speaking_modifier_id_ < 0) {
             speaking_modifier_id_ = stackchan.addModifier(
@@ -1343,7 +1353,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
 
         if (!wake_visual && !stackchan::stage1::IsSleepSceneActive() &&
             (!standalone_speech || !stackchan::stage1::IsAutonomousSceneActive()))
-            stackchan::stage1::StartSpeechEffects(stackchan, speech_emotion_active_ ?
+            stackchan::stage1::StartSpeechEffects(stackchan, expressions_.Active() ?
                 avatar.getEmotion() : Emotion::Neutral);
         else
             GetHAL().setConversationRgbColor(0, 0, 50);

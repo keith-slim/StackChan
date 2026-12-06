@@ -86,3 +86,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/speech_event_lifecy
     target_compile_features(speech_event_lifecycle_test PRIVATE cxx_std_17)
     add_test(NAME speech_event_lifecycle_test COMMAND $<TARGET_FILE:speech_event_lifecycle_test>)
 endif()
+
+add_executable(event_manager_test event_manager_test.cpp)
+target_include_directories(event_manager_test PRIVATE ../main)
+target_compile_features(event_manager_test PRIVATE cxx_std_17)
+add_test(NAME event_manager_test COMMAND $<TARGET_FILE:event_manager_test>)

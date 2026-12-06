@@ -73,9 +73,7 @@ struct State {
     int weather_http = 0;
 };
 
-State* state = nullptr;
-std::mutex state_mutex;
-std::atomic<bool> idle_allowed{false};
+
 
 uint64_t NowMs() {
     return static_cast<uint64_t>(esp_timer_get_time() / 1000);
@@ -226,7 +224,26 @@ bool FetchWeather(const LocationInfo& location, const char* api_key,
     return true;
 }
 
-uint64_t NextDueLocked(uint64_t now) {
+class EnvironmentManager {
+public:
+    bool Init();
+    void SetIdle(bool idle);
+    void Poll();
+    Settings GetSettings();
+    bool SaveSettings(const Settings& value);
+    Snapshot Read();
+    weather::Appearance ReadAppearance();
+private:
+    uint64_t NextDueLocked(uint64_t now);
+    void Worker();
+    static void WorkerEntry(void* context) { static_cast<EnvironmentManager*>(context)->Worker(); }
+    State* state = nullptr;
+    std::mutex state_mutex;
+    std::atomic<bool> idle_allowed{false};
+};
+EnvironmentManager environment_manager;
+
+uint64_t EnvironmentManager::NextDueLocked(uint64_t now) {
     uint64_t due = state->location_valid ? state->location_at + LOCATION_INTERVAL_MS
                                          : now + RETRY_INTERVAL_MS;
     if (state->settings.weather_api_key[0]) {
@@ -237,7 +254,7 @@ uint64_t NextDueLocked(uint64_t now) {
     return std::max(due, now + IDLE_RECHECK_MS);
 }
 
-void Worker(void*) {
+void EnvironmentManager::Worker() {
     Settings settings;
     LocationInfo location;
     uint32_t revision = 0;
@@ -333,7 +350,7 @@ bool ValidSettings(const Settings& value) {
     return true;
 }
 
-bool Init() {
+bool EnvironmentManager::Init() {
     std::lock_guard<std::mutex> lock(state_mutex);
     if (state) return true;
     state = static_cast<State*>(heap_caps_calloc(
@@ -354,9 +371,9 @@ bool Init() {
     return true;
 }
 
-void SetIdle(bool idle) { idle_allowed.store(idle); }
+void EnvironmentManager::SetIdle(bool idle) { idle_allowed.store(idle); }
 
-void Poll() {
+void EnvironmentManager::Poll() {
     if (!idle_allowed.load()) return;
     wifi_ap_record_t access_point{};
     if (esp_wifi_sta_get_ap_info(&access_point) != ESP_OK) return;
@@ -387,7 +404,7 @@ void Poll() {
 
 #if configSUPPORT_STATIC_ALLOCATION && CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
     TaskHandle_t worker = nullptr;
-    if (xTaskCreateWithCaps(Worker, "sc_weather", 12 * 1024, nullptr, 2, &worker,
+    if (xTaskCreateWithCaps(WorkerEntry, "sc_weather", 12 * 1024, this, 2, &worker,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
         ESP_LOGI(TAG, "PSRAM weather worker started");
         return;
@@ -401,12 +418,12 @@ void Poll() {
     ESP_LOGE(TAG, "PSRAM weather worker creation failed");
 }
 
-Settings GetSettings() {
+Settings EnvironmentManager::GetSettings() {
     std::lock_guard<std::mutex> lock(state_mutex);
     return state ? state->settings : Settings{};
 }
 
-bool SaveSettings(const Settings& value) {
+bool EnvironmentManager::SaveSettings(const Settings& value) {
     if (!ValidSettings(value)) return false;
     nvs_handle_t handle;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return false;
@@ -431,7 +448,7 @@ bool SaveSettings(const Settings& value) {
     return true;
 }
 
-Snapshot Read() {
+Snapshot EnvironmentManager::Read() {
     Snapshot result;
     const uint64_t now = NowMs();
     std::lock_guard<std::mutex> lock(state_mutex);
@@ -473,7 +490,7 @@ Snapshot Read() {
     return result;
 }
 
-weather::Appearance ReadAppearance() {
+weather::Appearance EnvironmentManager::ReadAppearance() {
     const uint64_t now = NowMs();
     std::lock_guard<std::mutex> lock(state_mutex);
     if (!state) return {};
@@ -483,6 +500,14 @@ weather::Appearance ReadAppearance() {
                                    state->weather.temperature_c,
                                    state->weather.icon[2] == 'n', fresh);
 }
+
+bool Init() { return environment_manager.Init(); }
+void SetIdle(bool idle) { environment_manager.SetIdle(idle); }
+void Poll() { environment_manager.Poll(); }
+Settings GetSettings() { return environment_manager.GetSettings(); }
+bool SaveSettings(const Settings& value) { return environment_manager.SaveSettings(value); }
+Snapshot Read() { return environment_manager.Read(); }
+weather::Appearance ReadAppearance() { return environment_manager.ReadAppearance(); }
 
 } // namespace stackchan::stage1::environment
 

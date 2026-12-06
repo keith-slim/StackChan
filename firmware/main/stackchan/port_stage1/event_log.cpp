@@ -83,18 +83,39 @@ struct Ring {
     std::atomic<unsigned> dropped{0};
 };
 
-std::array<Ring, kQueueCount> rings;
-uint64_t event_sequence = 0; // shared ordering of visible and SD-only events, under ring_mutex
-std::mutex ring_mutex;
-std::mutex storage_mutex;
-std::atomic<vprintf_like_t> console{std::vprintf};
-std::atomic<Storage> storage{Storage::Waiting};
-std::atomic<bool> worker_running{false};
-std::atomic<int64_t> next_write_us{kWritePeriodUs};
+class LogManager {
+public:
+    void Start();
+    void Poll();
+    Snapshot Recent(Group group);
+    Status GetStatus(Group group);
+    bool ReadArchive(Group group, Snapshot& snapshot);
+    static int CaptureEntry(const char* format, va_list args);
+private:
+    Ring& GetRing(Queue queue);
+    void Record(Group group, Category category, const char* message);
+    int CaptureLog(const char* format, va_list args);
+    bool Copy(Queue queue, bool pending, Snapshot& snapshot);
+    bool Save(Group group, Snapshot* archive);
+    void SaveWorker();
+    static void SaveWorkerEntry(void* context) { static_cast<LogManager*>(context)->SaveWorker(); }
+    std::array<Ring, kQueueCount> rings;
+    uint64_t event_sequence = 0; // shared ordering of visible and SD-only events, under ring_mutex
+    std::mutex ring_mutex;
+    std::mutex storage_mutex;
+    std::atomic<vprintf_like_t> console{std::vprintf};
+    std::atomic<Storage> storage{Storage::Waiting};
+    std::atomic<bool> worker_running{false};
+    std::atomic<int64_t> next_write_us{kWritePeriodUs};
+};
+LogManager log_manager;
+int LogManager::CaptureEntry(const char* format, va_list args) {
+    return log_manager.CaptureLog(format, args);
+}
 
-Ring& GetRing(Queue queue) { return rings[Index(queue)]; }
+Ring& LogManager::GetRing(Queue queue) { return rings[Index(queue)]; }
 
-void Record(Group group, Category category, const char* message) {
+void LogManager::Record(Group group, Category category, const char* message) {
     // WS_MEM_DIAG is the only Memory rule. Keep it in the SD export, not the
     // visible event ring. Servo events continue using their independent ring.
     const auto queue = category == Category::Memory ? Queue::SdOnly : VisibleQueue(group);
@@ -125,7 +146,7 @@ void Record(Group group, Category category, const char* message) {
     entry.message[length] = '\0';
 }
 
-int CaptureLog(const char* format, va_list args) {
+int LogManager::CaptureLog(const char* format, va_list args) {
     // ESP-IDF Log V1の固定ヘッダーから、ユーザー入力で変わらない書式部分だけを見る。
     const char* body = format ? std::strstr(format, ") %s: ") : nullptr;
     if (body && !xPortInIsrContext()) {
@@ -152,7 +173,7 @@ int CaptureLog(const char* format, va_list args) {
 }
 
 // Caller holds ring_mutex.
-bool Copy(Queue queue, bool pending, Snapshot& snapshot) {
+bool LogManager::Copy(Queue queue, bool pending, Snapshot& snapshot) {
     const auto& ring = GetRing(queue);
     const auto count = static_cast<unsigned>(pending ?
         std::min<uint64_t>(ring.sequence - ring.saved, kQueueCapacity) :
@@ -200,7 +221,7 @@ bool ProcessCard(const char* root, void* arg) {
     return success && (!work.archive || history::Read(root, work.group, *work.archive));
 }
 
-bool Save(Group group, Snapshot* archive) {
+bool LogManager::Save(Group group, Snapshot* archive) {
     std::unique_lock<std::mutex> lock(storage_mutex, std::try_to_lock);
     if (!lock.owns_lock() || !MayAccessSd()) return false;
     StorageWork work{{}, {}, group, archive};
@@ -234,7 +255,7 @@ bool Save(Group group, Snapshot* archive) {
     return ok;
 }
 
-void SaveWorker(void*) {
+void LogManager::SaveWorker() {
     const bool ok = Save(Group::Events, nullptr);
     next_write_us.store(esp_timer_get_time() + (ok ? kWritePeriodUs : kRetryPeriodUs));
     worker_running.store(false);
@@ -245,7 +266,7 @@ void SaveWorker(void*) {
 
 void EntryDeleter::operator()(Entry* entries) const { heap_caps_free(entries); }
 
-void Start() {
+void LogManager::Start() {
     for (auto& ring : rings) {
         ring.buffer.reset(static_cast<Entry*>(heap_caps_malloc(kQueueCapacity * sizeof(Entry), kPsram)));
         if (ring.buffer) std::uninitialized_value_construct_n(ring.buffer.get(), kQueueCapacity);
@@ -253,10 +274,10 @@ void Start() {
     char message[64];
     std::snprintf(message, sizeof(message), "起動しました（リセット理由 %d）", esp_reset_reason());
     Record(Group::Events, Category::Boot, message);
-    console.store(esp_log_set_vprintf(CaptureLog), std::memory_order_release);
+    console.store(esp_log_set_vprintf(CaptureEntry), std::memory_order_release);
 }
 
-void Poll() {
+void LogManager::Poll() {
     if (worker_running.load() || esp_timer_get_time() < next_write_us.load() || !MayAccessSd()) return;
     {
         std::lock_guard<std::mutex> lock(ring_mutex);
@@ -264,20 +285,20 @@ void Poll() {
                         [](const Ring& ring) { return ring.sequence == ring.saved; })) return;
     }
     worker_running.store(true);
-    if (xTaskCreateWithCaps(SaveWorker, "event_log_sd", 6144, nullptr, 1, nullptr, kPsram) != pdPASS) {
+    if (xTaskCreateWithCaps(SaveWorkerEntry, "event_log_sd", 6144, this, 1, nullptr, kPsram) != pdPASS) {
         next_write_us.store(esp_timer_get_time() + kRetryPeriodUs);
         worker_running.store(false);
     }
 }
 
-Snapshot Recent(Group group) {
+Snapshot LogManager::Recent(Group group) {
     Snapshot snapshot;
     std::lock_guard<std::mutex> lock(ring_mutex);
     Copy(VisibleQueue(group), false, snapshot);
     return snapshot;
 }
 
-Status GetStatus(Group group) {
+Status LogManager::GetStatus(Group group) {
     std::lock_guard<std::mutex> lock(ring_mutex);
     Status status{storage.load(std::memory_order_relaxed), 0, 0};
     auto accumulate = [&](Queue queue) {
@@ -294,7 +315,13 @@ Status GetStatus(Group group) {
     return status;
 }
 
-bool ReadArchive(Group group, Snapshot& snapshot) { return Save(group, &snapshot); }
+bool LogManager::ReadArchive(Group group, Snapshot& snapshot) { return Save(group, &snapshot); }
+
+void Start() { log_manager.Start(); }
+void Poll() { log_manager.Poll(); }
+Snapshot Recent(Group group) { return log_manager.Recent(group); }
+Status GetStatus(Group group) { return log_manager.GetStatus(group); }
+bool ReadArchive(Group group, Snapshot& snapshot) { return log_manager.ReadArchive(group, snapshot); }
 
 const char* CategoryName(Category category) {
     switch (category) {

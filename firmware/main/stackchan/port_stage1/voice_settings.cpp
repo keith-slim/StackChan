@@ -11,9 +11,20 @@ extern "C" void stackchan_nvs_commit_observer(void);
 
 namespace stackchan::stage1::voice {
 namespace {
-Settings* current = nullptr;
 constexpr const char* NS = "sc_voice";
 struct TextField { const char* key; char* value; size_t size; };
+
+class VoiceSettingsManager {
+public:
+    bool Init();
+    void Stop();
+    const Settings* Current();
+    bool Save(const Settings& s, bool explicit_wake_reply_save);
+    bool SaveMouthPercent(uint8_t value);
+private:
+    Settings* current = nullptr;
+};
+VoiceSettingsManager settings_manager;
 }
 bool Valid(const Settings& s) {
     if (s.mouth_percent < speech_mouth::MIN_PERCENT || s.mouth_percent > speech_mouth::MAX_PERCENT ||
@@ -31,7 +42,7 @@ bool Valid(const Settings& s) {
            std::memchr(s.sleep_talk_prompt, 0, sizeof(s.sleep_talk_prompt)) &&
            std::memchr(s.monologue_prompt, 0, sizeof(s.monologue_prompt));
 }
-bool Init() {
+bool VoiceSettingsManager::Init() {
     if (current) return true;
     auto* mem = heap_caps_malloc(sizeof(Settings), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!mem) { ESP_LOGW("STAGE1-VOICE", "voice settings disabled: PSRAM unavailable"); return false; }
@@ -74,9 +85,9 @@ bool Init() {
     speech_mouth::SetPercent(current->mouth_percent);
     return true;
 }
-void Stop() { if(current){current->~Settings();heap_caps_free(current);current=nullptr;} }
-const Settings* Current() {return current;}
-bool Save(const Settings& s, bool explicit_wake_reply_save) {
+void VoiceSettingsManager::Stop() { if(current){current->~Settings();heap_caps_free(current);current=nullptr;} }
+const Settings* VoiceSettingsManager::Current() {return current;}
+bool VoiceSettingsManager::Save(const Settings& s, bool explicit_wake_reply_save) {
     if(!current||!Valid(s))return false;
     nvs_handle_t h;
     if(nvs_open(NS,NVS_READWRITE,&h)!=ESP_OK)return false;
@@ -108,7 +119,7 @@ bool Save(const Settings& s, bool explicit_wake_reply_save) {
     else ESP_LOGE("STAGE1-VOICE","NVS save failed: %s",esp_err_to_name(err));
     return err==ESP_OK;
 }
-bool SaveMouthPercent(uint8_t value) {
+bool VoiceSettingsManager::SaveMouthPercent(uint8_t value) {
     if (!current || value < speech_mouth::MIN_PERCENT || value > speech_mouth::MAX_PERCENT) return false;
     if (current->mouth_percent == value) return true; // No redundant flash commit.
     // Caller holds the existing LVGL lock; avoid rewriting voice prompt strings.
@@ -127,4 +138,9 @@ bool SaveMouthPercent(uint8_t value) {
     stackchan_nvs_commit_observer();
     return true;
 }
+bool Init() { return settings_manager.Init(); }
+void Stop() { settings_manager.Stop(); }
+const Settings* Current() { return settings_manager.Current(); }
+bool Save(const Settings& s, bool explicit_wake_reply_save) { return settings_manager.Save(s, explicit_wake_reply_save); }
+bool SaveMouthPercent(uint8_t value) { return settings_manager.SaveMouthPercent(value); }
 }
