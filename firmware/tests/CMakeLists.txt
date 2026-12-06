@@ -168,3 +168,8 @@ add_executable(dream_context_test dream_context_test.cpp)
 target_include_directories(dream_context_test PRIVATE ../main)
 target_compile_features(dream_context_test PRIVATE cxx_std_17)
 add_test(NAME dream_context_test COMMAND $<TARGET_FILE:dream_context_test>)
+
+add_executable(perception_rate_test perception_rate_test.cpp)
+target_include_directories(perception_rate_test PRIVATE ../main)
+target_compile_features(perception_rate_test PRIVATE cxx_std_17)
+add_test(NAME perception_rate_test COMMAND $<TARGET_FILE:perception_rate_test>)

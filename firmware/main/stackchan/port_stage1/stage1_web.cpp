@@ -9,6 +9,8 @@
 #include "quiet_mode.h"
 #include "environment.h"
 #include "setup_web.h"
+#include <stackchan/services/settings/settings_manager.h>
+#include <stackchan/config/perception_rate.h>
 #include <application.h>
 #include <stackchan/addons/neon_light/rgb_test.h>
 #include "stackchan/wifi/wifi_web.h"
@@ -78,6 +80,10 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 .status{min-height:1.6em;white-space:pre-wrap;overflow-wrap:anywhere;color:#465976;margin:8px 0 0}
 .save{margin:0 0 16px}.save button{font-weight:600}
 .face-monitor{container-type:inline-size}
+.monitor-fps{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px}
+.monitor-fps label{margin:0}
+.monitor-fps select{font:inherit;min-height:30px;padding:4px 8px;border:1px solid #bac5d6;border-radius:7px;background:white;color:inherit}
+.monitor-fps .status{margin:0}
 .face-monitor iframe{display:block;width:100%;height:max(calc(100dvh - 36px),calc(75cqw + 130px));border:0;border-radius:8px;background:#12171c}
 .log-controls{margin-bottom:10px}.log-controls button[aria-pressed=false]{background:#62738d}
 .log-scroll{overflow:auto;max-height:65vh;border:1px solid #d6dce7;border-radius:6px}
@@ -268,7 +274,14 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <button type="button" data-rgb="Off" style="background:#303030">消灯</button>
 </div><p id="rgbStatus" class="status" role="status">待機中</p></section>
 </div>
-<div class="settings-page face-monitor" id="faceMonitor" data-settings-page="face-monitor" hidden></div>
+<div class="settings-page face-monitor" id="faceMonitor" data-settings-page="face-monitor" hidden>
+<section class="card monitor-fps" aria-label="映像フレームレート設定">
+<label for="monitorFps">最大フレームレート</label><select id="monitorFps" disabled></select>
+<button id="monitorFpsSave" type="button" disabled>適用・保存</button>
+<span id="monitorFpsStatus" class="status" role="status">読み込み中…</span>
+<small>画像取得・送信の上限です。実際のFPSはカメラ・通信・検知速度によって変わります。</small>
+</section><div id="faceMonitorFrame"></div>
+</div>
 <div class="settings-page" id="logPage" data-settings-page="logs" hidden><section class="card">
 <div class="buttons log-controls" role="group" aria-label="ログの種類">
 <button type="button" data-log-group="events" aria-pressed="true">通常ログ</button><button type="button" data-log-group="servo" aria-pressed="false">サーボログ</button>
@@ -339,7 +352,38 @@ const pageLinks=[...document.querySelectorAll('nav a[data-page]')];
 const pages=[...document.querySelectorAll('[data-settings-page]')];
 const pageAliases={theatre:'daily',nap:'daily',aiSetup:'device',appsSetup:'device'};
 const pageTitle=document.getElementById('pageTitle');
-const faceMonitor=document.getElementById('faceMonitor');
+const faceMonitorFrame=document.getElementById('faceMonitorFrame');
+const monitorFps=document.getElementById('monitorFps');
+const monitorFpsSave=document.getElementById('monitorFpsSave');
+const monitorFpsStatus=document.getElementById('monitorFpsStatus');
+let monitorFpsBusy=false;
+async function monitorFpsRequest(save){
+ if(monitorFpsBusy)return;
+ monitorFpsBusy=true;monitorFps.disabled=true;monitorFpsSave.disabled=true;
+ let usable=monitorFps.options.length>0;
+ try{
+  const res=await fetch('/api/stage1/perception',save?{
+   method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({fps:Number(monitorFps.value)})
+  }:{cache:'no-store'});
+  if(!res.ok)throw Error('HTTP '+res.status);
+  const c=await res.json();
+  if(!Number.isInteger(c.min_fps)||!Number.isInteger(c.max_fps)||!Number.isInteger(c.fps)||
+     c.min_fps<1||c.max_fps>120||c.fps<c.min_fps||c.fps>c.max_fps)throw Error('invalid FPS');
+  monitorFps.replaceChildren();
+  for(let n=c.min_fps;n<=c.max_fps;n++){
+   const o=document.createElement('option');o.value=String(n);o.textContent=n+' fps';monitorFps.append(o);
+  }
+  monitorFps.value=String(c.fps);usable=true;
+  monitorFpsStatus.textContent=save?'適用・保存済み':'設定値を読み込みました';
+ }catch(e){
+  monitorFpsStatus.textContent=(save?'保存失敗: ':'読み込み失敗: ')+e.message;
+  if(!save)usable=false;
+ }finally{
+  monitorFpsBusy=false;monitorFps.disabled=!usable;monitorFpsSave.disabled=!usable;
+ }
+}
+monitorFpsSave.addEventListener('click',()=>monitorFpsRequest(true));
 function showSettingsPage(){
  const hash=location.hash.slice(1),requested=pageAliases[hash]||hash;
  const selected=pageLinks.find(a=>a.dataset.page===requested)||pageLinks[0];
@@ -350,14 +394,15 @@ function showSettingsPage(){
  pageTitle.textContent=selected.textContent;
  pageTitle.hidden=monitorSelected;
  if(monitorSelected){
-  if(!faceMonitor.firstElementChild){
+  if(!faceMonitorFrame.firstElementChild){
    const frame=document.createElement('iframe');
    frame.title=selected.textContent;
    frame.src='/face-monitor';
-   faceMonitor.append(frame);
+   faceMonitorFrame.append(frame);
+   monitorFpsRequest(false);
   }
  }else{
-  faceMonitor.replaceChildren();
+  faceMonitorFrame.replaceChildren();
  }
  document.getElementById('setupSharedStatus').hidden=!['conversation','wifi','device','deviceInfo'].includes(key);
  window.scrollTo(0,0);
@@ -1602,6 +1647,17 @@ esp_err_t FaceMonitor(httpd_req_t* req) {
     return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Face tracking is disabled");
 #endif
 }
+esp_err_t ReadPerception(httpd_req_t* req) {
+#if CONFIG_STACKCHAN_PERCEPTION_ENABLED
+    char json[96];
+    std::snprintf(json, sizeof(json), "{\"fps\":%d,\"min_fps\":%d,\"max_fps\":%d}",
+                  SettingsManager::PerceptionFps(), perception_rate::kMinFps, perception_rate::kMaxFps);
+    Reply(req, "200 OK", json);
+#else
+    Reply(req, "404 Not Found", "{\"error\":\"face tracking disabled\"}");
+#endif
+    return ESP_OK;
+}
 esp_err_t ReadConfig(httpd_req_t* req) {
     Config c;
     {
@@ -2036,6 +2092,39 @@ esp_err_t WriteQuiet(httpd_req_t* req) {
         result==ESP_ERR_INVALID_STATE?"{\"error\":\"clock unavailable\"}":result==ESP_ERR_INVALID_ARG?"{\"error\":\"invalid quiet settings\"}":"{\"error\":\"NVS save failed\"}");
     return ESP_OK;
 }
+esp_err_t WritePerception(httpd_req_t* req) {
+#if CONFIG_STACKCHAN_PERCEPTION_ENABLED
+    if (!stackchan::web::HasJsonContentType(req)) {
+        Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}");
+        return ESP_OK;
+    }
+    char buf[65]{};
+    if (req->content_len < 1 || req->content_len >= sizeof(buf)) {
+        Reply(req, "400 Bad Request", "{\"error\":\"invalid size\"}");
+        return ESP_OK;
+    }
+    if (!stackchan::web::ReadBody(req, buf, sizeof(buf))) {
+        Reply(req, "408 Request Timeout", "{\"error\":\"request body timeout\"}");
+        return ESP_OK;
+    }
+    cJSON* root = cJSON_ParseWithOpts(buf, nullptr, 1);
+    int fps = 0;
+    const bool valid = cJSON_IsObject(root) &&
+        Uint(root, "fps", perception_rate::kMinFps, perception_rate::kMaxFps, 1, fps);
+    cJSON_Delete(root);
+    if (!valid) {
+        Reply(req, "400 Bad Request", "{\"error\":\"invalid FPS\"}");
+        return ESP_OK;
+    }
+    if (!SettingsManager::SavePerceptionFps(fps)) {
+        Reply(req, "500 Internal Server Error", "{\"error\":\"NVS save failed\"}");
+        return ESP_OK;
+    }
+    return ReadPerception(req);
+#else
+    return ReadPerception(req);
+#endif
+}
 esp_err_t WriteConfig(httpd_req_t* req) {
     if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}");
@@ -2239,7 +2328,7 @@ bool WebConfigController::Start() {
     // IDF 6.1 supports allocating the HTTP server task stack from PSRAM.
     // Keep the HTTPD/lwIP kernel and DMA-only allocations on their default heaps.
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    config.max_uri_handlers = 17;
+    config.max_uri_handlers = 19;
     config.max_open_sockets = 4;
     const esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK) {
@@ -2262,6 +2351,7 @@ bool WebConfigController::Start() {
         {"environment", WriteEnvironment},
         {"wifi", stackchan::wifi::web::WriteSettings},
         {"setup", setup_web::Write},
+        {"perception", WritePerception},
     };
     httpd_uri_t page{};
     page.uri = "/"; page.method = HTTP_GET; page.handler = Page;
@@ -2303,7 +2393,13 @@ bool WebConfigController::Start() {
     httpd_uri_t setup_write{};
     setup_write.uri = "/api/stage1/setup"; setup_write.method = HTTP_POST;
     setup_write.handler = MonitorPost; setup_write.user_ctx = &posts[7];
-    if (httpd_register_uri_handler(server, &page) != ESP_OK ||
+    httpd_uri_t perception_read{};
+    perception_read.uri = "/api/stage1/perception"; perception_read.method = HTTP_GET; perception_read.handler = ReadPerception;
+    httpd_uri_t perception_write{};
+    perception_write.uri = "/api/stage1/perception"; perception_write.method = HTTP_POST; perception_write.handler = MonitorPost; perception_write.user_ctx = &posts[8];
+    if (httpd_register_uri_handler(server, &perception_read) != ESP_OK ||
+        httpd_register_uri_handler(server, &perception_write) != ESP_OK ||
+        httpd_register_uri_handler(server, &page) != ESP_OK ||
         httpd_register_uri_handler(server, &face_monitor) != ESP_OK ||
         httpd_register_uri_handler(server, &logs) != ESP_OK ||
         httpd_register_uri_handler(server, &read) != ESP_OK ||

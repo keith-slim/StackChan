@@ -38,7 +38,7 @@ namespace {
 constexpr char kTag[]                 = "Perception";
 constexpr int kDoaTimeoutMs           = 1800;
 constexpr size_t kDoaResponseLimit    = 8 * 1024;
-constexpr int kTrackingIntervalMs     = PerceptionStream::FrameIntervalMs;
+constexpr int kTrackingIntervalMs     = PerceptionStream::IdlePollIntervalMs;
 constexpr int kTrackingStartGraceMs   = 3000;
 constexpr float kMinimumDoaConfidence = 0.04f;
 constexpr float kMinimumFaceScore     = 0.55f;

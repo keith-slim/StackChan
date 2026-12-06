@@ -2,6 +2,7 @@
 #include "stackchan_camera.h"
 #include <hal/utils/local_network/avatar_socket.h>
 #include <device_state.h>
+#include <stackchan/config/perception_rate.h>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -12,7 +13,7 @@
 // owns TCP framing, fragmentation, send deadlines and RX task lifetime.
 class PerceptionStream {
 public:
-    static constexpr int FrameIntervalMs = 250;
+    static constexpr int IdlePollIntervalMs = 250;
     struct Context {
         unsigned long frame = 0;
         int64_t started_us = 0;
@@ -38,9 +39,9 @@ public:
 private:
     void Fail();
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
-    std::array<Context, 8> contexts_{};
+    std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
     std::unique_ptr<local_network::AvatarSocket> socket_;
     std::mutex response_mutex_;
     std::string response_;
-    int64_t next_send_us_ = 0, next_connect_us_ = 0;
+    int64_t last_capture_us_ = -1, next_connect_us_ = 0;
 };

@@ -6,6 +6,8 @@ class SettingsManager {
 public:
     static Config Load();
     static bool Apply(Clock& clock, const Config& config);
+    static int PerceptionFps();
+    static bool SavePerceptionFps(int fps);
 private:
     static bool Save(const Config& config);
 };

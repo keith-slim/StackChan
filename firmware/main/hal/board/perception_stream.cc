@@ -4,12 +4,12 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <stackchan/port_stage1/perception_mailbox.h>
+#include <stackchan/services/settings/settings_manager.h>
 #include <cstdio>
 #include <utility>
 
 namespace {
 constexpr char kTag[] = "PerceptionStream";
-constexpr int64_t kFrameIntervalUs = PerceptionStream::FrameIntervalMs * 1000LL;
 constexpr int64_t kReconnectUs = 1000000;
 constexpr size_t kResponseLimit = 128 * 1024;
 constexpr uint32_t kSendTimeoutMs = 350;
@@ -25,7 +25,7 @@ void PerceptionStream::Close()
     contexts_ = {};
     std::lock_guard<std::mutex> lock(response_mutex_);
     response_.clear();
-    next_send_us_ = 0;
+    last_capture_us_ = -1;
 }
 
 void PerceptionStream::Fail()
@@ -64,12 +64,15 @@ bool PerceptionStream::Connect(const std::string& endpoint)
     return true;
 }
 
-bool PerceptionStream::Due(int64_t now) const { return now >= next_send_us_; }
+bool PerceptionStream::Due(int64_t now) const {
+    return stackchan::perception_rate::Due(now, last_capture_us_,
+        stackchan::stage1::SettingsManager::PerceptionFps());
+}
 
 PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor)
 {
     context.started_us = esp_timer_get_time();
-    next_send_us_ = context.started_us + kFrameIntervalUs;
+    last_capture_us_ = context.started_us;
     StackChanCamera::RawFrame raw;
     if (!camera.CaptureRaw(raw, &context.camera)) return SendResult::CaptureFailed;
     context.bytes = raw.size;

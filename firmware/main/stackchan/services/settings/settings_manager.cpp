@@ -2,6 +2,9 @@
 #include <nvs.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <stackchan/config/perception_rate.h>
+#include <atomic>
+#include <mutex>
 
 extern "C" void stackchan_nvs_commit_observer(void);
 
@@ -9,8 +12,35 @@ namespace stackchan::stage1 {
 namespace {
 constexpr const char* LOG_TAG = "STAGE1";
 constexpr const char* CONFIG_NS = "sc_stage1";
+constexpr const char* PERCEPTION_FPS_KEY = "track_fps";
+std::atomic<int> perception_fps{0}; // zero means not loaded
+std::mutex perception_settings_mutex;
+
+// Caller holds perception_settings_mutex. Missing/invalid key never alters
+// unrelated scheduler settings.
+int LoadPerceptionFpsLocked() {
+    int fps = perception_fps.load(std::memory_order_relaxed);
+    if (fps) return fps;
+    fps = perception_rate::kDefaultFps;
+    nvs_handle_t handle;
+    const auto opened = nvs_open(CONFIG_NS, NVS_READONLY, &handle);
+    if (opened == ESP_OK) {
+        uint8_t stored = 0;
+        const auto err = nvs_get_u8(handle, PERCEPTION_FPS_KEY, &stored);
+        nvs_close(handle);
+        if (err == ESP_OK && perception_rate::Valid(stored)) fps = stored;
+        else if (err != ESP_ERR_NVS_NOT_FOUND)
+            ESP_LOGW(LOG_TAG, "invalid tracking FPS setting; using default");
+    } else if (opened != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(LOG_TAG, "tracking FPS NVS open failed: %s", esp_err_to_name(opened));
+        return fps; // Retry on a later call after transient NVS failure.
+    }
+    perception_fps.store(fps, std::memory_order_release);
+    return fps;
+}
 }
 Config SettingsManager::Load() {
+    (void)PerceptionFps(); // Cache the tracking limit before the conversation worker starts.
     Config cfg{}; // Preserve the stage-1 defaults when no settings exist.
     nvs_handle_t handle;
     esp_err_t err = nvs_open(CONFIG_NS, NVS_READONLY, &handle);
@@ -72,5 +102,34 @@ bool SettingsManager::Save(const Config& cfg) {
 bool SettingsManager::Apply(Clock& clock, const Config& config) {
     if (!ValidConfig(config) || !Save(config)) return false;
     return clock.SetConfig(config);
+}
+int SettingsManager::PerceptionFps() {
+    const int cached = perception_fps.load(std::memory_order_acquire);
+    if (cached) return cached;
+    std::lock_guard<std::mutex> lock(perception_settings_mutex);
+    return LoadPerceptionFpsLocked();
+}
+
+bool SettingsManager::SavePerceptionFps(int fps) {
+    if (!perception_rate::Valid(fps)) return false;
+    {
+        std::lock_guard<std::mutex> lock(perception_settings_mutex);
+        if (LoadPerceptionFpsLocked() == fps && perception_fps.load(std::memory_order_relaxed)) return true;
+        nvs_handle_t handle;
+        auto err = nvs_open(CONFIG_NS, NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            err = nvs_set_u8(handle, PERCEPTION_FPS_KEY, static_cast<uint8_t>(fps));
+            if (err == ESP_OK) err = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(LOG_TAG, "tracking FPS NVS save failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        perception_fps.store(fps, std::memory_order_release);
+    }
+    stackchan_nvs_commit_observer();
+    ESP_LOGI(LOG_TAG, "[TRACK_RATE] fps=%d", fps);
+    return true;
 }
 } // namespace stackchan::stage1
