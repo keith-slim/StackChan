@@ -1,4 +1,5 @@
 #include "event_log.h"
+#include "lifecycle_log_policy.h"
 #include "../events/core/event_manager.h"
 
 #include "hal/board/hal_bridge.h"
@@ -119,9 +120,9 @@ int LogManager::CaptureEntry(const char* format, va_list args) {
 Ring& LogManager::GetRing(Queue queue) { return rings[Index(queue)]; }
 
 void LogManager::Record(Group group, Category category, const char* message) {
-    // WS_MEM_DIAG is the only Memory rule. Keep it in the SD export, not the
-    // visible event ring. Servo events continue using their independent ring.
-    const auto queue = category == Category::Memory ? Queue::SdOnly : VisibleQueue(group);
+    // Keep routine idle expressions and memory diagnostics in the SD export
+    // without consuming visible event slots. Servo logging is unchanged.
+    const auto queue = IsSdOnly(group, category, message) ? Queue::SdOnly : VisibleQueue(group);
     auto& ring = GetRing(queue);
     if (!ring.buffer) {
         ring.dropped.fetch_add(1, std::memory_order_relaxed);

@@ -145,3 +145,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/audio_activity_life
     target_compile_features(speech_controller_integration_test PRIVATE cxx_std_17)
     add_test(NAME speech_controller_integration_test COMMAND $<TARGET_FILE:speech_controller_integration_test>)
 endif()
+
+add_executable(lifecycle_log_policy_test lifecycle_log_policy_test.cpp)
+target_include_directories(lifecycle_log_policy_test PRIVATE ../main)
+target_compile_features(lifecycle_log_policy_test PRIVATE cxx_std_17)
+add_test(NAME lifecycle_log_policy_test COMMAND $<TARGET_FILE:lifecycle_log_policy_test>)
