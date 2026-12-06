@@ -1,6 +1,10 @@
 #pragma once
 #include "esp_video.h"
 #include <mutex>
+#include <functional>
+#include <cstdint>
+#include <memory>
+#include <esp_heap_caps.h>
 
 // EspVideo owns capture, format handling, preview, JPEG and HTTP upload.
 // StackChan adds only its shutter sound and the existing LAN video interface.
@@ -16,10 +20,18 @@ public:
     // Silent capture for the local perception worker. JPEG output is allocated
     // in PSRAM and must be released with heap_caps_free().
     struct CaptureTiming {
-        unsigned long sd_ms = 0, lock_ms = 0, lease_ms = 0, capture_ms = 0, jpeg_ms = 0;
+        unsigned long sd_ms = 0, lock_ms = 0, lease_ms = 0, capture_ms = 0, jpeg_ms = 0, copy_ms = 0;
         const char* result = "not_started";
     };
     bool CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing = nullptr);
+
+    struct RawFrame {
+        std::unique_ptr<uint8_t, decltype(&heap_caps_free)> data{nullptr, &heap_caps_free};
+        size_t size = 0;
+        int width = 0, height = 0;
+        uint32_t format = 0;
+    };
+    bool CaptureRaw(RawFrame& raw, CaptureTiming* timing = nullptr);
 
     auto TryLockFrame()
     {
@@ -45,4 +57,6 @@ public:
     {
         return frame_.format;
     }
+private:
+    bool CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing);
 };

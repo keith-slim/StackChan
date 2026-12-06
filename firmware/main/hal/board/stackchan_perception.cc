@@ -1,4 +1,5 @@
 #include "stackchan_perception.h"
+#include "perception_stream.h"
 #include "wake_doa_job.h"
 #include <stackchan/port_stage1/perception_mailbox.h>
 #include <stackchan/port_stage1/conversation_perception_policy.h>
@@ -36,10 +37,8 @@
 namespace {
 constexpr char kTag[]                 = "Perception";
 constexpr int kDoaTimeoutMs           = 1800;
-constexpr int kVisionTimeoutMs        = 5000;
 constexpr size_t kDoaResponseLimit    = 8 * 1024;
-constexpr size_t kVisionResponseLimit = 128 * 1024;
-constexpr int kTrackingIntervalMs     = 250;
+constexpr int kTrackingIntervalMs     = PerceptionStream::FrameIntervalMs;
 constexpr int kTrackingStartGraceMs   = 3000;
 constexpr float kMinimumDoaConfidence = 0.04f;
 constexpr float kMinimumFaceScore     = 0.55f;
@@ -179,13 +178,6 @@ bool LaunchWakeDoa(stackchan::stage1::WakeDoaJob* job)
     return false;
 }
 }  // namespace
-
-struct StackChanPerception::VisionTiming {
-    StackChanCamera::CaptureTiming camera;
-    HttpTrace http;
-    unsigned long http_ms = 0;
-    const char* result = "not_started";
-};
 
 std::string StackChanPerception::MonitorUrl()
 {
@@ -339,8 +331,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     float filtered_center_x           = 0.5f;
     float filtered_center_y           = 0.5f;
     const std::string monitor_device  = SystemInfo::GetMacAddress();
-    const auto monitor_session        = static_cast<unsigned long>(esp_random());
-    unsigned long frame_number = 0, monitor_frame = 0;
+    auto monitor_session              = static_cast<unsigned long>(esp_random());
+    PerceptionStream stream;
+    unsigned long frame_number = 0, monitor_frame = 0, reported_monitor_frame = 0;
     const char* monitor_phase = "search";
     float monitor_band = 0.0f;
     int monitor_yaw = 0, monitor_pitch = 0;
@@ -368,84 +361,143 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     };
     ESP_LOGI(kTag, "Realtime face tracking started");
     while (!stop_requested_.load(std::memory_order_acquire)) {
-        const int64_t frame_started_us = esp_timer_get_time();
+        int64_t frame_started_us = esp_timer_get_time();
         auto& app = Application::GetInstance();
         const bool wake_handoff = app.IsWakeWordHandoffPending();
-        const auto state = app.GetDeviceState();
+        const auto loop_state = app.GetDeviceState();
         const bool conversation_active =
-            stackchan::stage1::ConversationPerceptionAllowed(state, app.IsStandaloneSpeechActive());
+            stackchan::stage1::ConversationPerceptionAllowed(loop_state, app.IsStandaloneSpeechActive());
         conversation_seen = conversation_seen || conversation_active;
         const int64_t tracking_elapsed_ms = (frame_started_us - tracking_started_us) / 1000;
-        if (!wake_handoff && ((conversation_seen && state == kDeviceStateIdle) ||
+        if (!wake_handoff && ((conversation_seen && loop_state == kDeviceStateIdle) ||
             (!conversation_seen && tracking_elapsed_ms >= kTrackingStartGraceMs))) {
             stop_reason = conversation_seen ? "idle" : "start_timeout";
             break;
         }
 
         // 独り言から会話へつなぐ際の一時的な待機で追従を終了させない。
-        if (wake_handoff && state == kDeviceStateIdle) {
-            log_wait("wake_handoff", state);
+        if (wake_handoff && loop_state == kDeviceStateIdle) {
+            stream.Close();
+            log_wait("wake_handoff", loop_state);
             vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
             continue;
         }
 
         // Only a non-conversation state or power protection blocks vision.
         // A speech gesture reserves the neck, never the camera or monitor.
-        const auto mode_at_capture = perception_mode(state);
-        if (mode_at_capture == ConversationPerceptionMode::Blocked) {
+        const auto loop_mode = perception_mode(loop_state);
+        if (loop_mode == ConversationPerceptionMode::Blocked) {
+            stream.Close();
             log_wait(stackchan::low_battery::Active() ? "low_battery" :
-                     app.IsStandaloneSpeechActive() ? "standalone" : "state", state);
+                     app.IsStandaloneSpeechActive() ? "standalone" : "state", loop_state);
             set_log_phase("paused");
             reset_tracking_filter();
             vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
             continue;
         }
 
-        if (*wait_reason) log_wait("resumed", state);
+        if (*wait_reason) log_wait("resumed", loop_state);
         wait_reason = "";
-        // Start the one-shot DOA request before the first JPEG/vision request.
+        // Start the one-shot DOA request before the first RAW/vision request.
         // The existing worker owns image decisions and all servo requests.
         if (initial_view_pending) doa.Start(LaunchWakeDoa);
 
-        float center_x = 0.5f;
-        float center_y = 0.5f;
-        float score    = 0.0f;
-        float face_height = 0.0f;
-        float body_target_x = 0.5f;
-        float body_target_y = 0.5f;
-        float body_score    = 0.0f;
-        const bool was_searching = stackchan::stage1::IsPersonSearchActive();
-        const bool request_gaze = mode_at_capture == ConversationPerceptionMode::Track &&
-                                  state == kDeviceStateListening && !was_searching &&
-                                  !stackchan::stage1::IsPersonSearchStopping();
-        const uint32_t generation = stackchan::stage1::PerceptionGeneration();
+        if (!stream.Connected()) {
+            if (!stream.Connect(Endpoint("/v1/vision/stream"))) {
+                stackchan::stage1::NoteEyeContact(false, 0);
+                person_missing_frames = 0;
+                face_pitch.ResetMotion();
+                vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
+                continue;
+            }
+            monitor_session = static_cast<unsigned long>(esp_random());
+            monitor_frame = reported_monitor_frame = 0;
+            monitor_phase = "search";
+            monitor_band = 0.0f;
+            monitor_yaw = monitor_pitch = 0;
+            // Recheck conversation state after the potentially blocking handshake.
+            continue;
+        }
+
+        // Publish the correction for the exact received frame without waiting
+        // for another camera capture. Old correction data is never attached to
+        // a different frame.
+        if (monitor_frame && monitor_frame != reported_monitor_frame) {
+            char decision[112];
+            std::snprintf(decision, sizeof(decision), "%s,%lu,%lu,%lu,%s,%.4f,%d,%d",
+                          monitor_device.c_str(), monitor_session, frame_number + 1, monitor_frame,
+                          monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
+            if (!stream.ReportDecision(decision)) {
+                YieldWakeDoa();
+                continue;
+            }
+            reported_monitor_frame = monitor_frame;
+        }
+
+        PerceptionStream::Result result;
+        if (!stream.Take(result)) {
+            if (stream.Due(esp_timer_get_time())) {
+                PerceptionStream::Context context;
+                context.frame = ++frame_number;
+                context.state = loop_state;
+                context.generation = stackchan::stage1::PerceptionGeneration();
+                context.observe_only = loop_mode == ConversationPerceptionMode::ObserveOnly;
+                context.was_searching = stackchan::stage1::IsPersonSearchActive();
+                context.request_gaze = loop_mode == ConversationPerceptionMode::Track &&
+                    loop_state == kDeviceStateListening && !context.was_searching &&
+                    !stackchan::stage1::IsPersonSearchStopping();
+                char monitor_header[112];
+                std::snprintf(monitor_header, sizeof(monitor_header), "%s,%lu,%lu,%lu,%s,%.4f,%d,%d",
+                              monitor_device.c_str(), monitor_session, context.frame, monitor_frame,
+                              monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
+                const auto sent = stream.CaptureAndSend(*camera_, context, monitor_header);
+                ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx",
+                         context.frame, static_cast<int>(context.state),
+                         sent == PerceptionStream::SendResult::Sent ? "ok" :
+                         sent == PerceptionStream::SendResult::CaptureFailed ? context.camera.result : "disconnected",
+                         context.camera.sd_ms, context.camera.lock_ms, context.camera.lease_ms,
+                         context.camera.capture_ms, context.camera.copy_ms, context.send_ms,
+                         static_cast<unsigned long>(context.bytes), context.width, context.height,
+                         static_cast<unsigned long>(context.format));
+                if (sent != PerceptionStream::SendResult::Sent) {
+                    stackchan::stage1::NoteEyeContact(false, 0);
+                    person_missing_frames = 0;
+                    face_pitch.ResetMotion();
+                }
+            }
+            // No result yet is not "no person".
+            YieldWakeDoa();
+            continue;
+        }
+
+        const auto& context = result.context;
+        frame_started_us = context.started_us;
+        const auto state = context.state;
+        const auto mode_at_capture = context.observe_only ? ConversationPerceptionMode::ObserveOnly : ConversationPerceptionMode::Track;
+        const bool was_searching = context.was_searching;
+        const bool request_gaze = context.request_gaze;
+        const uint32_t generation = context.generation;
         const uint32_t captured = static_cast<uint32_t>(frame_started_us / 1000);
+        float center_x = 0.5f, center_y = 0.5f, score = 0.0f, face_height = 0.0f;
+        float body_target_x = 0.5f, body_target_y = 0.5f, body_score = 0.0f;
         bool valid_frame = false;
-        // 前フレームの補正値を次の既存リクエストに乗せ、同じJPEGに対応づける。
-        char monitor_header[112];
-        ++frame_number;
-        std::snprintf(monitor_header, sizeof(monitor_header), "%s,%lu,%lu,%lu,%s,%.4f,%d,%d",
-                      monitor_device.c_str(), monitor_session, frame_number, monitor_frame,
-                      monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
         Gaze gaze = Gaze::Unknown;
-        const auto vision_started = esp_timer_get_time();
-        VisionTiming timing;
-        const bool face_detected = PostVision(monitor_header, request_gaze, center_x, center_y, score, face_height,
-                                             body_target_x, body_target_y, body_score, valid_frame, gaze, timing);
+        const bool face_detected = ParseVision(result.json, request_gaze, center_x, center_y, score, face_height,
+                                              body_target_x, body_target_y, body_score, valid_frame, gaze);
         const bool current_frame = generation == stackchan::stage1::PerceptionGeneration() &&
             stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
-        if (initial_view_pending && (frame_number == 1 || (valid_frame && current_frame && !initial_valid_logged))) {
+        const auto age_ms = static_cast<unsigned long>((esp_timer_get_time() - frame_started_us) / 1000);
+        if (initial_view_pending && !initial_valid_logged) {
             initial_valid_logged = valid_frame && current_frame;
             ESP_LOGI(kTag, "[TRACK_INIT] phase=vision elapsed_ms=%lu valid=%d fresh=%d doa_ready=%d",
-                     static_cast<unsigned long>((esp_timer_get_time() - vision_started) / 1000),
-                     valid_frame, current_frame, doa.Ready());
+                     age_ms, valid_frame, current_frame, doa.Ready());
         }
         const auto state_after = app.GetDeviceState();
         const auto log_frame = [&](const char* decision) {
-            ESP_LOGI(kTag, "[TRACK_FRAME] n=%lu state=%d>%d result=%s io=%s code=%d sd=%lu lock=%lu lease=%lu cap=%lu jpg=%lu http=%lu age=%lu valid=%d face=%d body=%d",
-                     frame_number, static_cast<int>(state), static_cast<int>(state_after), decision,
-                     timing.result, timing.http.status, timing.camera.sd_ms, timing.camera.lock_ms,
-                     timing.camera.lease_ms, timing.camera.capture_ms, timing.camera.jpeg_ms, timing.http_ms,
+            ESP_LOGI(kTag, "[TRACK_FRAME] n=%lu state=%d>%d result=%s io=%s sd=%lu lock=%lu lease=%lu cap=%lu jpg=0 copy=%lu send=%lu age=%lu valid=%d face=%d body=%d",
+                     context.frame, static_cast<int>(state), static_cast<int>(state_after), decision,
+                     valid_frame ? "ok" : "invalid_json", context.camera.sd_ms, context.camera.lock_ms,
+                     context.camera.lease_ms, context.camera.capture_ms, context.camera.copy_ms, context.send_ms,
                      static_cast<unsigned long>((esp_timer_get_time() - frame_started_us) / 1000),
                      valid_frame, face_detected && score >= kMinimumFaceScore, body_score >= kMinimumBodyScore);
         };
@@ -470,7 +522,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             if (valid_frame && current_frame) {
                 const bool face = face_detected && score >= kMinimumFaceScore;
                 const bool body = body_score >= kMinimumBodyScore;
-                monitor_frame = frame_number;
+                monitor_frame = context.frame;
                 monitor_phase = face ? "face" : body ? "body" : "search";
                 monitor_band = 0.0f;
                 monitor_yaw = monitor_pitch = 0;
@@ -478,9 +530,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                     !stop_requested_.load(std::memory_order_acquire))
                     wake_face_smile_shown = display_->ShowWakeFaceSmile();
             }
-            const auto elapsed_ms = (esp_timer_get_time() - frame_started_us) / 1000;
-            if (elapsed_ms < kTrackingIntervalMs)
-                vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs - elapsed_ms));
+            YieldWakeDoa();
             continue;
         }
         const bool generation_matches = generation == stackchan::stage1::PerceptionGeneration();
@@ -490,11 +540,11 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             stackchan::stage1::NoteEyeContact(false, 0);
             person_missing_frames = 0;
             face_pitch.ResetMotion();
-            vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
+            YieldWakeDoa();
             continue;
         }
         log_frame("usable");
-        monitor_frame = frame_number;
+        monitor_frame = context.frame;
         monitor_phase = "search";
         monitor_band = 0.0f;
         monitor_yaw = monitor_pitch = 0;
@@ -522,14 +572,14 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             }
             // No tracking corrections from a frame captured during a sweep.
             // Use a fresh image after the stop is applied by Stage1.
-            vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
+            YieldWakeDoa();
             continue;
         }
         if (was_searching || stackchan::stage1::IsPersonSearchStopping()) {
             set_log_phase("search");
             stackchan::stage1::NoteEyeContact(false, 0);
             face_pitch.Reset();
-            vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
+            YieldWakeDoa();
             continue;
         }
         const bool tracking_face = face_detected && score >= kMinimumFaceScore;
@@ -690,10 +740,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             }
         }
 
-        const int64_t frame_elapsed_ms = (esp_timer_get_time() - frame_started_us) / 1000;
-        if (frame_elapsed_ms < kTrackingIntervalMs)
-            vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs - frame_elapsed_ms));
+        YieldWakeDoa();
     }
+    stream.Close();
     stackchan::stage1::NoteEyeContact(false, 0);
     stackchan::stage1::StopPersonSearch();
     ESP_LOGI(kTag, "[TRACK_STOP] reason=%s frames=%lu", stop_reason, frame_number);
@@ -701,31 +750,14 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     ESP_LOGI(kTag, "Realtime face tracking stopped");
 }
 
-bool StackChanPerception::PostVision(const char* monitor, bool request_gaze, float& center_x, float& center_y, float& score,
-                                    float& face_height, float& body_target_x, float& body_target_y, float& body_score,
-                                    bool& valid_frame, Gaze& gaze, VisionTiming& timing)
+bool StackChanPerception::ParseVision(const std::string& response, bool request_gaze, float& center_x, float& center_y, float& score,
+                                      float& face_height, float& body_target_x, float& body_target_y, float& body_score,
+                                      bool& valid_frame, Gaze& gaze)
 {
     valid_frame = false;
-    uint8_t* jpeg    = nullptr;
-    size_t jpeg_size = 0;
-    if (!camera_->CaptureJpeg(&jpeg, &jpeg_size, 55, &timing.camera) || !jpeg || jpeg_size == 0) {
-        timing.result = timing.camera.result;
-        return false;
-    }
-    std::string response;
-    const auto http_started = esp_timer_get_time();
-    const bool posted =
-        Post(Endpoint("/v1/vision/detect"), "image/jpeg", jpeg, jpeg_size, kVisionTimeoutMs, kVisionResponseLimit,
-             {{"X-StackChan-Monitor", monitor}, {"X-StackChan-Gaze", request_gaze ? "1" : "0"}}, response, &timing.http);
-    timing.http_ms = static_cast<unsigned long>((esp_timer_get_time() - http_started) / 1000);
-    heap_caps_free(jpeg);
-    timing.result = timing.http.result;
-    if (!posted) return false;
-
     cJSON* root      = cJSON_ParseWithLength(response.data(), response.size());
     cJSON* faces     = root ? cJSON_GetObjectItemCaseSensitive(root, "faces") : nullptr;
     valid_frame = cJSON_IsArray(faces) || (root && cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(root, "bodies")));
-    if (!valid_frame) timing.result = "invalid_json";
     cJSON* best      = nullptr;
     float best_score = -1.0f;
     if (cJSON_IsArray(faces)) {

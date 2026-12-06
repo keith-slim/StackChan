@@ -3,6 +3,7 @@
 #include "hal_bridge.h"
 #include <stackchan/events/core/controller_events.h>
 #include <esp_timer.h>
+#include <cstring>
 
 namespace {
 using namespace stackchan::events;
@@ -39,15 +40,9 @@ bool StackChanCamera::StreamCaptures()
     return CaptureFrame(false, 0);
 }
 
-bool StackChanCamera::CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing)
+bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing)
 {
     if (timing) *timing = {};
-    if (!jpeg || !jpeg_size) {
-        if (timing) timing->result = "arguments";
-        return false;
-    }
-    *jpeg      = nullptr;
-    *jpeg_size = 0;
     auto stage_started = esp_timer_get_time();
     // Only collect timestamps while locked; the caller logs after release.
     const auto lap = [&] {
@@ -74,10 +69,43 @@ bool StackChanCamera::CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t qua
         if (timing) timing->result = "capture";
         return false;
     }
-    const bool encoded = image_to_jpeg(frame_.data, frame_.len, frame_.width, frame_.height, frame_.format, quality, jpeg, jpeg_size);
+    const bool ok = process();
     if (timing) {
-        timing->jpeg_ms = lap();
-        timing->result = encoded && *jpeg && *jpeg_size ? "ok" : "jpeg";
+        const auto elapsed = lap();
+        if (std::strcmp(failure, "jpeg") == 0) timing->jpeg_ms = elapsed;
+        else timing->copy_ms = elapsed;
+        timing->result = ok ? "ok" : failure;
     }
+    return ok;
+}
+
+bool StackChanCamera::CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing)
+{
+    if (!jpeg || !jpeg_size) {
+        if (timing) { *timing = {}; timing->result = "arguments"; }
+        return false;
+    }
+    *jpeg = nullptr;
+    *jpeg_size = 0;
+    const bool encoded = CaptureForPerception([&] {
+        return image_to_jpeg(frame_.data, frame_.len, frame_.width, frame_.height, frame_.format, quality, jpeg, jpeg_size);
+    }, "jpeg", timing);
+    if (timing && encoded && (!*jpeg || !*jpeg_size)) timing->result = "jpeg";
     return encoded;
+}
+
+bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing)
+{
+    raw = RawFrame{};
+    return CaptureForPerception([&] {
+        if (!frame_.data || !frame_.len || frame_.len > 1024 * 1024) return false;
+        raw.data.reset(static_cast<uint8_t*>(heap_caps_malloc(frame_.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+        if (!raw.data) return false;
+        std::memcpy(raw.data.get(), frame_.data, frame_.len);
+        raw.size = frame_.len;
+        raw.width = frame_.width;
+        raw.height = frame_.height;
+        raw.format = static_cast<uint32_t>(frame_.format);
+        return true;
+    }, "raw_copy", timing);
 }
