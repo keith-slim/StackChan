@@ -15,7 +15,11 @@ public:
     bool StreamCaptures();
     // Silent capture for the local perception worker. JPEG output is allocated
     // in PSRAM and must be released with heap_caps_free().
-    bool CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality);
+    struct CaptureTiming {
+        unsigned long sd_ms = 0, lock_ms = 0, lease_ms = 0, capture_ms = 0, jpeg_ms = 0;
+        const char* result = "not_started";
+    };
+    bool CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing = nullptr);
 
     auto TryLockFrame()
     {

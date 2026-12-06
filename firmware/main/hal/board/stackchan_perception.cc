@@ -53,15 +53,24 @@ std::string Endpoint(const char* path)
     return endpoint;
 }
 
+struct HttpTrace {
+    const char* result = "not_started";
+    int status = -1;
+};
+
 bool Post(const std::string& endpoint, const char* content_type, const void* body, size_t body_size, int timeout_ms,
           size_t response_limit, const std::initializer_list<std::pair<const char*, const char*>>& headers,
-          std::string& response)
+          std::string& response, HttpTrace* trace = nullptr)
 {
+    const auto finish = [trace](const char* result, bool ok = false) {
+        if (trace) trace->result = result;
+        return ok;
+    };
     response.clear();
     auto network = Board::GetInstance().GetNetwork();
-    if (!network || body == nullptr || body_size == 0) return false;
+    if (!network || body == nullptr || body_size == 0) return finish("network_body");
     auto http = network->CreateHttp(3);
-    if (!http) return false;
+    if (!http) return finish("http_alloc");
 
     http->SetTimeout(timeout_ms);
     http->SetHeader("Content-Type", content_type);
@@ -73,18 +82,19 @@ bool Post(const std::string& endpoint, const char* content_type, const void* bod
     if (auto opened = http->Open("POST", endpoint); !opened) {
         ESP_LOGW(kTag, "POST open failed: %s", endpoint.c_str());
         http->Close();
-        return false;
+        return finish("http_open");
     }
     const auto status = http->GetStatusCode();
+    if (trace) trace->status = status ? *status : -1;
     if (!status || *status != 200) {
         ESP_LOGW(kTag, "POST failed: endpoint=%s status=%d", endpoint.c_str(), status ? *status : -1);
         http->Close();
-        return false;
+        return finish("http_status");
     }
     const size_t declared = http->GetBodyLength();
     if (declared > response_limit) {
         http->Close();
-        return false;
+        return finish("http_size");
     }
     char chunk[1024];
     while (true) {
@@ -95,13 +105,14 @@ bool Post(const std::string& endpoint, const char* content_type, const void* bod
         if (!read || *read < 0 || static_cast<size_t>(*read) > std::min(room, capacity)) {
             http->Close();
             response.clear();
-            return false;
+            return finish("http_read");
         }
         if (*read == 0) break;
         response.append(chunk, static_cast<size_t>(*read));
     }
     http->Close();
-    return !response.empty() && (!declared || response.size() == declared);
+    const bool complete = !response.empty() && (!declared || response.size() == declared);
+    return finish(complete ? "ok" : "http_length", complete);
 }
 
 bool JsonNumber(const cJSON* item, double min, double max, float& value)
@@ -168,6 +179,13 @@ bool LaunchWakeDoa(stackchan::stage1::WakeDoaJob* job)
     return false;
 }
 }  // namespace
+
+struct StackChanPerception::VisionTiming {
+    StackChanCamera::CaptureTiming camera;
+    HttpTrace http;
+    unsigned long http_ms = 0;
+    const char* result = "not_started";
+};
 
 std::string StackChanPerception::MonitorUrl()
 {
@@ -341,6 +359,13 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         face_missing_frames = 0;
         person_missing_frames = 0;
     };
+    const char* wait_reason = "";
+    const char* stop_reason = "conversation_end";
+    const auto log_wait = [&](const char* reason, DeviceState state) {
+        if (std::strcmp(wait_reason, reason) == 0) return;
+        wait_reason = reason;
+        ESP_LOGI(kTag, "[TRACK_WAIT] reason=%s state=%d", reason, static_cast<int>(state));
+    };
     ESP_LOGI(kTag, "Realtime face tracking started");
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const int64_t frame_started_us = esp_timer_get_time();
@@ -352,11 +377,14 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         conversation_seen = conversation_seen || conversation_active;
         const int64_t tracking_elapsed_ms = (frame_started_us - tracking_started_us) / 1000;
         if (!wake_handoff && ((conversation_seen && state == kDeviceStateIdle) ||
-            (!conversation_seen && tracking_elapsed_ms >= kTrackingStartGraceMs)))
+            (!conversation_seen && tracking_elapsed_ms >= kTrackingStartGraceMs))) {
+            stop_reason = conversation_seen ? "idle" : "start_timeout";
             break;
+        }
 
         // 独り言から会話へつなぐ際の一時的な待機で追従を終了させない。
         if (wake_handoff && state == kDeviceStateIdle) {
+            log_wait("wake_handoff", state);
             vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
             continue;
         }
@@ -365,12 +393,16 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         // A speech gesture reserves the neck, never the camera or monitor.
         const auto mode_at_capture = perception_mode(state);
         if (mode_at_capture == ConversationPerceptionMode::Blocked) {
+            log_wait(stackchan::low_battery::Active() ? "low_battery" :
+                     app.IsStandaloneSpeechActive() ? "standalone" : "state", state);
             set_log_phase("paused");
             reset_tracking_filter();
             vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
             continue;
         }
 
+        if (*wait_reason) log_wait("resumed", state);
+        wait_reason = "";
         // Start the one-shot DOA request before the first JPEG/vision request.
         // The existing worker owns image decisions and all servo requests.
         if (initial_view_pending) doa.Start(LaunchWakeDoa);
@@ -397,8 +429,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                       monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
         Gaze gaze = Gaze::Unknown;
         const auto vision_started = esp_timer_get_time();
+        VisionTiming timing;
         const bool face_detected = PostVision(monitor_header, request_gaze, center_x, center_y, score, face_height,
-                                             body_target_x, body_target_y, body_score, valid_frame, gaze);
+                                             body_target_x, body_target_y, body_score, valid_frame, gaze, timing);
         const bool current_frame = generation == stackchan::stage1::PerceptionGeneration() &&
             stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
         if (initial_view_pending && (frame_number == 1 || (valid_frame && current_frame && !initial_valid_logged))) {
@@ -407,9 +440,23 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                      static_cast<unsigned long>((esp_timer_get_time() - vision_started) / 1000),
                      valid_frame, current_frame, doa.Ready());
         }
-        if (stop_requested_.load(std::memory_order_acquire)) break;
-        const auto mode_after_capture = perception_mode(app.GetDeviceState());
+        const auto state_after = app.GetDeviceState();
+        const auto log_frame = [&](const char* decision) {
+            ESP_LOGI(kTag, "[TRACK_FRAME] n=%lu state=%d>%d result=%s io=%s code=%d sd=%lu lock=%lu lease=%lu cap=%lu jpg=%lu http=%lu age=%lu valid=%d face=%d body=%d",
+                     frame_number, static_cast<int>(state), static_cast<int>(state_after), decision,
+                     timing.result, timing.http.status, timing.camera.sd_ms, timing.camera.lock_ms,
+                     timing.camera.lease_ms, timing.camera.capture_ms, timing.camera.jpeg_ms, timing.http_ms,
+                     static_cast<unsigned long>((esp_timer_get_time() - frame_started_us) / 1000),
+                     valid_frame, face_detected && score >= kMinimumFaceScore, body_score >= kMinimumBodyScore);
+        };
+        if (stop_requested_.load(std::memory_order_acquire)) {
+            log_frame("stop");
+            break;
+        }
+        const auto mode_after_capture = perception_mode(state_after);
         if (mode_after_capture == ConversationPerceptionMode::Blocked) {
+            log_frame(stackchan::low_battery::Active() ? "low_battery" :
+                      app.IsStandaloneSpeechActive() ? "standalone" : "state");
             reset_tracking_filter();
             continue;
         }
@@ -417,6 +464,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         // from a frame captured while a gesture owned the servos.
         if (mode_at_capture == ConversationPerceptionMode::ObserveOnly ||
             mode_after_capture == ConversationPerceptionMode::ObserveOnly) {
+            log_frame("neck_busy");
             set_log_phase("paused");
             reset_tracking_filter();
             if (valid_frame && current_frame) {
@@ -435,14 +483,17 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs - elapsed_ms));
             continue;
         }
-        if (generation != stackchan::stage1::PerceptionGeneration() ||
-            !stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured) || !valid_frame) {
+        const bool generation_matches = generation == stackchan::stage1::PerceptionGeneration();
+        const bool age_valid = stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
+        if (!generation_matches || !age_valid || !valid_frame) {
+            log_frame(!valid_frame ? "invalid" : !generation_matches ? "generation" : "stale");
             stackchan::stage1::NoteEyeContact(false, 0);
             person_missing_frames = 0;
             face_pitch.ResetMotion();
             vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
             continue;
         }
+        log_frame("usable");
         monitor_frame = frame_number;
         monitor_phase = "search";
         monitor_band = 0.0f;
@@ -645,28 +696,36 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     }
     stackchan::stage1::NoteEyeContact(false, 0);
     stackchan::stage1::StopPersonSearch();
+    ESP_LOGI(kTag, "[TRACK_STOP] reason=%s frames=%lu", stop_reason, frame_number);
     set_log_phase("stopped");
     ESP_LOGI(kTag, "Realtime face tracking stopped");
 }
 
 bool StackChanPerception::PostVision(const char* monitor, bool request_gaze, float& center_x, float& center_y, float& score,
                                     float& face_height, float& body_target_x, float& body_target_y, float& body_score,
-                                    bool& valid_frame, Gaze& gaze)
+                                    bool& valid_frame, Gaze& gaze, VisionTiming& timing)
 {
     valid_frame = false;
     uint8_t* jpeg    = nullptr;
     size_t jpeg_size = 0;
-    if (!camera_->CaptureJpeg(&jpeg, &jpeg_size, 55) || !jpeg || jpeg_size == 0) return false;
+    if (!camera_->CaptureJpeg(&jpeg, &jpeg_size, 55, &timing.camera) || !jpeg || jpeg_size == 0) {
+        timing.result = timing.camera.result;
+        return false;
+    }
     std::string response;
+    const auto http_started = esp_timer_get_time();
     const bool posted =
         Post(Endpoint("/v1/vision/detect"), "image/jpeg", jpeg, jpeg_size, kVisionTimeoutMs, kVisionResponseLimit,
-             {{"X-StackChan-Monitor", monitor}, {"X-StackChan-Gaze", request_gaze ? "1" : "0"}}, response);
+             {{"X-StackChan-Monitor", monitor}, {"X-StackChan-Gaze", request_gaze ? "1" : "0"}}, response, &timing.http);
+    timing.http_ms = static_cast<unsigned long>((esp_timer_get_time() - http_started) / 1000);
     heap_caps_free(jpeg);
+    timing.result = timing.http.result;
     if (!posted) return false;
 
     cJSON* root      = cJSON_ParseWithLength(response.data(), response.size());
     cJSON* faces     = root ? cJSON_GetObjectItemCaseSensitive(root, "faces") : nullptr;
     valid_frame = cJSON_IsArray(faces) || (root && cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(root, "bodies")));
+    if (!valid_frame) timing.result = "invalid_json";
     cJSON* best      = nullptr;
     float best_score = -1.0f;
     if (cJSON_IsArray(faces)) {

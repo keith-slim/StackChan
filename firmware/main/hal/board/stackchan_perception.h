@@ -24,6 +24,7 @@ public:
 
 private:
     enum class Gaze { Unknown, Contact, Away };
+    struct VisionTiming;
 
     static constexpr size_t kSampleRate     = 16000;
     static constexpr size_t kRingFrames     = kSampleRate * 2;
@@ -33,7 +34,7 @@ private:
     void RunWorker(uint64_t snapshot_end);
     bool PostVision(const char* monitor, bool request_gaze, float& center_x, float& center_y, float& score,
                     float& face_height, float& body_target_x, float& body_target_y, float& body_score,
-                    bool& valid_frame, Gaze& gaze);
+                    bool& valid_frame, Gaze& gaze, VisionTiming& timing);
 
     StackChanCamera* camera_ = nullptr;
     StackChanAvatarDisplay* display_ = nullptr;
