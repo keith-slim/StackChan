@@ -25,7 +25,11 @@ int main() {
     assert(manager.Complete(nap,102) && app.cancel_requests==1);
     assert(manager.Status(Id(EventType::Nap))==stackchan::events::State::Stopping);
     assert(!manager.ResourcesAvailable(SpeechEventBase::kResources));
+    SpeechEventResult outcome = SpeechEventResult::Completed;
+    assert(controller.FinishSleep(cfg,102,&outcome)==voice::Kind::None && outcome==SpeechEventResult::Pending);
     app.Finish(SpeechEventResult::Canceled);
+    assert(controller.FinishSleep(cfg,103,&outcome)==voice::Kind::SleepTalk && outcome==SpeechEventResult::Canceled);
+    assert(controller.FinishSleep(cfg,103,&outcome)==voice::Kind::None && outcome==SpeechEventResult::Pending);
     manager.Service(103); manager.Service(104);
     assert(manager.LastResult(nap)==Result::Completed);
     controller.LeaveNap();
@@ -75,4 +79,10 @@ int main() {
     assert(app.Activity().type==Id(EventType::VoiceTest));
     app.Finish(SpeechEventResult::Completed); manager.Service(800001);
     assert(manager.ResourcesAvailable(SpeechEventBase::kResources));
+    quiet=false;
+    controller.EnterNap(cfg,800002);
+    assert(controller.RequestSleep(voice::Kind::SleepTalk,cfg,cfg.sleep_talk_prompt,800003));
+    app.Finish(SpeechEventResult::Completed);
+    assert(controller.FinishSleep(cfg,800004,&outcome)==voice::Kind::SleepTalk && outcome==SpeechEventResult::Completed);
+    manager.Service(800004);
 }

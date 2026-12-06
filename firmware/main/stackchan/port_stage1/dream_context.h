@@ -10,9 +10,13 @@ inline constexpr unsigned COUNT=10;
 namespace detail {
 inline constexpr unsigned ACTIVE=0x100, VISIBLE=0x200, TALK_LOCK=0x400, SUPPRESSED=0x800;
 inline std::atomic<unsigned> state{static_cast<unsigned>(Motif::None)};
+inline std::atomic<Motif> completed_talk_motif{Motif::None};
 }
 // 昼寝の開始時にだけ有効にし、前の昼寝や状態表示の雲を混ぜない。
-inline void Begin() { detail::state.store(detail::ACTIVE|static_cast<unsigned>(Motif::None)); }
+inline void Begin() {
+    detail::completed_talk_motif.store(Motif::None);
+    detail::state.store(detail::ACTIVE|static_cast<unsigned>(Motif::None));
+}
 inline void Observe(unsigned motif)
 {
     if(motif>=COUNT)return;
@@ -59,12 +63,18 @@ inline Motif TalkMotif()
         ?static_cast<Motif>(value&0xff):Motif::None;
 }
 // 吹き出しと同時に夢を消し、同じ表示周期の途中で即座に再表示しない。
-inline void EndTalk()
+// Successful playback alone can make the frozen dream eligible for a remark.
+inline Motif CompletedTalkMotif() { return detail::completed_talk_motif.load(); }
+inline void EndTalk(bool playback_completed = false)
 {
     auto previous=detail::state.load();
     while((previous&detail::ACTIVE)&&(previous&detail::TALK_LOCK)){
         const auto next=(previous&~(detail::TALK_LOCK|detail::VISIBLE))|detail::SUPPRESSED;
-        if(detail::state.compare_exchange_weak(previous,next))break;
+        if(detail::state.compare_exchange_weak(previous,next)){
+            if(playback_completed && (previous&detail::VISIBLE) && (previous&0xff)<COUNT)
+                detail::completed_talk_motif.store(static_cast<Motif>(previous&0xff));
+            break;
+        }
     }
 }
 inline bool Suppressed(){return (detail::state.load()&detail::SUPPRESSED)!=0;}
@@ -77,6 +87,7 @@ inline void ClearSuppression()
 // 起床時は最後の絵柄を一度だけ引き取り、以降の読取りからは除外する。
 inline Motif End()
 {
+    detail::completed_talk_motif.store(Motif::None);
     const auto value=detail::state.exchange(static_cast<unsigned>(Motif::None));
     return (value&detail::ACTIVE)&&(value&0xff)<COUNT?static_cast<Motif>(value&0xff):Motif::None;
 }

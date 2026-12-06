@@ -163,3 +163,8 @@ target_include_directories(wake_doa_job_test PRIVATE ../main)
 target_compile_features(wake_doa_job_test PRIVATE cxx_std_17)
 target_link_libraries(wake_doa_job_test PRIVATE Threads::Threads)
 add_test(NAME wake_doa_job_test COMMAND $<TARGET_FILE:wake_doa_job_test>)
+
+add_executable(dream_context_test dream_context_test.cpp)
+target_include_directories(dream_context_test PRIVATE ../main)
+target_compile_features(dream_context_test PRIVATE cxx_std_17)
+add_test(NAME dream_context_test COMMAND $<TARGET_FILE:dream_context_test>)

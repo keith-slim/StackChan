@@ -225,9 +225,12 @@ void SpeechController::ResumeNap(const Settings& config, uint32_t now) {
         EnterNap(config, now);
 }
 bool SpeechController::SleepActive() { return active_sleep != Kind::None; }
-Kind SpeechController::FinishSleep(const Settings& config, uint32_t now) {
-    if (active_sleep == Kind::None || SpeechResult(active_sleep_receipt) == SpeechEventResult::Pending)
-        return Kind::None;
+Kind SpeechController::FinishSleep(const Settings& config, uint32_t now, SpeechEventResult* outcome) {
+    if (outcome) *outcome = SpeechEventResult::Pending;
+    if (active_sleep == Kind::None) return Kind::None;
+    const auto result = SpeechResult(active_sleep_receipt);
+    if (result == SpeechEventResult::Pending) return Kind::None;
+    if (outcome) *outcome = result;
     const Kind completed = active_sleep;
     Rearm(config, completed, now);
     active_sleep = Kind::None;

@@ -86,6 +86,13 @@ void CancelDreamRemark(const char* reason = "interrupted") {
     dream_remark_motif = avatar_dream::Motif::None;
     dream_remark_cancel_requested.store(false);
 }
+// Capture the result of the exact accepted sleep event before releasing its
+// dream lock, including a completed receipt just before the timer wake.
+void FinishNapSpeech(const voice::Settings& config, uint32_t now) {
+    SpeechEventResult result = SpeechEventResult::Pending;
+    if (voice::FinishSleep(config, now, &result) == voice::Kind::SleepTalk)
+        avatar_dream::EndTalk(result == SpeechEventResult::Completed);
+}
 // The scene chooses the utterance and dream context; voice_client owns
 // queueing, audio lifecycle, completion/retry timing, and error rearming.
 void VoiceTick(Phase old_phase, const State& state, uint32_t now, events::Token scene) {
@@ -128,8 +135,7 @@ void VoiceTick(Phase old_phase, const State& state, uint32_t now, events::Token 
 
     // During a nap, completion or send failure rearms the same voice kind.
     voice::ResumeNap(*config, now);
-    if (voice::FinishSleep(*config, now) == voice::Kind::SleepTalk)
-        avatar_dream::EndTalk();
+    FinishNapSpeech(*config, now);
     if (voice::IsBusy()) {
         voice::DiscardDueSleep(*config, now);
         return;
@@ -144,6 +150,10 @@ void VoiceTick(Phase old_phase, const State& state, uint32_t now, events::Token 
             const size_t used = std::strlen(prompt);
             std::snprintf(prompt + used, sizeof(prompt) - used,
                           "\n見ている夢は「%s」です。この夢に合った寝言にしてください。", name);
+        } else {
+            const size_t used = std::strlen(prompt);
+            std::snprintf(prompt + used, sizeof(prompt) - used,
+                          "\n特定の夢や以前の夢の内容に関連づけず");
         }
         if (voice::RequestSleep(voice::Kind::SleepTalk, *config, prompt, now, scene)) {
             ESP_LOGI(LOG_TAG, "[SPEECH] kind=sleep_talk phase=requested dream=%s",
@@ -1741,7 +1751,9 @@ void Update(StackChan& sc) {
     }
     const Phase old_phase = r.phase;
     const Kind old_kind = r.kind;
-    const auto previous_dream = avatar_dream::Last();
+    if (old_phase == Phase::NapSleep && state.phase != Phase::NapSleep && !quiet_mode::Active())
+        if (const auto* config = voice::Current()) FinishNapSpeech(*config, now);
+    const auto previous_dream = avatar_dream::CompletedTalkMotif();
     if (!BeginManagedScene(sc, state, now)) {
         scene_lease.Defer(state);
         if (state.phase == Phase::NapWake || state.phase == Phase::NightWake || state.phase == Phase::MorningWake)
@@ -1770,8 +1782,8 @@ void Update(StackChan& sc) {
                  static_cast<int>(old_phase), static_cast<int>(old_kind),
                  static_cast<int>(state.phase), static_cast<int>(state.kind), standby);
     }
-    // Snapshot the last *displayed* motif before Begin() discards the old
-    // dream scene. Never link a non-timer wake or an unshown motif.
+    // Use only a dream tied to successful sleep-talk playback in this nap.
+    // Never link a non-timer wake or a dream without completed sleep talk.
     if (old_phase == Phase::NapSleep && state.phase == Phase::NapWake &&
         state.wake_reason == WakeReason::Timer) {
         CancelDreamRemark();
