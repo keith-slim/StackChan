@@ -197,7 +197,17 @@ void Report(Storage& s, int64_t end_us) {
             if(s.bins[i].enomem>s.bins[selected[worst]].enomem) selected[worst]=i;
         }
     }
-    std::sort(selected,selected+count);
+    // At most 12 entries. Avoid libstdc++'s 16-element insertion-sort
+    // threshold triggering -Warray-bounds on this small fixed array.
+    for(unsigned j=1;j<count && j<12;++j) {
+        const unsigned value=selected[j];
+        unsigned k=j;
+        while(k>0 && selected[k-1]>value) {
+            selected[k]=selected[k-1];
+            --k;
+        }
+        selected[k]=value;
+    }
     for(unsigned j=0;j<count;++j) {
         const unsigned i=selected[j];
         const auto& b=s.bins[i];
