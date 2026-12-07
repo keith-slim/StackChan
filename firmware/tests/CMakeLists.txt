@@ -183,3 +183,8 @@ add_executable(perception_capture_policy_test perception_capture_policy_test.cpp
 target_include_directories(perception_capture_policy_test PRIVATE ../main)
 target_compile_features(perception_capture_policy_test PRIVATE cxx_std_17)
 add_test(NAME perception_capture_policy_test COMMAND perception_capture_policy_test)
+
+add_executable(rtp_pacer_test rtp_pacer_test.cpp)
+target_include_directories(rtp_pacer_test PRIVATE ../main)
+target_compile_features(rtp_pacer_test PRIVATE cxx_std_17)
+add_test(NAME rtp_pacer_test COMMAND rtp_pacer_test)

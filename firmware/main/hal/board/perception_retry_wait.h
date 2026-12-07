@@ -33,13 +33,14 @@ public:
         if (ready_) vSemaphoreDelete(ready_);
     }
 
-    void WaitUntil(int64_t deadline_us) {
+    void WaitUntil(int64_t deadline_us, int64_t requested_us = kRetryUs) {
+        if (requested_us <= 0) return;
         if (esp_timer_get_time() >= deadline_us) return;
         if (!disabled_ && !timer_) Init();
         const auto remaining_us = deadline_us - esp_timer_get_time();
         if (remaining_us <= 0) return;
         if (!disabled_) {
-            const auto delay_us = std::min<int64_t>(kRetryUs, remaining_us);
+            const auto delay_us = std::min(requested_us, remaining_us);
             const auto started = esp_timer_start_once(timer_, static_cast<uint64_t>(delay_us));
             if (started == ESP_OK) {
                 // The semaphore wakes the worker independently of the RTOS tick.

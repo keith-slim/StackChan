@@ -2,6 +2,7 @@
 #include "stackchan_camera.h"
 #include "perception_diagnostics.h"
 #include "perception_retry_wait.h"
+#include "rtp_pacer.h"
 #include <device_state.h>
 #include <stackchan/config/perception_rate.h>
 #include <array>
@@ -38,6 +39,7 @@ public:
     bool ReportDecision(const char* monitor);
 private:
     void Fail();
+    void ReportPace(bool final);
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
     std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
     int fd_ = -1;
@@ -47,4 +49,11 @@ private:
     int64_t last_capture_us_ = -1, next_connect_us_ = 0;
     Context previous_capture_{};
     stackchan::perception::RetryWait retry_wait_;
+    stackchan::perception::RtpPacer pacer_;
+    struct PaceWindow {
+        int64_t started_us = -1;
+        uint32_t frames = 0, sent = 0, pressure = 0, waits = 0;
+        uint32_t wait_us = 0, retry_us = 0;
+        int64_t min_gap_us = 0, max_gap_us = 0;
+    } pace_;
 };
