@@ -58,5 +58,6 @@ public:
         return frame_.format;
     }
 private:
-    bool CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing);
+    bool CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
+                              bool preserve_frame = false);
 };

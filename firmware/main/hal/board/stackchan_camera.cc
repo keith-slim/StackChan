@@ -40,7 +40,8 @@ bool StackChanCamera::StreamCaptures()
     return CaptureFrame(false, 0);
 }
 
-bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing)
+bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
+                                           bool preserve_frame)
 {
     if (timing) *timing = {};
     auto stage_started = esp_timer_get_time();
@@ -63,6 +64,32 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
         if (timing) timing->result = "camera_lease";
         return false;
     }
+    // RAW tracking takes ownership of its captured buffer. Preserve the
+    // previous camera frame for ordinary Capture/Explain and LAN users.
+    // This guard is destroyed before the camera/storage locks are released,
+    // including on a failed capture that allocated a partial frame.
+    struct FrameRestore {
+        FrameBuffer& current;
+        const bool enabled;
+        FrameBuffer saved;
+        FrameRestore(FrameBuffer& frame, bool preserve)
+            : current(frame), enabled(preserve), saved(preserve ? frame : FrameBuffer{})
+        {
+            if (enabled) {
+                current.data = nullptr;
+                current.len = 0;
+                current.format = 0;
+                // Keep width/height: CaptureFrame uses the configured size.
+            }
+        }
+        ~FrameRestore()
+        {
+            if (enabled) {
+                if (current.data) heap_caps_free(current.data);
+                current = saved;
+            }
+        }
+    } restore(frame_, preserve_frame);
     const bool captured = CaptureFrame(false, 1);
     if (timing) timing->capture_ms = lap();
     if (!captured) {
@@ -99,13 +126,14 @@ bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing)
     raw = RawFrame{};
     return CaptureForPerception([&] {
         if (!frame_.data || !frame_.len || frame_.len > 1024 * 1024) return false;
-        raw.data.reset(static_cast<uint8_t*>(heap_caps_malloc(frame_.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
-        if (!raw.data) return false;
-        std::memcpy(raw.data.get(), frame_.data, frame_.len);
         raw.size = frame_.len;
         raw.width = frame_.width;
         raw.height = frame_.height;
         raw.format = static_cast<uint32_t>(frame_.format);
+        // Transfer the PSRAM allocation made by CaptureFrame, not its pixels.
+        // FrameRestore will restore the preceding camera frame after this.
+        raw.data.reset(frame_.data);
+        frame_.data = nullptr;
         return true;
-    }, "raw_copy", timing);
+    }, "raw_transfer", timing, true);
 }
