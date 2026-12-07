@@ -18,7 +18,7 @@
         "url": "https://github.com/keith-slim/xiaozhi-esp32.git",
         "path": "xiaozhi-esp32",
         "branch": "tts-sync",
-        "commit": "cf637ad924f184ad6582da454718e8d322e18624"
+        "commit": "5daa709e846f93a40f87ad281cfa2528c010108a"
     },
     {
         "url": "https://github.com/bblanchon/ArduinoJson.git",

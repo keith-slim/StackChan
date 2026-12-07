@@ -1,4 +1,6 @@
 #include "perception_stream.h"
+#include "perception_contention.h"
+#include "audio/contention_trace.h"
 #include "rtp_raw_packetizer.h"
 #include <cJSON.h>
 #include <esp_log.h>
@@ -148,7 +150,12 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
                 }
                 const auto n=send(fd_,packet,size,MSG_DONTWAIT);
                 const int send_error=n<0?errno:EIO;
-                diag.Api(static_cast<uint32_t>(esp_timer_get_time()-before));
+                const auto finished=esp_timer_get_time();
+                diag.Api(static_cast<uint32_t>(finished-before));
+                const bool enqueued=n==static_cast<ssize_t>(size);
+                stackchan::contention::Record(stackchan::contention::Kind::Rtp,
+                    before,finished,enqueued?size:0,enqueued?0:send_error,static_cast<int>(context.state));
+                if(!enqueued && send_error==ENOMEM) stackchan::contention::SampleEnomem(finished);
                 if(n==static_cast<ssize_t>(size)) { ++packets; return true; }
                 error=send_error;
                 if(!LocalPressure(error)) { diag.stop="send_error"; return false; }
@@ -156,7 +163,10 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
                 ++diag.pressure;
                 const auto wait_started=esp_timer_get_time();
                 retry_wait_.WaitUntil(retry_deadline_us);
-                diag.wait_us+=static_cast<uint32_t>(esp_timer_get_time()-wait_started);
+                const auto wait_finished=esp_timer_get_time();
+                diag.wait_us+=static_cast<uint32_t>(wait_finished-wait_started);
+                stackchan::contention::Record(stackchan::contention::Kind::Wait,
+                    wait_started,wait_finished,0,0,static_cast<int>(context.state));
             }
             if(!error) error=ETIMEDOUT;
             return false;
