@@ -24,6 +24,7 @@ void Reset();
 void SceneChanged(Phase phase, uint32_t now);
 void QueueScene(Kind kind, events::Token parent = {});
 Activity CurrentActivity();
+events::Result SceneSpeechResult();
 void TickScene(const Settings& config, Phase phase, uint32_t now);
 void SelectFollowup(uint32_t now);
 void CancelFollowup(const char* reason = "interrupted");

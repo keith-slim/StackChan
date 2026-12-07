@@ -15,6 +15,7 @@ public:
     void SceneChanged(Phase phase, uint32_t now);
     void QueueScene(Kind kind, events::Token parent = {});
     Activity CurrentActivity();
+    events::Result SceneSpeechResult() const;
     void TickScene(const Settings& config, Phase phase, uint32_t now);
     void SelectFollowup(uint32_t now);
     void CancelFollowup(const char* reason = "interrupted");
@@ -51,6 +52,8 @@ private:
     void Rearm(const Settings& config, Kind kind, uint32_t now);
     Kind pending_scene = Kind::None;
     events::Token pending_scene_parent;
+    events::Token scene_greeting_token;
+    events::Result scene_admission_result = events::Result::Completed;
     Kind active_sleep = Kind::None;
     SpeechEventReceipt active_sleep_receipt;
     EventFollowup followup;

@@ -125,7 +125,17 @@ bool SpeechController::Request(const Settings& config, const char* kind, const c
     return RequestTracked(config, kind, text, manual, nullptr);
 }
 Activity SpeechController::CurrentActivity() {
-    return {IsBusy(), pending_scene != Kind::None, followup.Active()};
+    // PCM/transport ownership may already be released on Application's task,
+    // but the UI lifecycle has not necessarily observed the terminal receipt.
+    const bool retiring_speech = lifecycle_ &&
+        (lifecycle_->Status(events::Id(events::EventType::Greeting)) != events::State::Idle ||
+         lifecycle_->Status(events::Id(events::EventType::DreamRemark)) != events::State::Idle);
+    return {IsBusy() || retiring_speech, pending_scene != Kind::None, followup.Active()};
+}
+events::Result SpeechController::SceneSpeechResult() const {
+    if (pending_scene != Kind::None) return events::Result::Running;
+    if (scene_greeting_token && lifecycle_) return lifecycle_->LastResult(scene_greeting_token);
+    return scene_admission_result;
 }
 void SpeechController::SelectFollowup(uint32_t now) { followup.Select(now); }
 bool SpeechController::FollowupActive() { return followup.Active(); }
@@ -154,6 +164,8 @@ void SpeechController::Reset() {
     active_sleep_receipt.reset();
     pending_scene = active_sleep = Kind::None;
     pending_scene_parent = {};
+    scene_greeting_token = {};
+    scene_admission_result = events::Result::Completed;
     scene_phase = Phase::Boot;
     scene_since = 0;
     next_snore_at.Clear(); next_talk_at.Clear();
@@ -164,6 +176,8 @@ void SpeechController::Reset() {
 void SpeechController::SceneChanged(Phase phase, uint32_t now) {
     pending_scene = Kind::None;
     pending_scene_parent = {};
+    scene_greeting_token = {};
+    scene_admission_result = events::Result::Completed;
     scene_phase = phase;
     scene_since = now;
 }
@@ -185,7 +199,8 @@ void SpeechController::TickScene(const Settings& config, Phase phase, uint32_t n
         return;
     }
     if (phrase && !IsBusy() && RequestManaged(greeting_, config, Tag(pending_scene), phrase, false, now,
-                                               linked ? &receipt : nullptr, false, pending_scene_parent, linked ? &parent_token : nullptr, dependency)) {
+                                               linked ? &receipt : nullptr, false, pending_scene_parent, &parent_token, dependency)) {
+        scene_greeting_token = parent_token;
         if (linked) followup.Attach(std::move(receipt), parent_token);
         pending_scene = Kind::None;
         pending_scene_parent = {};
@@ -193,6 +208,7 @@ void SpeechController::TickScene(const Settings& config, Phase phase, uint32_t n
     }
     if (static_cast<uint32_t>(now - scene_since) > EventFollowup::kParentAdmissionMs) {
         ESP_LOGW(TAG, "[SPEECH] kind=%s phase=timed_out_waiting_for_idle", Tag(pending_scene));
+        scene_admission_result = events::Result::TimedOut;
         pending_scene = Kind::None;
         pending_scene_parent = {};
         if (linked) CancelFollowup("parent_not_started");

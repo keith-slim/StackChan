@@ -13,6 +13,7 @@ void Reset() { speech_manager.Reset(); }
 void SceneChanged(Phase phase, uint32_t now) { speech_manager.SceneChanged(phase, now); }
 void QueueScene(Kind kind, events::Token parent) { speech_manager.QueueScene(kind, parent); }
 Activity CurrentActivity() { return speech_manager.CurrentActivity(); }
+events::Result SceneSpeechResult() { return speech_manager.SceneSpeechResult(); }
 void TickScene(const Settings& config, Phase phase, uint32_t now) { speech_manager.TickScene(config, phase, now); }
 void SelectFollowup(uint32_t now) { speech_manager.SelectFollowup(now); }
 void CancelFollowup(const char* reason) { speech_manager.CancelFollowup(reason); }

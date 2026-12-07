@@ -46,7 +46,12 @@ int main() {
     auto greeting=app.Activity();
     assert(greeting.type==Id(EventType::Greeting));
     app.Finish(SpeechEventResult::Completed);
+    // Application has drained PCM, but the exact managed greeting is not yet terminal.
+    assert(controller.CurrentActivity().AudioReserved());
+    assert(controller.SceneSpeechResult()==Result::Running);
     manager.Service(108);
+    assert(!controller.CurrentActivity().AudioReserved());
+    assert(controller.SceneSpeechResult()==Result::Completed);
     assert(manager.Complete(wake,109));
     assert(!controller.TickFollowup(110,true,false,true));
     assert(!controller.TickFollowup(111,true,false,false));
@@ -56,6 +61,18 @@ int main() {
     assert(controller.RequestFollowup(cfg,"dream"));
     assert(app.last_kind=="dream_remark" && !controller.FollowupActive());
     app.Finish(SpeechEventResult::Completed); manager.Service(2112);
+    // A failed greeting must remain reserved until its terminal receipt is serviced.
+    assert(events.wake_up.Offer(manager,2120,start,&wake));
+    controller.SceneChanged(Phase::NapWake,2120);
+    controller.QueueScene(voice::Kind::Timer,wake);
+    controller.TickScene(cfg,Phase::NapWake,2121);
+    app.Finish(SpeechEventResult::Failed);
+    assert(controller.CurrentActivity().AudioReserved());
+    manager.Service(2122);
+    assert(!controller.CurrentActivity().AudioReserved());
+    assert(controller.SceneSpeechResult()==Result::Failed);
+    assert(manager.Complete(wake,2123,controller.SceneSpeechResult()));
+    assert(manager.LastResult(wake)==Result::Failed);
     // A canceled scene must not allow a stale queued greeting to play.
     assert(events.wake_up.Offer(manager,2200,start,&wake));
     controller.SceneChanged(Phase::NapWake,2200);

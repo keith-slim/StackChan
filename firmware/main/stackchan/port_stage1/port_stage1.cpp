@@ -72,6 +72,9 @@ std::atomic<bool> sleep_wake_eligible{false};
 std::atomic<bool> wake_reply_prepare_allowed{false};
 std::atomic<bool> wake_reply_play_allowed{false};
 std::atomic<bool> wake_sequence_active{false};
+// Visual release can precede physical/child cleanup. Keep automatic admission
+// blocked until the exact WakeUp lifecycle is terminal.
+std::atomic<bool> wake_cleanup_active{false};
 constexpr const char* LOG_TAG = "STAGE1";
 
 
@@ -364,6 +367,9 @@ struct Runtime {
         RestoreNightBacklight();
         if (own_speech) { sc.avatar().clearSpeechIfCurrent(own_speech); own_speech = 0; }
         ClearVisuals();
+        if (scene_lease.token.type == events::Id(events::EventType::WakeUp) &&
+            event_runtime.manager.Status(scene_lease.token.type) != events::State::Idle)
+            wake_cleanup_active.store(true);
         wake_sequence_active.store(false);
         if (startled_face_active) {
             sc.avatar().leftEye().setVisible(startled_left_visible);
@@ -740,6 +746,11 @@ bool BeginManagedScene(StackChan& sc, State& next, uint32_t now) {
         return true;
     }
     if (scene_lease.token && manager.Status(scene_lease.token.type) == events::State::Running) {
+        const bool leaving_wake = scene_lease.token.type == events::Id(events::EventType::WakeUp);
+        auto result = leaving_wake ? voice::SceneSpeechResult() : events::Result::Completed;
+        // Normal clock transitions wait for the managed greeting. If a clock
+        // reset forces the scene away while speech is pending, it is canceled.
+        if (result == events::Result::Running) result = events::Result::Canceled;
         if (target) {
             // A sleep-to-wake handoff retains the existing face snapshot,
             // but stops the old timed motion before transferring ownership.
@@ -747,13 +758,14 @@ bool BeginManagedScene(StackChan& sc, State& next, uint32_t now) {
                 if (Runtime::SleepPreparing(r.phase) || Runtime::Sleeping(r.phase)) sc.motion().cancelTimedMove();
             });
             scene_lease.handoff = true;
-            scene_lease.predecessor = scene_lease.token;
+            scene_lease.predecessor = result == events::Result::Completed ? scene_lease.token : events::Token{};
         } else {
             scene_lease.TrackMotion(sc, now, [&] { r.Begin(sc, next.phase, next.kind, now); });
             scene_lease.handoff = false;
         }
         scene_lease.cleaned = true;
-        manager.Complete(scene_lease.token, now);
+        if (leaving_wake) wake_cleanup_active.store(true);
+        manager.Complete(scene_lease.token, now, result);
     }
     if (!target) {
         if (changed && r.phase != next.phase) r.Begin(sc, next.phase, next.kind, now);
@@ -817,7 +829,7 @@ ActivityPolicy::Activity CurrentResources() {
     const auto activity = voice::CurrentActivity();
     return {idle.load(), activity.AudioReserved(), activity.followup_pending,
             r.conversation.Pose() != ConversationPose::None, r.cue_active,
-            wake_sequence_active.load(), manual_sleep.Pending()};
+            IsWakeSequenceActive(), manual_sleep.Pending()};
 }
 
 struct SpeechEffectsRuntime {
@@ -1042,7 +1054,7 @@ void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool inter
         !manual_sleep.Pending() && !quiet_mode::Active() &&
         !dream_remark_cancel_requested.exchange(false);
     const bool ready = voice::TickFollowup(now, allowed, state.phase == Phase::NapWake,
-                                          SubtitleController::PresentationPending());
+                                          SubtitleController::PresentationPending() || IsWakeSequenceActive());
     if (!voice::FollowupActive()) {
         dream_remark_motif = avatar_dream::Motif::None;
         dream_remark_cancel_requested.store(false);
@@ -1142,6 +1154,7 @@ void Start() {
     idle.store(false); interrupted.store(false);
     wake_intents.store(0); sleep_wake_eligible.store(false);
     wake_sequence_active.store(false);
+    wake_cleanup_active.store(false);
     manual_motion.store(false); manual_led.store(false);
     queued_cue.store(-1); owns_auto.store(false);
     event_runtime.Reset(GetHAL().millis());
@@ -1198,6 +1211,7 @@ void Stop() {
     owns_auto.store(false);
     wake_intents.store(0); sleep_wake_eligible.store(false);
     wake_sequence_active.store(false);
+    wake_cleanup_active.store(false);
 }
 // Caller holds the same LVGL lock used by Update(), so scene state is serialized.
 Config GetConfig() { return r.schedule.GetConfig(); }
@@ -1250,21 +1264,21 @@ bool RequestWakeWord() {
 extern "C" bool stackchan_wake_reply_prepare_allowed() {
     return enabled.load() && idle.load() && wake_reply_prepare_allowed.load() &&
         !quiet_mode::Active() && !low_battery::Active() &&
-        !wake_sequence_active.load() && !wake_intents.load();
+        !IsWakeSequenceActive();
 }
 extern "C" bool stackchan_wake_reply_manual_prepare_allowed() {
     // Explicit web saves do not emit sound: allow quiet and theatre modes.
     // Keep the existing sleep/wake and low-battery exclusion.
     return enabled.load() && idle.load() && wake_reply_play_allowed.load() &&
         !low_battery::Active() && !sleep_wake_eligible.load() &&
-        !wake_sequence_active.load() && !wake_intents.load();
+        !IsWakeSequenceActive();
 }
 extern "C" bool stackchan_wake_reply_play_allowed() {
     return enabled.load() && wake_reply_play_allowed.load() && !low_battery::Active() &&
-        !sleep_wake_eligible.load() && !wake_sequence_active.load() && !wake_intents.load();
+        !sleep_wake_eligible.load() && !IsWakeSequenceActive();
 }
 bool IsWakeSequenceActive() {
-    return wake_sequence_active.load() || wake_intents.load() != 0;
+    return wake_sequence_active.load() || wake_cleanup_active.load() || wake_intents.load() != 0;
 }
 bool IsSleepWakeEligible() {
     return sleep_wake_eligible.load();
@@ -1352,7 +1366,7 @@ void BeginListeningComplete(StackChan& sc) {
 bool IsConversationFaceActive() {
     return r.conversation.Pose() != ConversationPose::None;
 }
-bool IsAutonomousSceneActive() { return owns_auto.load(); }
+bool IsAutonomousSceneActive() { return owns_auto.load() || wake_cleanup_active.load(); }
 bool CanRunRgbTest() {
     auto& app = Application::GetInstance();
     return !low_battery::Active() && app.GetDeviceState() == kDeviceStateIdle &&
@@ -1366,7 +1380,7 @@ bool IsIdleServoMotionBlocked() {
     // at least 3000ms from theatre start, even for 2.8s skits.
     const uint32_t until = r.theatre_motion_protect_until;
     return ActivityPolicy::IdleMotionBlocked(false, tracking_controller.Active(), tracking_controller.Stopping(),
-        tracking_controller.PitchRequested(), tracking_controller.Pending(), owns_auto.load(),
+        tracking_controller.PitchRequested(), tracking_controller.Pending(), IsAutonomousSceneActive(),
         voice::CurrentActivity().BlocksIndependent() || queued_cue.load() >= 0 || scene_lease.pending_active.load(), until, GetHAL().millis());
 }
 bool RequestSleep() {
@@ -1378,7 +1392,7 @@ bool RequestSleep() {
 }
 bool RequestCue(const char* id) {
     if (low_battery::Active()) return false;
-    if (!id || !enabled.load() || owns_auto.load()) return false;
+    if (!id || !enabled.load() || IsAutonomousSceneActive()) return false;
     for (int i = 0; i < static_cast<int>(Cue::Count); ++i) {
         if (std::strcmp(id, cue_names[i]) != 0) continue;
         int empty = -1;
@@ -1615,6 +1629,9 @@ void Update(StackChan& sc) {
         event_runtime.manager.ServiceCleanup(now);
         return;
     }
+    if (wake_cleanup_active.load() &&
+        event_runtime.manager.Status(events::Id(events::EventType::WakeUp)) == events::State::Idle)
+        wake_cleanup_active.store(false);
     if (manual_sleep.Service(now))
         ESP_LOGW(LOG_TAG, "manual sleep request expired before standby");
     if (power_manager.Tick(sc, now)) return;
@@ -1716,7 +1733,7 @@ void Update(StackChan& sc) {
     // Preserve the brief S3 wake animation without blocking microphone I/O.
     const bool pose_standby = standby || accepted_wake || wake_sequence_active.load();
     const auto voice_activity = voice::CurrentActivity();
-    const bool linked_event_pending = voice_activity.followup_pending || manual_sleep.Pending() || queued_cue.load() >= 0;
+    const bool linked_event_pending = voice_activity.followup_pending || wake_cleanup_active.load() || manual_sleep.Pending() || queued_cue.load() >= 0;
     const bool sleep_home_ready = r.SleepHomeReady(sc, now);
     // Use the application state in addition to the display's standby flag.
     // Only consult physical motion for a due nap, avoiding periodic UART reads.
@@ -1743,7 +1760,7 @@ void Update(StackChan& sc) {
     // Never turn off the face/neck while the Live reply is still speaking.
     if (!delayed && manual_sleep.TryStart(r.schedule, now, minute, valid,
             standby && !event && !accepted_wake &&
-            !wake_sequence_active.load() && !voice::CurrentActivity().AudioReserved() &&
+            !IsWakeSequenceActive() && !voice::CurrentActivity().AudioReserved() &&
             wake_intents.load() == 0 && !r.cue_active &&
             r.conversation.Pose() == ConversationPose::None)) {
         state = r.schedule.Step({now,minute,true,true,false,esp_random(),false,false,sleep_home_ready});
@@ -1810,7 +1827,7 @@ void Update(StackChan& sc) {
     // folded into the baseline, never delivered later as stale alerts.
     const bool weather_active = valid && state.phase == Phase::Awake &&
         old_phase == Phase::Awake && !quiet_mode::Active() && !event &&
-        !accepted_wake && !wake_sequence_active.load() && !manual_sleep.Pending();
+        !accepted_wake && !IsWakeSequenceActive() && !manual_sleep.Pending();
     automatic_events.Tick({state.phase, now, weather_check_due, weather_active, true}, monologue_eligible);
     DreamRemarkTick(sc, state, now, event && !Application::GetInstance().IsAnnouncementActive());
     r.TickNightBacklight(now);
