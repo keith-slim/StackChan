@@ -1,5 +1,6 @@
 #pragma once
 #include "stackchan_camera.h"
+#include "perception_diagnostics.h"
 #include <device_state.h>
 #include <stackchan/config/perception_rate.h>
 #include <array>
@@ -31,7 +32,7 @@ public:
     void Close();
     uint32_t Session() const { return session_; }
     bool Due(int64_t now) const;
-    SendResult CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor);
+    SendResult CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag);
     bool Take(Result& result);
     bool ReportDecision(const char* monitor);
 private:

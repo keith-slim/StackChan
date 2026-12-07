@@ -2,6 +2,7 @@
 #include "rtp_raw_packetizer.h"
 #include <cJSON.h>
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -86,7 +87,7 @@ bool PerceptionStream::Due(int64_t now) const {
         stackchan::stage1::SettingsManager::PerceptionFps());
 }
 
-PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor)
+PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag)
 {
     context.started_us=esp_timer_get_time();
     last_capture_us_=context.started_us;
@@ -101,7 +102,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
         previous_capture_.request_gaze == context.request_gaze;
     const auto previous_us = same_policy ? previous_capture_.camera.capture_started_us : -1;
     previous_capture_ = {};
-    if(!camera.CaptureRaw(raw,&context.camera,previous_us)) return SendResult::CaptureFailed;
+    if(!camera.CaptureRaw(raw,&context.camera,previous_us)) { diag.stop="capture"; return SendResult::CaptureFailed; }
     previous_capture_ = context;
     // Keep the original request start for a fresh capture. If the buffer
     // was reused, include its conservative age in the 750ms result limit.
@@ -113,7 +114,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     if(!Connected()) return SendResult::Disconnected;
     if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
                                               static_cast<uint32_t>(context.started_us/1000))) {
-        context.camera.result="stale_capture"; return SendResult::CaptureFailed;
+        context.camera.result="stale_capture"; diag.stop="stale_capture"; return SendResult::CaptureFailed;
     }
     if(!stackchan::rtp_raw::Supported(raw.width,raw.height,raw.format,raw.size)) {
         context.camera.result="unsupported_rtp_format"; return SendResult::CaptureFailed;
@@ -133,27 +134,43 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
         metadata,session_,stamp,sequence_,[&](const uint8_t* packet,size_t size) {
             // Only retry a local enqueue failure: a successfully enqueued
             // datagram is never retransmitted. Abandon this frame on overload.
-            while(esp_timer_get_time()-started<kSendBudgetUs &&
-                  stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
+            while(true) {
+                const auto before=esp_timer_get_time();
+                if(before-started>=kSendBudgetUs) { diag.stop="send_budget"; break; }
+                if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(before/1000),
                                                        static_cast<uint32_t>(context.started_us/1000))) {
+                    diag.stop="image_age"; break;
+                }
                 const auto n=send(fd_,packet,size,MSG_DONTWAIT);
+                const int send_error=n<0?errno:EIO;
+                diag.Api(static_cast<uint32_t>(esp_timer_get_time()-before));
                 if(n==static_cast<ssize_t>(size)) { ++packets; return true; }
-                error=n<0?errno:EIO;
-                if(!LocalPressure(error)) return false;
+                error=send_error;
+                if(!LocalPressure(error)) { diag.stop="send_error"; return false; }
                 ++pressure;
+                ++diag.pressure;
+                const auto wait_started=esp_timer_get_time();
                 vTaskDelay(1);
+                diag.wait_us+=static_cast<uint32_t>(esp_timer_get_time()-wait_started);
             }
             if(!error) error=ETIMEDOUT;
             return false;
         });
     context.send_ms=static_cast<unsigned long>((esp_timer_get_time()-started)/1000);
     if(!sent) {
-        ESP_LOGW(kTag,"[TRACK_RTP] drop frame=%lu packets=%u pressure=%u errno=%d send_ms=%lu",
-                 context.frame,packets,pressure,error,context.send_ms);
+        constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+        constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
+        ESP_LOGW(kTag,"[TRACK_RTP] drop frame=%lu packets=%u pressure=%u errno=%d send_ms=%lu stop=%s internal=%u largest=%u dma=%u dma_largest=%u",
+                 context.frame,packets,pressure,error,context.send_ms,diag.stop,
+                 static_cast<unsigned>(heap_caps_get_free_size(internal)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(internal)),
+                 static_cast<unsigned>(heap_caps_get_free_size(dma)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(dma)));
         // Packet loss/congestion is not a conversation disconnect.
         if(error==EBADF || error==ENOTSOCK) { Fail(); return SendResult::Disconnected; }
         return SendResult::Dropped;
     }
+    diag.stop="ok";
     contexts_[context.frame%contexts_.size()]=context;
     return SendResult::Sent;
 }
