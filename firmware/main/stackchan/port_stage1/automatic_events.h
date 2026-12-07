@@ -51,7 +51,7 @@ public:
         const auto* config = voice::Current();
         const auto session = Application::GetInstance().TakeDueConversationRemark(
             available && Available(manager), quiet_mode::Active());
-        constexpr unsigned kChancePercent = 20;
+        constexpr unsigned kChancePercent = 5;
         return !session.empty() && config && config->monologue_enabled &&
                esp_random() % 100 < kChancePercent && Offer(manager, context.now, [&](SpeechEventReceipt& receipt, events::Token token) {
                    return voice::RequestWithReceipt(*config, "conversation_remark", session.c_str(), receipt, false, token);
