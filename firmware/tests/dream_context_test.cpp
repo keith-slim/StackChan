@@ -1,7 +1,20 @@
 #include "stackchan/port_stage1/dream_context.h"
 #include <cassert>
+#include <cstring>
 using namespace avatar_dream;
 int main() {
+    static_assert(COUNT==10 && static_cast<unsigned>(Motif::Computer)==5);
+    assert(std::strcmp(Name(Motif::Computer),"パソコン")==0);
+    assert(std::strcmp(Remark(Motif::Computer),"パソコンで何かしている夢だったよ。")==0);
+    for(unsigned i=0;i<COUNT;++i) {
+        assert(Name(static_cast<Motif>(i)) && Remark(static_cast<Motif>(i)));
+    }
+    Begin();
+    Observe(static_cast<unsigned>(Motif::Computer));
+    assert(Visible()==Motif::Computer && BeginTalk()==Motif::Computer);
+    EndTalk(true);
+    assert(CompletedTalkMotif()==Motif::Computer && End()==Motif::Computer);
+
     Begin();
     Observe(static_cast<unsigned>(Motif::Cat));
     assert(CompletedTalkMotif()==Motif::None); // dream alone

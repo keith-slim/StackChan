@@ -58,7 +58,7 @@ AvatarDreamFace::AvatarDreamFace(lv_obj_t *parent)
         lv_obj_set_style_line_rounded(detail,true,0);
     }
     fill_=lv_obj_create(root_);lv_obj_remove_style_all(fill_);
-    // フライドポテト・犬・猫・車も既存の塗り部品へ直接描き、画像バッファや常駐オブジェクトを増やさない。
+    // パソコン・フライドポテト・犬・猫・車も既存の塗り部品へ直接描き、画像バッファや常駐オブジェクトを増やさない。
     lv_obj_add_event_cb(fill_,DrawIllustration,LV_EVENT_DRAW_MAIN,this);
     lv_obj_set_clickable(fill_,false);lv_obj_set_scrollable(fill_,false);
     lv_obj_set_style_bg_opa(fill_,LV_OPA_COVER,0);lv_obj_set_style_radius(fill_,LV_RADIUS_CIRCLE,0);
@@ -75,7 +75,6 @@ AvatarDreamFace::~AvatarDreamFace(){lv_obj_delete(root_);}
 void AvatarDreamFace::Render(uint32_t elapsed_ms)
 {
     ClearIdea();
-    if(status_symbol_>=0){status_symbol_=-1;motif_index_=MOTIF_COUNT;}
     if(avatar_dream::TalkLocked()){
         const auto motif=avatar_dream::TalkMotif();
         const auto index=static_cast<unsigned>(motif);
@@ -115,20 +114,20 @@ void AvatarDreamFace::RenderMotif(unsigned motif)
     ClearIdea();
     if(motif>=MOTIF_COUNT){lv_obj_set_hidden(root_,true);return;}
     lv_obj_set_hidden(root_,false);
-    if(status_symbol_<0&&motif_index_==motif)return;
-    status_symbol_=-1;motif_index_=motif;DrawMotif(motif);
+    if(motif_index_==motif)return;
+    motif_index_=motif;DrawMotif(motif);
 }
 void AvatarDreamFace::ClearIdea()
 {
     if(!idea_bulb_)return;
-    idea_bulb_=false;status_symbol_=-1;motif_index_=MOTIF_COUNT;
+    idea_bulb_=false;motif_index_=MOTIF_COUNT;
 }
 void AvatarDreamFace::RenderIdeaBulb(uint32_t elapsed_ms)
 {
     lv_obj_set_hidden(root_,false);
     const bool fresh=!idea_bulb_;
     if(fresh){
-        idea_bulb_=true;status_symbol_=-1;motif_index_=MOTIF_COUNT;
+        idea_bulb_=true;motif_index_=MOTIF_COUNT;
         for(auto *object:{symbol_,details_[0],details_[1],topping_})lv_obj_set_hidden(object,true);
         const auto px=[this](int n){return stackchan::avatar::scaled(n,scale_);};
         lv_obj_set_hidden(fill_,false);lv_obj_set_style_bg_opa(fill_,LV_OPA_TRANSP,0);
@@ -145,9 +144,8 @@ void AvatarDreamFace::DrawMotif(unsigned next)
 {
     // 小芝居の初回はまだ雲の割合指定が未計算なので、線と塗りを置く前に寸法を確定する。
     lv_obj_update_layout(root_);
-    if(next==5){DrawStatus(AvatarCloudSymbol::Construction);return;}
     const auto px=[this](float n){return static_cast<lv_value_precise_t>(std::lround(n*scale_/avatar_config::SCALE_UNIT));};
-    if(next>=6){
+    if(next>=static_cast<unsigned>(avatar_dream::Motif::Computer)){
         for(auto *object:{symbol_,details_[0],details_[1],topping_})lv_obj_set_hidden(object,true);
         lv_obj_set_hidden(fill_,false);lv_obj_set_style_bg_opa(fill_,LV_OPA_TRANSP,0);
         lv_obj_set_style_border_width(fill_,0,0);
@@ -222,45 +220,10 @@ void AvatarDreamFace::DrawMotif(unsigned next)
     lv_obj_align(symbol_,LV_ALIGN_CENTER,px(95),px(-81));
 }
 
-// 状態表示も夢も同じ8オブジェクトを使い、新しい画像や全画面バッファを確保しない。
-void AvatarDreamFace::DrawStatus(AvatarCloudSymbol symbol)
-{
-    // 作成直後も親の寸法を確定し、中央揃えの塗りと絶対座標の線が離れるのを防ぐ。
-    lv_obj_update_layout(root_);
-    lv_obj_set_hidden(symbol_,false);lv_obj_set_style_bg_opa(fill_,LV_OPA_COVER,0);
-    const auto px=[this](float n){return static_cast<lv_value_precise_t>(std::lround(n*scale_/avatar_config::SCALE_UNIT));};
-    const int x=lv_obj_get_width(root_)/2+px(79),y=lv_obj_get_height(root_)/2+px(-95);
-    const auto path=[&](lv_obj_t *object,lv_point_precise_t *storage,const auto &points,lv_color_t color,int width=2,int offset_x=0){
-        unsigned count=0;for(const auto &point:points)storage[count++]={px(point[0]),px(point[1])};
-        lv_line_set_points(object,storage,count);lv_obj_align(object,LV_ALIGN_TOP_LEFT,x+px(offset_x),y);
-        lv_obj_set_style_line_color(object,color,0);lv_obj_set_style_line_width(object,std::max(1,static_cast<int>(px(width))),0);
-    };
-    for(auto *object:{details_[0],details_[1],fill_})lv_obj_set_hidden(object,false);
-    lv_obj_set_hidden(topping_,true);lv_obj_set_style_border_width(fill_,0,0);
-    if(symbol==AvatarCloudSymbol::Construction){
-        // 黄色い工事柵に黒の斜線と二本脚を付け、黒背景でも判別できるようにする。
-        constexpr float outline[][2]={{2,7},{30,7},{30,19},{2,19},{2,7}};
-        constexpr float stripes[][2]={{3,17},{10,8},{10,17},{17,8},{17,17},{24,8},{24,17},{29,10}};
-        constexpr float legs[][2]={{7,20},{7,27},{7,20},{25,20},{25,27}};
-        path(symbol_,motif_,outline,lv_color_white());path(details_[0],detail_points_[0],stripes,lv_color_black(),3);path(details_[1],detail_points_[1],legs,lv_color_white());
-        lv_obj_set_size(fill_,px(28),px(12));lv_obj_align(fill_,LV_ALIGN_CENTER,px(95),px(-82));
-        lv_obj_set_style_radius(fill_,px(1),0);lv_obj_set_style_bg_color(fill_,lv_color_hex(0xffd56a),0);
-    }else{
-        // 水色のマスク・白いひだ・左右の耳ひもを線と塗りだけで描く。
-        constexpr float mask[][2]={{5,7},{27,7},{27,21},{5,21},{5,7},{5,11},{27,11},{27,16},{5,16}};
-        // 本体の枠と見分けられるよう、耳ひもは左右へ広げて少し太くする。
-        constexpr float left[][2]={{9,8},{4,8},{1,10},{0,14},{1,18},{4,20},{9,20}};
-        constexpr float right[][2]={{31,8},{36,8},{39,10},{40,14},{39,18},{36,20},{31,20}};
-        path(symbol_,motif_,mask,lv_color_white());path(details_[0],detail_points_[0],left,lv_color_white(),3,-4);path(details_[1],detail_points_[1],right,lv_color_white(),3,-4);
-        lv_obj_set_size(fill_,px(22),px(14));lv_obj_align(fill_,LV_ALIGN_CENTER,px(95),px(-81));
-        lv_obj_set_style_radius(fill_,px(3),0);lv_obj_set_style_bg_color(fill_,lv_color_hex(0x7fdded),0);
-    }
-}
-
 void AvatarDreamFace::DrawIllustration(lv_event_t *event)
 {
     auto *self=static_cast<AvatarDreamFace *>(lv_event_get_user_data(event));
-    if(!self->idea_bulb_&&(self->status_symbol_>=0||self->motif_index_<6||self->motif_index_>=MOTIF_COUNT))return;
+    if(!self->idea_bulb_&&(self->motif_index_<static_cast<unsigned>(avatar_dream::Motif::Computer)||self->motif_index_>=MOTIF_COUNT))return;
     auto *layer=lv_event_get_layer(event);
     lv_area_t bounds;lv_obj_get_coords(self->fill_,&bounds);
     const auto px=[self](int n){return stackchan::avatar::scaled(n,self->scale_);};
@@ -308,8 +271,20 @@ void AvatarDreamFace::DrawIllustration(lv_event_t *event)
         rounded(15,31,19,33,2,0x8e9bad);
         return;
     }
-    if(self->motif_index_==6){
-        // マスクの夢を、赤い紙容器に入った金色のフライドポテトへ差し替える。
+    if(self->motif_index_==static_cast<unsigned>(avatar_dream::Motif::Computer)){
+        // 共通36×30描画領域に画面・台座・タッチパッドでノートPCを表す。
+        // 既存の透過fill_と描画ヘルパーを使い、画像や常駐部品は追加しない。
+        rounded(6,3,29,20,2,0xc1d1df,0xffffff);
+        rounded(8,5,27,18,1,0x28455d);
+        stroke({{11,9},{24,9}},0x9be1ac);
+        stroke({{11,12},{20,12}},0x9be1ac);
+        stroke({{11,15},{22,15}},0x9be1ac);
+        triangle(6,21,29,21,34,26,0xc4c9ce);
+        triangle(6,21,34,26,1,26,0xc4c9ce);
+        rounded(1,26,34,28,1,0xc4c9ce,0xffffff);
+        stroke({{14,24},{21,24}},0x606a76);
+    }else if(self->motif_index_==6){
+        // 赤い紙容器に入った金色のフライドポテト。
         // 既存の透過fill_描画のみを使い、新規LVGL部品を増やさない。
         rounded(3,7,8,20,2,0xffca49,0xe5a12d);
         rounded(8,3,13,21,2,0xffd553,0xe3a232);
@@ -358,12 +333,4 @@ void AvatarDreamFace::DrawIllustration(lv_event_t *event)
         rounded(30,15,34,19,2,0xffdf6b);rounded(2,16,5,19,1,0xf3f6fa);
         stroke({{18,8},{18,22}},0x2e6f9e);stroke({{3,23},{33,23}},0x224f72);
     }
-}
-void AvatarDreamFace::RenderStatus(AvatarCloudSymbol symbol)
-{
-    ClearIdea();
-    lv_obj_set_hidden(root_,false);
-    if(status_symbol_==static_cast<int>(symbol))return;
-    status_symbol_=static_cast<int>(symbol);motif_index_=MOTIF_COUNT;
-    DrawStatus(symbol);
 }
