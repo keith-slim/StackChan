@@ -1,6 +1,7 @@
 #pragma once
 #include "stackchan_camera.h"
 #include "perception_diagnostics.h"
+#include "perception_retry_wait.h"
 #include <device_state.h>
 #include <stackchan/config/perception_rate.h>
 #include <array>
@@ -45,4 +46,5 @@ private:
     bool SendControl(const char* prefix, const char* monitor);
     int64_t last_capture_us_ = -1, next_connect_us_ = 0;
     Context previous_capture_{};
+    stackchan::perception::RetryWait retry_wait_;
 };

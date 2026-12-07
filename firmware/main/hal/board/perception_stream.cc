@@ -9,6 +9,7 @@
 #include <freertos/task.h>
 #include <stackchan/port_stage1/perception_mailbox.h>
 #include <stackchan/services/settings/settings_manager.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -127,6 +128,10 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     }
     last_monitor_=monitor;
     const auto started=esp_timer_get_time();
+    // Match IsPerceptionFresh's inclusive millisecond age limit exactly.
+    const int64_t image_deadline_us=(context.started_us/1000+
+        stackchan::stage1::kPerceptionMaxAgeMs+1)*1000;
+    const int64_t retry_deadline_us=std::min(started+kSendBudgetUs,image_deadline_us);
     const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(last_capture_us_*9/100);
     unsigned packets=0, pressure=0;
     int error=0;
@@ -150,7 +155,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
                 ++pressure;
                 ++diag.pressure;
                 const auto wait_started=esp_timer_get_time();
-                vTaskDelay(1);
+                retry_wait_.WaitUntil(retry_deadline_us);
                 diag.wait_us+=static_cast<uint32_t>(esp_timer_get_time()-wait_started);
             }
             if(!error) error=ETIMEDOUT;
