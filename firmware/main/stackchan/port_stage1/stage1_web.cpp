@@ -275,12 +275,13 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 </div><p id="rgbStatus" class="status" role="status">待機中</p></section>
 </div>
 <div class="settings-page face-monitor" id="faceMonitor" data-settings-page="face-monitor" hidden>
+<div id="faceMonitorFrame"></div>
 <section class="card monitor-fps" aria-label="映像フレームレート設定">
 <label for="monitorFps">最大フレームレート</label><select id="monitorFps" disabled></select>
 <button id="monitorFpsSave" type="button" disabled>適用・保存</button>
 <span id="monitorFpsStatus" class="status" role="status">読み込み中…</span>
 <small>画像取得・送信の上限です。実際のFPSはカメラ・通信・検知速度によって変わります。</small>
-</section><div id="faceMonitorFrame"></div>
+</section>
 </div>
 <div class="settings-page" id="logPage" data-settings-page="logs" hidden><section class="card">
 <div class="buttons log-controls" role="group" aria-label="ログの種類">
