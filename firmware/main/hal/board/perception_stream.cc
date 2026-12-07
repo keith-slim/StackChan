@@ -94,14 +94,14 @@ void PerceptionStream::ReportPace(bool final)
     if(!final && now-pace_.started_us<1000000) return;
     // Event log redacts everything after " session=" and stores 192 bytes.
     // Keep this fixed-format diagnostic compact and omit the session field.
-    ESP_LOGI(kTag,"[TRACK_PACE] span_ms=%lu frames=%u sent=%u pressure=%u gaps=%u skip=%u timeout=%u pace_us=%u retry_us=%u min_us=%d max_us=%d next_us=%d final=%d",
+    ESP_LOGI(kTag,"[TRACK_PACE] span_ms=%lu frames=%u sent=%u pressure=%u gaps=%u skip=%u timeout=%u pace_us=%u retry_us=%u min_us=%d max_us=%d next_us=%d burst=%u final=%d",
         static_cast<unsigned long>((now-pace_.started_us)/1000),
         static_cast<unsigned>(pace_.frames),static_cast<unsigned>(pace_.sent),
         static_cast<unsigned>(pace_.pressure),static_cast<unsigned>(pace_.waits),
         static_cast<unsigned>(pace_.skipped),static_cast<unsigned>(pace_.timeouts),
         static_cast<unsigned>(pace_.wait_us),static_cast<unsigned>(pace_.retry_us),
         static_cast<int>(pace_.min_gap_us),static_cast<int>(pace_.max_gap_us),
-        static_cast<int>(pacer_.GapUs()),final?1:0);
+        static_cast<int>(pacer_.GapUs()),pacer_.BurstPackets(),final?1:0);
     pace_={};
 }
 
@@ -157,6 +157,8 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(last_capture_us_*9/100);
     unsigned packets=0, pressure=0;
     int error=0;
+    bool pacing_ok=true;
+    using WaitResult = stackchan::perception::RetryWait::Result;
     pacer_.BeginFrame();
     retry_wait_.BeginFrame();
     if(pace_.started_us<0) pace_.started_us=started;
@@ -166,8 +168,8 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
             const auto gap=pacer_.BeforePacket();
             const auto pace_started=esp_timer_get_time();
             if(gap>0 && pace_started<retry_deadline_us) {
-                using WaitResult = stackchan::perception::RetryWait::Result;
                 const auto result=retry_wait_.PaceUntil(retry_deadline_us,gap);
+                if(result!=WaitResult::Timer) pacing_ok=false;
                 if(result==WaitResult::Skipped) {
                     ++pace_.skipped;
                 } else {
@@ -204,7 +206,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
                 ++pressure;
                 ++diag.pressure;
                 const auto wait_started=esp_timer_get_time();
-                retry_wait_.WaitUntil(retry_deadline_us);
+                if(retry_wait_.WaitUntil(retry_deadline_us)!=WaitResult::Timer) pacing_ok=false;
                 const auto wait_finished=esp_timer_get_time();
                 diag.wait_us+=static_cast<uint32_t>(wait_finished-wait_started);
                 stackchan::contention::Record(stackchan::contention::Kind::Wait,
@@ -214,6 +216,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
             return false;
         });
     context.send_ms=static_cast<unsigned long>((esp_timer_get_time()-started)/1000);
+    pacer_.FinishFrame(sent,pressure,pacing_ok);
     ++pace_.frames;
     pace_.sent+=sent?1:0;
     pace_.pressure+=pressure;
