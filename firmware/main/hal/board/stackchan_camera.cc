@@ -1,4 +1,5 @@
 #include "stackchan_camera.h"
+#include "perception_capture_policy.h"
 #include "assets/assets.h"
 #include "hal_bridge.h"
 #include <stackchan/events/core/controller_events.h>
@@ -41,7 +42,7 @@ bool StackChanCamera::StreamCaptures()
 }
 
 bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
-                                           bool preserve_frame)
+                                           bool preserve_frame, int64_t previous_capture_us)
 {
     if (timing) *timing = {};
     auto stage_started = esp_timer_get_time();
@@ -90,7 +91,15 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
             }
         }
     } restore(frame_, preserve_frame);
-    const bool captured = CaptureFrame(false, 1);
+    const auto capture_started = esp_timer_get_time();
+    const auto plan = stackchan::perception_capture::Choose(capture_started,
+        preserve_frame ? previous_capture_us : -1);
+    if (timing) {
+        timing->capture_started_us = capture_started;
+        timing->image_started_us = plan.image_started_us;
+        timing->discarded_frames = static_cast<unsigned>(plan.discard);
+    }
+    const bool captured = CaptureFrame(false, plan.discard);
     if (timing) timing->capture_ms = lap();
     if (!captured) {
         if (timing) timing->result = "capture";
@@ -121,7 +130,7 @@ bool StackChanCamera::CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t qua
     return encoded;
 }
 
-bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing)
+bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t previous_capture_us)
 {
     raw = RawFrame{};
     return CaptureForPerception([&] {
@@ -135,5 +144,5 @@ bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing)
         raw.data.reset(frame_.data);
         frame_.data = nullptr;
         return true;
-    }, "raw_transfer", timing, true);
+    }, "raw_transfer", timing, true, previous_capture_us);
 }

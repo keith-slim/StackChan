@@ -43,4 +43,5 @@ private:
     std::string last_monitor_;
     bool SendControl(const char* prefix, const char* monitor);
     int64_t last_capture_us_ = -1, next_connect_us_ = 0;
+    Context previous_capture_{};
 };

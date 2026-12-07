@@ -22,6 +22,8 @@ public:
     struct CaptureTiming {
         unsigned long sd_ms = 0, lock_ms = 0, lease_ms = 0, capture_ms = 0, jpeg_ms = 0, copy_ms = 0;
         const char* result = "not_started";
+        int64_t capture_started_us = -1, image_started_us = -1;
+        unsigned discarded_frames = 0;
     };
     bool CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing = nullptr);
 
@@ -31,7 +33,7 @@ public:
         int width = 0, height = 0;
         uint32_t format = 0;
     };
-    bool CaptureRaw(RawFrame& raw, CaptureTiming* timing = nullptr);
+    bool CaptureRaw(RawFrame& raw, CaptureTiming* timing = nullptr, int64_t previous_capture_us = -1);
 
     auto TryLockFrame()
     {
@@ -59,5 +61,5 @@ public:
     }
 private:
     bool CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
-                              bool preserve_frame = false);
+                              bool preserve_frame = false, int64_t previous_capture_us = -1);
 };

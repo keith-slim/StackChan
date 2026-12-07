@@ -40,6 +40,7 @@ void PerceptionStream::Close()
     contexts_ = {};
     last_monitor_.clear();
     last_capture_us_ = -1;
+    previous_capture_ = {};
 }
 
 void PerceptionStream::Fail()
@@ -90,7 +91,24 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     context.started_us=esp_timer_get_time();
     last_capture_us_=context.started_us;
     StackChanCamera::RawFrame raw;
-    if(!camera.CaptureRaw(raw,&context.camera)) return SendResult::CaptureFailed;
+    // A buffered image may have been acquired just after the preceding
+    // capture. Never reuse it across a conversation/policy transition.
+    const bool same_policy = previous_capture_.frame &&
+        previous_capture_.generation == context.generation &&
+        previous_capture_.state == context.state &&
+        previous_capture_.observe_only == context.observe_only &&
+        previous_capture_.was_searching == context.was_searching &&
+        previous_capture_.request_gaze == context.request_gaze;
+    const auto previous_us = same_policy ? previous_capture_.camera.capture_started_us : -1;
+    previous_capture_ = {};
+    if(!camera.CaptureRaw(raw,&context.camera,previous_us)) return SendResult::CaptureFailed;
+    previous_capture_ = context;
+    // Keep the original request start for a fresh capture. If the buffer
+    // was reused, include its conservative age in the 750ms result limit.
+    if (context.camera.image_started_us >= 0 &&
+        context.camera.image_started_us < context.started_us) {
+        context.started_us = context.camera.image_started_us;
+    }
     context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
     if(!Connected()) return SendResult::Disconnected;
     if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
@@ -108,7 +126,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     }
     last_monitor_=monitor;
     const auto started=esp_timer_get_time();
-    const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(context.started_us*9/100);
+    const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(last_capture_us_*9/100);
     unsigned packets=0, pressure=0;
     int error=0;
     const bool sent=stackchan::rtp_raw::Packetize(raw.data.get(),raw.size,raw.width,raw.height,raw.format,

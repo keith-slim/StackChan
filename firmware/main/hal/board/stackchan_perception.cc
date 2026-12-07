@@ -451,7 +451,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                               monitor_device.c_str(), monitor_session, context.frame, monitor_frame,
                               monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
                 const auto sent = stream.CaptureAndSend(*camera_, context, monitor_header);
-                ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx",
+                ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx discard=%u",
                          context.frame, static_cast<int>(context.state),
                          sent == PerceptionStream::SendResult::Sent ? "ok" :
                          sent == PerceptionStream::SendResult::CaptureFailed ? context.camera.result :
@@ -459,7 +459,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                          context.camera.sd_ms, context.camera.lock_ms, context.camera.lease_ms,
                          context.camera.capture_ms, context.camera.copy_ms, context.send_ms,
                          static_cast<unsigned long>(context.bytes), context.width, context.height,
-                         static_cast<unsigned long>(context.format));
+                         static_cast<unsigned long>(context.format), context.camera.discarded_frames);
                 if (sent == PerceptionStream::SendResult::CaptureFailed || sent == PerceptionStream::SendResult::Disconnected) {
                     stackchan::stage1::NoteEyeContact(false, 0);
                     person_missing_frames = 0;
