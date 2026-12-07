@@ -1,57 +1,61 @@
 #include <hal/board/rtp_pacer.h>
 #include <cassert>
 #include <iostream>
+
 using stackchan::perception::RtpPacer;
-static unsigned Frame(RtpPacer& p, unsigned count=120, unsigned retries=0,
-                      bool complete=true, bool timing_ok=true) {
-    p.BeginFrame();
-    unsigned gaps=0;
-    for(unsigned i=0;i<count;++i) {
-        if(p.BeforePacket()) ++gaps;
+static void Burst(RtpPacer& p) {
+    for(unsigned i=0;i<RtpPacer::kBurstPackets;++i) {
+        assert(p.BeforePacket()==0);
         p.OnSent();
     }
-    p.FinishFrame(complete,retries,timing_ok);
-    return gaps;
 }
 int main() {
     RtpPacer p;
-    assert(p.BurstPackets()==4 && p.GapUs()==1000);
-    assert(Frame(p)==29 && p.BurstPackets()==4);
-    Frame(p); Frame(p);
-    assert(p.BurstPackets()==8 && p.GapUs()==1000);
-    assert(Frame(p)==14);
-    Frame(p); Frame(p);
-    assert(p.BurstPackets()==12);
-    for(int i=0;i<3;++i) Frame(p);
-    assert(p.BurstPackets()==16 && p.GapUs()==1000);
-    assert(Frame(p)==7);
-    Frame(p); Frame(p);
-    assert(p.GapUs()==750);
-    for(int i=0;i<12;++i) Frame(p);
-    assert(p.BurstPackets()==16 && p.GapUs()==500);
+    assert(p.GapUs()==1000);
     p.BeginFrame();
+    Burst(p);
+    assert(p.BeforePacket()==1000);
+    assert(p.BeforePacket()==0);
     p.OnPressure();
-    assert(p.BurstPackets()==12 && p.GapUs()==750);
+    assert(p.GapUs()==1250);
     for(int i=0;i<100;++i) p.OnPressure();
-    assert(p.BurstPackets()==12 && p.GapUs()==750);
-    for(unsigned b=0;b<8;++b) {
-        for(unsigned i=0;i<p.BurstPackets();++i) p.OnSent();
-        assert(p.BeforePacket()==p.GapUs());
+    assert(p.GapUs()==1250); // repeated retries in one burst
+    Burst(p);
+    assert(p.BeforePacket()==1250);
+    for(int i=0;i<10;++i) {
         p.OnPressure();
+        Burst(p);
+        assert(p.BeforePacket()==p.GapUs());
     }
-    assert(p.BurstPackets()==4 && p.GapUs()==2000);
-    p.FinishFrame(false,100,true);
-    Frame(p); Frame(p);
-    Frame(p,120,2); // >1% retries resets the streak
-    Frame(p); Frame(p);
-    Frame(p,120,0,true,false); // degraded timer is not a clean frame
-    Frame(p); Frame(p);
-    Frame(p,60,0,false); // incomplete frame resets the streak
-    Frame(p); Frame(p);
-    assert(p.BurstPackets()==4);
-    Frame(p,120,1);
-    assert(p.BurstPackets()==8); // one retry in 121 attempts is below 1%
+    assert(p.GapUs()==2000);
+    for(unsigned i=0;i<7;++i) {
+        Burst(p);
+        assert(p.BeforePacket()==2000);
+    }
+    Burst(p);
+    assert(p.BeforePacket()==1750);
+    for(unsigned i=0;i<48;++i) {
+        Burst(p);
+        assert(p.BeforePacket()==p.GapUs());
+    }
+    assert(p.GapUs()==500);
+    p.OnPressure();
+    assert(p.GapUs()==750);
+    p.BeginFrame();
+    assert(p.BeforePacket()==0 && p.GapUs()==750);
+    p.OnSent();
+    p.BeginFrame(); // no trailing gap on a partial frame
+    assert(p.BeforePacket()==0 && p.GapUs()==750);
     p.Reset();
-    assert(p.BurstPackets()==4 && p.GapUs()==1000);
+    assert(p.GapUs()==1000 && p.BeforePacket()==0);
+    // A 120-packet frame has 29 gaps, not 30.
+    unsigned waits=0;
+    for(unsigned i=0;i<120;++i) {
+        if(p.BeforePacket()) ++waits;
+        p.OnSent();
+    }
+    assert(waits==29);
+    p.BeginFrame();
+    assert(p.BeforePacket()==0);
     std::cout<<"RTP pacer tests passed\n";
 }
