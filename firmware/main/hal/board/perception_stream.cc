@@ -92,10 +92,13 @@ void PerceptionStream::ReportPace(bool final)
     if(!pace_.frames) return;
     const auto now=esp_timer_get_time();
     if(!final && now-pace_.started_us<1000000) return;
-    ESP_LOGI(kTag,"[TRACK_PACE] session=%lu span_ms=%lu frames=%u sent=%u pressure=%u gaps=%u pace_us=%u retry_us=%u min_us=%d max_us=%d next_us=%d final=%d",
-        static_cast<unsigned long>(session_),static_cast<unsigned long>((now-pace_.started_us)/1000),
+    // Event log redacts everything after " session=" and stores 192 bytes.
+    // Keep this fixed-format diagnostic compact and omit the session field.
+    ESP_LOGI(kTag,"[TRACK_PACE] span_ms=%lu frames=%u sent=%u pressure=%u gaps=%u skip=%u timeout=%u pace_us=%u retry_us=%u min_us=%d max_us=%d next_us=%d final=%d",
+        static_cast<unsigned long>((now-pace_.started_us)/1000),
         static_cast<unsigned>(pace_.frames),static_cast<unsigned>(pace_.sent),
         static_cast<unsigned>(pace_.pressure),static_cast<unsigned>(pace_.waits),
+        static_cast<unsigned>(pace_.skipped),static_cast<unsigned>(pace_.timeouts),
         static_cast<unsigned>(pace_.wait_us),static_cast<unsigned>(pace_.retry_us),
         static_cast<int>(pace_.min_gap_us),static_cast<int>(pace_.max_gap_us),
         static_cast<int>(pacer_.GapUs()),final?1:0);
@@ -155,6 +158,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     unsigned packets=0, pressure=0;
     int error=0;
     pacer_.BeginFrame();
+    retry_wait_.BeginFrame();
     if(pace_.started_us<0) pace_.started_us=started;
     const bool sent=stackchan::rtp_raw::Packetize(raw.data.get(),raw.size,raw.width,raw.height,raw.format,
         metadata,session_,stamp,sequence_,[&](const uint8_t* packet,size_t size) {
@@ -162,12 +166,18 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
             const auto gap=pacer_.BeforePacket();
             const auto pace_started=esp_timer_get_time();
             if(gap>0 && pace_started<retry_deadline_us) {
-                retry_wait_.WaitUntil(retry_deadline_us,gap);
-                const auto elapsed=esp_timer_get_time()-pace_started;
-                ++pace_.waits;
-                pace_.wait_us+=static_cast<uint32_t>(elapsed);
-                if(!pace_.min_gap_us || gap<pace_.min_gap_us) pace_.min_gap_us=gap;
-                pace_.max_gap_us=std::max(pace_.max_gap_us,gap);
+                using WaitResult = stackchan::perception::RetryWait::Result;
+                const auto result=retry_wait_.PaceUntil(retry_deadline_us,gap);
+                if(result==WaitResult::Skipped) {
+                    ++pace_.skipped;
+                } else {
+                    const auto elapsed=esp_timer_get_time()-pace_started;
+                    ++pace_.waits;
+                    if(result==WaitResult::Timeout) ++pace_.timeouts;
+                    pace_.wait_us+=static_cast<uint32_t>(elapsed);
+                    if(!pace_.min_gap_us || gap<pace_.min_gap_us) pace_.min_gap_us=gap;
+                    pace_.max_gap_us=std::max(pace_.max_gap_us,gap);
+                }
             }
             // Only retry a local enqueue failure: a successfully enqueued
             // datagram is never retransmitted. Abandon this frame on overload.

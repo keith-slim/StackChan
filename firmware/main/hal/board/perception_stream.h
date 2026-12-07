@@ -53,7 +53,7 @@ private:
     struct PaceWindow {
         int64_t started_us = -1;
         uint32_t frames = 0, sent = 0, pressure = 0, waits = 0;
-        uint32_t wait_us = 0, retry_us = 0;
+        uint32_t wait_us = 0, retry_us = 0, skipped = 0, timeouts = 0;
         int64_t min_gap_us = 0, max_gap_us = 0;
     } pace_;
 };
