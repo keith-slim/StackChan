@@ -95,6 +95,7 @@ public:
 
     void setSpeech(std::string_view text) override;
     void clearSpeech() override;
+    void refreshGlyphs() override;
     uint32_t presentationRevision() const override { return presentation_.Revision(); }
     bool reservePresentation() override;
     void releaseUnusedPresentation() override { presentation_.ReleaseReservation(); }
@@ -110,6 +111,7 @@ private:
     std::unique_ptr<uitk::lvgl_cpp::Container> _container;
     std::unique_ptr<uitk::lvgl_cpp::Image> _arrow;
     std::unique_ptr<uitk::lvgl_cpp::Container> _bubble;
+    void updateSpeechLayout(const char* text);
     std::unique_ptr<uitk::lvgl_cpp::Label> _text;
     uint32_t _display_duration_ms = 1700;
     stage1::CaptionPresentation presentation_;

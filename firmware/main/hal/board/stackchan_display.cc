@@ -710,6 +710,16 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
 }
 
 
+bool StackChanAvatarDisplay::AddTextGlyphs(const std::vector<TextGlyph>& glyphs, uint8_t bpp)
+{
+    if (!LvglDisplay::AddTextGlyphs(glyphs, bpp)) return false;
+    // Standalone asynchronous glyph batches may arrive after the page.
+    // Refresh only the current caption, without replay or a new revision.
+    DisplayLockGuard lock(this);
+    if (lock && !stackchan::low_battery::Active()) subtitles_.RefreshVisibleGlyphs();
+    return true;
+}
+
 void StackChanAvatarDisplay::SetChatMessage(
     const char* role, const char* content)
 {
@@ -730,6 +740,9 @@ void StackChanAvatarDisplay::SetChatMessage(
     DisplayLockGuard lock(this);
     if (stackchan::low_battery::Active()) return;
 
+    const bool pcm_caption = strcmp(role, "assistant_tts") == 0;
+    const bool assistant = pcm_caption || strcmp(role, "assistant") == 0;
+
     // Boot fallback is a local hint, not an audio-synchronised TTS subtitle.
     // Never park it in the normal assistant queue waiting for SPEAKING.
     if (strcmp(role, "startup_hint") == 0) {
@@ -739,7 +752,7 @@ void StackChanAvatarDisplay::SetChatMessage(
         subtitles_.SetHint(content);
         return;
     }
-    if (strcmp(role, "assistant") == 0 || strcmp(role, "user") == 0 ||
+    if (assistant || strcmp(role, "user") == 0 ||
         strcmp(role, "system") == 0) {
         subtitles_.ClearHint();
     }
@@ -755,7 +768,7 @@ void StackChanAvatarDisplay::SetChatMessage(
 
     // System/ASR/TTS text takes precedence over the short wake greeting.
     if (strcmp(role, "user") == 0 || strcmp(role, "system") == 0 ||
-        strcmp(role, "assistant") == 0)
+        assistant)
         stackchan::stage1::NotifyExternalSpeech();
 
     if (strcmp(role, "user") == 0) {
@@ -771,10 +784,11 @@ void StackChanAvatarDisplay::SetChatMessage(
 
 
     } else if (strcmp(role, "assistant_tick") == 0 ||
-               strcmp(role, "assistant_pause") == 0) {
+               strcmp(role, "assistant_pause") == 0 ||
+               strcmp(role, "assistant_pcm") == 0) {
         subtitles_.OnProgress(role, content);
 
-    } else if (strcmp(role, "assistant") == 0) {
+    } else if (assistant) {
         if (content[0] == '\0') return;
         // The cached reply subtitle is part of the wake prelude, not a
         // model answer that ends the face-discovery greeting.
@@ -801,7 +815,7 @@ void StackChanAvatarDisplay::SetChatMessage(
             }
         }
 
-        subtitles_.Append(content);
+        subtitles_.Append(content, pcm_caption);
 
     }
 }

@@ -214,12 +214,27 @@ void DefaultSpeechBubble::setSpeech(std::string_view text)
 
     // 新しい文章を設定
     _text->setText(text);
+    updateSpeechLayout(text.data());
+    setVisible(true);
+    // Keep captions above the opaque rest face, as before.
+    lv_obj_move_foreground(_container->get());
+}
 
+void DefaultSpeechBubble::refreshGlyphs()
+{
+    if (!presentation_.Visible() || !_text) return;
+    // LVGL null text refreshes the existing label without changing its text.
+    lv_label_set_text(_text->get(), nullptr);
+    updateSpeechLayout(lv_label_get_text(_text->get()));
+}
+
+void DefaultSpeechBubble::updateSpeechLayout(const char* text)
+{
     // 実際のフォントで横幅を測定
     lv_point_t text_size = {};
     lv_text_get_size(
         &text_size,
-        text.data(),
+        text,
         _text->getTextFont(),
         0, 0,
         LV_COORD_MAX,
@@ -268,11 +283,6 @@ void DefaultSpeechBubble::setSpeech(std::string_view text)
         LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
     );
 
-    setVisible(true);
-    // During sleep Stage1's opaque rest face is a later sibling in this
-    // panel. Bring the existing caption above it when new text is shown,
-    // without recreating it or changing the subtitle/PCM timing.
-    lv_obj_move_foreground(_container->get());
 }
 
 void DefaultSpeechBubble::clearSpeech()

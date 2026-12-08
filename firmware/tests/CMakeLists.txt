@@ -193,3 +193,8 @@ add_executable(speech_text_log_test speech_text_log_test.cpp)
 target_include_directories(speech_text_log_test PRIVATE ../main)
 target_compile_features(speech_text_log_test PRIVATE cxx_std_17)
 add_test(NAME speech_text_log_test COMMAND $<TARGET_FILE:speech_text_log_test>)
+
+add_executable(subtitle_timing_test subtitle_timing_test.cpp)
+target_include_directories(subtitle_timing_test PRIVATE ../main)
+target_compile_features(subtitle_timing_test PRIVATE cxx_std_17)
+add_test(NAME subtitle_timing_test COMMAND $<TARGET_FILE:subtitle_timing_test>)

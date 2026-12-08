@@ -14,7 +14,8 @@ public:
     void FinishPlayback();
     void ClearForLowBattery();
     void OnProgress(const char* role, const char* content);
-    void Append(const char* content);
+    void Append(const char* content, bool pcm_sync = false);
+    void RefreshVisibleGlyphs();
     bool KeepReviewOnClear() const;
     void SetHint(const char* text);
     void ClearHint() { startup_hint_text_.clear(); hint_revision_ = 0; }
@@ -24,6 +25,13 @@ private:
     void AdvanceSubtitle();
     void AdvanceLiveSubtitle(uint32_t played_ms, bool at_phrase_boundary);
     void BeginSubtitleReview();
+    enum class TraceKind : uint8_t { Receive, Present };
+    struct TraceRecord { TraceKind kind; uint32_t bytes, played_ms, target_ms, tick_ms; };
+    struct TraceBuffer { TraceRecord records[32]; uint32_t count = 0, dropped = 0; };
+    TraceBuffer* subtitle_trace_ = nullptr; // lazily allocated, PSRAM only
+    bool trace_attempted_ = false;
+    void RecordTrace(TraceKind kind, uint32_t bytes, uint32_t played_ms, uint32_t target_ms);
+    void FlushTrace(const char* reason);
     using SubtitleText = std::basic_string<char, std::char_traits<char>,
                                            stackchan::memory::PsramAllocator<char>>;
     // Only the local fallback hint is tracked, so its five-second timeout
@@ -48,6 +56,7 @@ private:
     // not to the completed response's unread review queue.
     bool subtitle_prestart_queued_ = false;
     bool subtitle_playback_started_ = false;
+    bool subtitle_pcm_sync_ = false;
     bool subtitle_playback_synced_ = false;
 };
 } // namespace stackchan::stage1

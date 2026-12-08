@@ -3,6 +3,8 @@
 #include <stackchan/config/low_battery.h>
 #include "../../events/core/controller_events.h"
 #include "caption_presentation.h"
+#include "subtitle_timing.h"
+#include <new>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <algorithm>
@@ -17,8 +19,40 @@ bool SubtitleController::PresentationPending()
 {
     return !ManagedEvents().ResourcesAvailable(CaptionPresentation::kResource);
 }
+void SubtitleController::RecordTrace(TraceKind kind, uint32_t bytes, uint32_t played_ms, uint32_t target_ms)
+{
+    if (!trace_attempted_) {
+        trace_attempted_ = true;
+        void* storage = heap_caps_malloc(sizeof(TraceBuffer), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (storage) subtitle_trace_ = new (storage) TraceBuffer{};
+    }
+    if (!subtitle_trace_) return; // do not fall back to internal RAM
+    auto& trace = *subtitle_trace_;
+    if (trace.count < 32) trace.records[trace.count++] = {kind, bytes, played_ms, target_ms, lv_tick_get()};
+    else ++trace.dropped;
+}
+void SubtitleController::FlushTrace(const char* reason)
+{
+    if (subtitle_trace_) {
+        auto& trace = *subtitle_trace_;
+        ESP_LOGI(TAG, "[SUBTITLE_DIAG] phase=summary reason=%s count=%lu dropped=%lu",
+                 reason, static_cast<unsigned long>(trace.count), static_cast<unsigned long>(trace.dropped));
+        for (uint32_t i = 0; i < trace.count; ++i) {
+            const auto& r = trace.records[i];
+            ESP_LOGI(TAG, "[SUBTITLE_DIAG] phase=%s bytes=%lu pcm_ms=%lu target_ms=%lu tick_ms=%lu",
+                     r.kind == TraceKind::Receive ? "rx_dispatch" : "present_request",
+                     static_cast<unsigned long>(r.bytes), static_cast<unsigned long>(r.played_ms),
+                     static_cast<unsigned long>(r.target_ms), static_cast<unsigned long>(r.tick_ms));
+        }
+        subtitle_trace_->~TraceBuffer();
+        heap_caps_free(subtitle_trace_);
+        subtitle_trace_ = nullptr;
+    }
+    trace_attempted_ = false;
+}
 void SubtitleController::ResetSubtitleQueue()
 {
+    FlushTrace("reset");
     subtitle_queue_.clear();
     presentation_revision_ = 0;
     if (GetStackChan().hasAvatar()) GetStackChan().avatar().releaseUnusedSpeechPresentation();
@@ -27,6 +61,7 @@ void SubtitleController::ResetSubtitleQueue()
     subtitle_reviewing_ = false;
     subtitle_preview_shown_ = false;
     subtitle_playback_started_ = false;
+    subtitle_pcm_sync_ = false;
     subtitle_playback_synced_ = false;
     subtitle_next_playback_ms_ = 0;
     subtitle_latest_playback_ms_ = 0;
@@ -146,20 +181,34 @@ void SubtitleController::AdvanceLiveSubtitle(uint32_t played_ms, bool at_phrase_
     if ((!subtitle_speaking_ && !subtitle_prestart_queued_) || subtitle_queue_.empty()) return;
     if (subtitle_playback_started_) {
         const uint32_t target = subtitle_next_playback_ms_ +
-            (at_phrase_boundary ? 0u : 300u);
-        if (static_cast<int32_t>(played_ms - target) < 0) return;
+            (subtitle_pcm_sync_ || at_phrase_boundary ? 0u : 300u);
+        if (!subtitle_timing::Due(played_ms, target)) return;
     }
 
+    auto& avatar = GetStackChan().avatar();
+    const auto previous_revision = avatar.speechRevision();
+    avatar.setSpeech(subtitle_queue_.front().c_str());
+    const auto current_revision = avatar.speechRevision();
+    // Retain a prepared page if the existing presentation lease refused it.
+    if (subtitle_pcm_sync_ && current_revision == previous_revision) return;
     auto text = std::move(subtitle_queue_.front());
     subtitle_queue_.pop_front();
-    GetStackChan().avatar().setSpeech(text.c_str());
-    presentation_revision_ = GetStackChan().avatar().speechRevision();
+    presentation_revision_ = current_revision;
 
     const bool first = !subtitle_playback_started_;
     subtitle_playback_started_ = true;
     subtitle_playback_synced_ = true;
     subtitle_preview_shown_ = true;
 
+    if (subtitle_pcm_sync_) {
+        const uint32_t target = first ? 0 : subtitle_next_playback_ms_;
+        RecordTrace(TraceKind::Present, static_cast<uint32_t>(text.size()), played_ms, target);
+        subtitle_next_playback_ms_ = subtitle_timing::NextGeneratedDeadline(
+            target, std::string_view(text.data(), text.size()));
+        return;
+    }
+
+    // Local cached replies and other legacy paths retain their timing.
     uint32_t duration = 0;
     for (unsigned char c : text) {
         if ((c & 0xC0) != 0x80) duration += c < 0x80 ? 60u : 175u;
@@ -203,13 +252,14 @@ void SubtitleController::BeginPlayback()
         ResetSubtitleQueue();
     }
     subtitle_speaking_ = true;
-    if (!subtitle_playback_started_) AdvanceLiveSubtitle(0, false);
+    if (!subtitle_pcm_sync_ && !subtitle_playback_started_) AdvanceLiveSubtitle(0, false);
 }
 void SubtitleController::FinishPlayback()
 {
     if (subtitle_speaking_) {
         subtitle_speaking_ = false;
         subtitle_preview_shown_ = false;
+        FlushTrace("audio_finished");
         BeginSubtitleReview();
     }
 }
@@ -222,17 +272,20 @@ void SubtitleController::ClearForLowBattery()
 void SubtitleController::OnProgress(const char* role, const char* content)
 {
     if (!subtitle_speaking_) return;
+    const bool pcm = strcmp(role, "assistant_pcm") == 0;
+    if (!pcm && subtitle_pcm_sync_) return;
     const bool at_phrase_boundary = strcmp(role, "assistant_pause") == 0;
     char* end = nullptr;
     const auto played = std::strtoul(content, &end, 10);
     if (end == content || *end != '\0') return;
     const uint32_t played_ms = static_cast<uint32_t>(played);
+    if (pcm) subtitle_pcm_sync_ = true;
     // Preserve the audio timeline for subsequent pages, even when text
     // arrives before the first PCM progress callback.
     subtitle_latest_playback_ms_ = played_ms;
     AdvanceLiveSubtitle(played_ms, at_phrase_boundary);
 }
-void SubtitleController::Append(const char* content)
+void SubtitleController::Append(const char* content, bool pcm_sync)
 {
     auto& stackchan = GetStackChan();
     if (!subtitle_speaking_ && !subtitle_prestart_queued_) {
@@ -246,7 +299,8 @@ void SubtitleController::Append(const char* content)
         subtitle_prestart_queued_ = true;
     }
 
-    if (!stackchan.avatar().reserveSpeechPresentation()) return;
+    if (pcm_sync) subtitle_pcm_sync_ = true;
+    if (!stackchan.avatar().reserveSpeechPresentation() && !subtitle_pcm_sync_) return;
 
     // Diagnostic only: sample the first text packet's parsing/queueing
     // allocations. No changes to allocator, containers, or TTS timing.
@@ -286,9 +340,22 @@ void SubtitleController::Append(const char* content)
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
     }
 
-    // Show the first phrase on the TTS text handoff, not the first PCM
-    // progress tick. Subsequent pages retain the existing PCM pacing.
-    if (!subtitle_playback_started_) AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
+    if (subtitle_pcm_sync_) {
+        // Record main-task dispatch, not the provider's network timestamp.
+        // A real pre-write PCM notification is required to consume a page.
+        RecordTrace(TraceKind::Receive, static_cast<uint32_t>(incoming.size()),
+                    subtitle_latest_playback_ms_, subtitle_next_playback_ms_);
+    } else if (!subtitle_playback_started_) {
+        AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
+    }
+}
+void SubtitleController::RefreshVisibleGlyphs()
+{
+    auto& stackchan = GetStackChan();
+    if (!presentation_revision_ || !stackchan.hasAvatar() ||
+        stackchan.avatar().speechRevision() != presentation_revision_) return;
+    const auto& bubble = stackchan.avatar().getKeyElements().speechBubble;
+    if (bubble) bubble->refreshGlyphs();
 }
 bool SubtitleController::KeepReviewOnClear() const
 {

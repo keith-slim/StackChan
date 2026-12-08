@@ -31,6 +31,7 @@ public:
     virtual uint32_t presentationRevision() const { return 0; }
     virtual bool reservePresentation() { return true; }
     virtual void releaseUnusedPresentation() {}
+    virtual void refreshGlyphs() {}
 
     virtual void setTextFont(void* font)
     {
