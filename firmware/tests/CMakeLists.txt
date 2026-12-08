@@ -188,3 +188,8 @@ add_executable(rtp_pacer_test rtp_pacer_test.cpp)
 target_include_directories(rtp_pacer_test PRIVATE ../main)
 target_compile_features(rtp_pacer_test PRIVATE cxx_std_17)
 add_test(NAME rtp_pacer_test COMMAND rtp_pacer_test)
+
+add_executable(speech_text_log_test speech_text_log_test.cpp)
+target_include_directories(speech_text_log_test PRIVATE ../main)
+target_compile_features(speech_text_log_test PRIVATE cxx_std_17)
+add_test(NAME speech_text_log_test COMMAND $<TARGET_FILE:speech_text_log_test>)
