@@ -33,6 +33,110 @@ ctest --test-dir build-host-tests --output-on-failure
 idf.py flash
 ```
 
+## Custom firmware (`budoux`)
+
+This firmware integrates the `tts-sync` branch of
+[keith-slim/xiaozhi-esp32](https://github.com/keith-slim/xiaozhi-esp32/tree/tts-sync)
+and the `ja-localization` branch of
+[keith-slim/stackchan-ai-server](https://github.com/keith-slim/stackchan-ai-server/tree/ja-localization).
+The dependency revision in [repos.json](repos.json) is authoritative.
+Do not independently advance the firmware's nested voice checkout to a newer
+branch head.
+
+### Updating an existing checkout
+
+Run from the firmware directory with the ESP-IDF v6.1 development environment
+configured:
+
+```powershell
+git pull --ff-only origin budoux
+python fetch_repos.py
+idf.py build
+idf.py flash
+```
+
+The dependency script refuses a dirty pinned checkout or a non-fast-forward
+update. Preserve local changes and inspect the history instead of forcing it.
+Documentation-only commits do not require rebuilding or updating dependencies.
+
+### Speech and audio lifecycle
+
+Normal conversation, autonomous speech, wake greetings and sleep sounds use
+the existing managed speech/transport paths. Exact event receipts and generation
+checks distinguish queued, connecting, playing, draining and terminal events.
+Wake cleanup keeps its exclusions until the wake event has retired. Quiet mode
+continues to suppress autonomous speech without blocking explicit conversation.
+RTP and perception are separate from the voice runtime.
+
+The pinned runtime implements PCM/resampler and outgoing Opus buffer reuse,
+targeted queue notifications, bounded send dispatch (up to eight packets or
+a 10 ms soft budget), adjacent playback-progress coalescing, and asynchronous
+WebSocket opening for StackChan. Connection workers prefer PSRAM stacks; a
+synchronous fallback remains if worker allocation fails. The TCP connect and
+physical close operations are not guaranteed to be instantly cancelable.
+The main audio queue capacities and Opus frame duration are unchanged.
+
+### Dream remarks (Gemini Live)
+
+- A nap records at most one eligible completed dream/sleep-talk pair. The motif
+  is fixed when sleep talk is requested; the actual transcript is tied to the
+  exact successful playback receipt. Dreamless or failed sleep talk is not
+  substituted for the saved pair.
+- Only natural timer wake from a nap is eligible, with a configured timer
+  greeting and quiet mode inactive. The conditional selection probability is
+  30%, not 30% of all naps.
+- The existing follow-up lifecycle waits for successful wake greeting,
+  completion of wake cleanup and subtitle presentation, then two seconds of
+  idle time. Interruption, quiet mode, unsuccessful parent speech or timeout
+  cancels the follow-up.
+- Send `dream_remark` through the normal `speak` request with context such as
+  `夢：プリン\n寝言：もうひとくちだけ……`. The server generates a short
+  new remark from both fields rather than reading a fixed sentence.
+- Transcript and queued dream context use bounded PSRAM storage; no new
+  dedicated worker or large resident internal-RAM text buffer is needed.
+  The existing 512-byte wire limit applies to the entire UTF-8 context.
+  Missing/oversize context or PSRAM allocation failure skips the remark rather
+  than falling back to internal RAM or inventing a transcript.
+
+The AI server must include dream-generation support from commit
+[`884e210`](https://github.com/keith-slim/stackchan-ai-server/commit/884e210004820ad7de831ddc9c4be4aa2ef100c9)
+(or a compatible later revision). If that version is already deployed, no
+server update is required for this firmware change.
+
+### Subtitles / speech bubbles
+
+The first TTS phrase is displayed on receipt of `tts/sentence_start` text
+rather than waiting for a PCM progress tick. Later pages remain synchronized
+to PCM progress and phrase boundaries. A first page displayed before SPEAKING
+is preserved on the state transition, not queued again for playback or review.
+The post-speech review retains only unread pages and the last displayed page
+for its reading interval. Dream context is input to Gemini Live, not a
+locally displayed fixed remark.
+
+### Diagnostics and regression checks
+
+Inspect grouped speech events and `[SPEECH]`, `[SUBTITLE]`, `[WS_CONNECT]`
+and audio/memory diagnostics for connection, playback and cleanup. A successful
+request or server stream completion alone does not prove physical playback.
+Check the exact event's terminal playback result.
+
+After flashing, verify normal conversation, quiet mode, nap sleep talk,
+timer/touch/wake-word wake, dream follow-up cancellation, first-page timing and
+absence of duplicate subtitles. Also verify servo/face arbitration, camera/RTP
+and long-running internal heap/maximum contiguous block. Host tests are not
+a substitute for ESP-IDF builds or physical-device checks; no numerical RAM
+or latency improvement is guaranteed by the refactor alone.
+
+The dream-context test is part of the CMake host suite above. The additional
+`dream_remark_memory_test.cpp` is a standalone host regression test using
+test-only PSRAM allocation stubs (not yet registered in CTest). With a host
+G++ compiler and the pinned dependency fetched, run from `firmware`:
+
+```bash
+g++ -std=c++17 -pthread -Itests/dream_remark_stubs -Imain -Ixiaozhi-esp32/main tests/dream_remark_memory_test.cpp -o dream_remark_memory_test
+./dream_remark_memory_test
+```
+
 ### Voice photo recognition (Gemini Live)
 
 The self-hosted camera voice command reuses the existing

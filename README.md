@@ -6,6 +6,36 @@ Here are StackChan related open-source resources, including source code of the S
 
 Update of this repo could be a little late than the released firmware and mobile app. 
 
+## This fork — `budoux`
+
+This branch is the custom M5Stack CoreS3 StackChan firmware, distinct from
+[S3-stackchan](https://github.com/keith-slim/S3-stackchan). The upstream product
+description below is retained for reference.
+
+- Self-hosted Gemini Live voice interaction, autonomous utterances, quiet mode,
+  sleep/wake greetings, sleep talk and dream remarks.
+- Managed speech, face, subtitle and motion lifecycles; event-oriented diagnostics.
+- Dream remarks are generated from the most recent eligible dream and actual
+  successfully played sleep-talk transcript, not fixed phrases. Natural timer
+  wake and the existing 30% conditional selection are retained.
+- First subtitle page appears on receipt of TTS text; later pages follow PCM
+  progress, and only unread pages are reviewed after playback.
+- Audio buffer reuse, targeted task wakeups, bounded send batches and asynchronous
+  WebSocket opening are supplied by the pinned voice dependency.
+
+### Firmware and companion services
+
+| Component | Branch / location |
+| --- | --- |
+| Firmware | [firmware](firmware/README.md) (`budoux`) |
+| Voice runtime | [keith-slim/xiaozhi-esp32](https://github.com/keith-slim/xiaozhi-esp32/tree/tts-sync) (`tts-sync`, pinned in [repos.json](firmware/repos.json)) |
+| AI server | [keith-slim/stackchan-ai-server](https://github.com/keith-slim/stackchan-ai-server/tree/ja-localization) (`ja-localization`) |
+| Face/body perception | [keith-slim/stackchan-perception](https://github.com/keith-slim/stackchan-perception) |
+
+See the [firmware README](firmware/README.md) for build/update commands, feature
+conditions, memory policy and verification limits. The custom features described
+here are not claims about upstream releases or all supported boards.
+
 ----
 
 <img src="https://cdn.shopify.com/s/files/1/0056/7689/2250/files/5a589623895f65487717894d9240f6b8.png" width="60%">
