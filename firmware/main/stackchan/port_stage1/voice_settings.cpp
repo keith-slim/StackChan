@@ -27,7 +27,7 @@ private:
 VoiceSettingsManager settings_manager;
 }
 bool Valid(const Settings& s) {
-    if (s.mouth_percent < speech_mouth::MIN_PERCENT || s.mouth_percent > speech_mouth::MAX_PERCENT ||
+    if (s.conversation_remark_percent > 100 || s.mouth_percent < speech_mouth::MIN_PERCENT || s.mouth_percent > speech_mouth::MAX_PERCENT ||
         s.snore_min < 1 || s.snore_min > s.snore_max || s.snore_max > 3600 ||
         s.talk_min < 1 || s.talk_min > s.talk_max || s.talk_max > 3600 ||
         s.monologue_min < 1 || s.monologue_min > s.monologue_max ||
@@ -77,6 +77,7 @@ bool VoiceSettingsManager::Init() {
     nvs_get_u8(h,"monoenable",&monologue_enabled);
     current->monologue_enabled = monologue_enabled != 0;
     nvs_get_u8(h,"mouthpct",&current->mouth_percent);
+    nvs_get_u8(h,"remarkpct",&current->conversation_remark_percent);
     nvs_close(h);
     if (!Valid(*current)) {
         ESP_LOGW("STAGE1-VOICE","invalid NVS voice settings; restoring defaults in RAM");
@@ -108,6 +109,7 @@ bool VoiceSettingsManager::Save(const Settings& s, bool explicit_wake_reply_save
     if(err==ESP_OK)err=nvs_set_u16(h,"monohi",s.monologue_max);
     if(err==ESP_OK)err=nvs_set_u8(h,"monoenable",s.monologue_enabled?1:0);
     if(err==ESP_OK)err=nvs_set_u8(h,"mouthpct",s.mouth_percent);
+    if(err==ESP_OK)err=nvs_set_u8(h,"remarkpct",s.conversation_remark_percent);
     if(err==ESP_OK)err=nvs_commit(h);
     nvs_close(h);
     if(err==ESP_OK) {

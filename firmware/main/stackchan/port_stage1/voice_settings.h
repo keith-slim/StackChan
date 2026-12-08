@@ -19,6 +19,7 @@ struct Settings {
     uint16_t talk_min = 60, talk_max = 180;
     uint16_t monologue_min = 5, monologue_max = 20;
     bool monologue_enabled = true;
+    uint8_t conversation_remark_percent = 5; // 0 disables; 100 always selects an eligible remark.
     uint8_t mouth_percent = 100; // PCM lip-size, 30..100%.
 };
 bool Init();   // Lazily allocate persistent settings in SPIRAM.

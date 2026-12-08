@@ -171,6 +171,10 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="buttons"><button type="button" id="testMonologue">独り言を今すぐテスト</button></div>
 <p id="testMonologueStatus" class="status" role="status">待機中</p>
 </section>
+<section class="card"><h2>さっきの話のひと言</h2>
+<label>発生率（%）<input name="conversation_remark_percent" type="number" min="0" max="100" step="1" value="5" required></label>
+<small>通常会話終了後45～75秒で1回抽選します。0%で無効、100%で発話条件を満たす場合に毎回発生。独り言無効・お黙りモード中は発生しません。</small>
+</section>
 <section class="card"><h2>口パク大きさ</h2>
 <label for="mouthPercent">PCM連動の口の開き具合 <output id="mouthValue">100%</output></label>
 <input name="mouth_percent" id="mouthPercent" type="range" min="30" max="100" step="1" value="100" style="width:100%;max-width:19rem">
@@ -480,7 +484,7 @@ rgbActions.addEventListener('click',async e=>{
  finally{buttons.forEach(b=>b.disabled=false);}
 });
 const voiceForm=document.getElementById('voiceSettings'),v=voiceForm.elements;
- const voiceStatus=document.getElementById('voiceStatus'),voiceFields=['morning','bedtime','touch','wake_word','wake_reply','timer','snore','sleep_talk_prompt','snore_min','snore_max','talk_min','talk_max','monologue_enabled','monologue_prompt','monologue_min','monologue_max','mouth_percent'];
+ const voiceStatus=document.getElementById('voiceStatus'),voiceFields=['morning','bedtime','touch','wake_word','wake_reply','timer','snore','sleep_talk_prompt','snore_min','snore_max','talk_min','talk_max','monologue_enabled','monologue_prompt','monologue_min','monologue_max','mouth_percent','conversation_remark_percent'];
 const wakeReplyStatus=document.getElementById('wakeReplyStatus');
 const wakeReplyLabels={disabled:'返事なし',waiting:'音源作成待ち（開始要求受付済み）',
  waiting_power:'音源作成待ち（低電力保護中）',waiting_startup:'音源作成待ち（起動処理中）',
@@ -552,7 +556,7 @@ voiceForm.addEventListener('submit',async e=>{
   if(enc.encode(v[field].value).length>max){voiceStatus.textContent=field+'は'+max+'バイト以内にしてください';return;}
  }
   const data={};for(const field of voiceFields)data[field]=field==='monologue_enabled'?v[field].checked:
-   ['snore_min','snore_max','talk_min','talk_max','monologue_min','monologue_max','mouth_percent'].includes(field)?Number(v[field].value):v[field].value;
+   ['snore_min','snore_max','talk_min','talk_max','monologue_min','monologue_max','mouth_percent','conversation_remark_percent'].includes(field)?Number(v[field].value):v[field].value;
  const submit=voiceForm.querySelector('button[type="submit"]');
  submit.disabled=true;
  ++wakeReplyPoll;
@@ -1938,6 +1942,7 @@ esp_err_t ReadVoice(httpd_req_t* req) {
             cJSON_AddNumberToObject(json, "monologue_min", c->monologue_min);
             cJSON_AddNumberToObject(json, "monologue_max", c->monologue_max);
             cJSON_AddNumberToObject(json, "mouth_percent", c->mouth_percent);
+            cJSON_AddNumberToObject(json, "conversation_remark_percent", c->conversation_remark_percent);
         }
     }
     char* text = cJSON_PrintUnformatted(json);
@@ -2000,7 +2005,8 @@ esp_err_t WriteVoice(httpd_req_t* req) {
     }
     const auto* c = root;
     int snore_lo=0, snore_hi=0, talk_lo=0, talk_hi=0, monologue_lo=0, monologue_hi=0;
-    int mouth_percent=100;
+    int mouth_percent=100, remark_percent=5;
+    const auto* remark_size=cJSON_GetObjectItemCaseSensitive(c,"conversation_remark_percent");
     const auto* mouth_size=cJSON_GetObjectItemCaseSensitive(c,"mouth_percent");
     const auto* wake_reply=cJSON_GetObjectItemCaseSensitive(c,"wake_reply");
     const auto* monologue_enabled = cJSON_IsObject(c) ?
@@ -2020,7 +2026,8 @@ esp_err_t WriteVoice(httpd_req_t* req) {
         Uint(c,"talk_min",1,3600,1,talk_lo) && Uint(c,"talk_max",1,3600,1,talk_hi) &&
         Uint(c,"monologue_min",1,1440,1,monologue_lo) &&
         Uint(c,"monologue_max",1,1440,1,monologue_hi) &&
-        (!mouth_size || Uint(c,"mouth_percent",30,100,1,mouth_percent));
+        (!mouth_size || Uint(c,"mouth_percent",30,100,1,mouth_percent)) &&
+        (!remark_size || Uint(c,"conversation_remark_percent",0,100,1,remark_percent));
     draft->snore_min=snore_lo; draft->snore_max=snore_hi;
     draft->talk_min=talk_lo; draft->talk_max=talk_hi;
     draft->monologue_enabled=cJSON_IsTrue(monologue_enabled);
@@ -2032,6 +2039,8 @@ esp_err_t WriteVoice(httpd_req_t* req) {
         if (!mouth_size && voice::Current()) mouth_percent=voice::Current()->mouth_percent;
         if (!wake_reply && voice::Current())
             std::memcpy(draft->wake_reply, voice::Current()->wake_reply, sizeof(draft->wake_reply));
+        if (!remark_size && voice::Current()) remark_percent=voice::Current()->conversation_remark_percent;
+        draft->conversation_remark_percent=static_cast<uint8_t>(remark_percent);
         draft->mouth_percent=static_cast<uint8_t>(mouth_percent);
         if (voice::Valid(*draft)) saved=voice::Save(*draft, wake_reply != nullptr);
     }
