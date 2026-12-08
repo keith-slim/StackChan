@@ -38,6 +38,15 @@ for(let type=1;type<lifecycleNames.length;type++){
 }
 assert.equal(logEntryCategory(e(1,1,line('start',1,0,99,'running',0))),'イベント（種類不明）');
 assert.equal(logEntryCategory({category:'音声',message:'[TTS_DIAG] example'}),'音声');
+// Generated text attaches by exact event ID, not the active legacy row
+// or arbitrary metadata-looking content inside the transcript.
+const transcript=e(8,15,'[SPEECH] kind=conversation phase=subtitle managed_id=20 text=本文 session=abc managed_id=999');
+const childText=e(4,12,'[SPEECH] kind=wake_reply phase=subtitle managed_id=21 text=よんだ？');
+const withText=tagged.slice();withText.splice(3,0,childText);withText.splice(8,0,transcript);
+withText.forEach((record,i)=>{record.sequence=i+1;record.uptime_ms=i+1;});
+const gt=groupNormalLogs(withText);assert.equal(gt.length,1);assert.equal(gt[0].events.length,withText.length);
+assert.ok(gt[0].events.includes(transcript)&&gt[0].events.includes(childText));
+assert.equal(gt[0].turns,1);assert.equal(managedDetailId(transcript.message),'20');
 assert.equal(logGroupCategory(tg[0]),'会話');
 assert.equal(logGroupCategory(sk[0]),'小芝居');
 console.log('Web lifecycle grouping tests passed');

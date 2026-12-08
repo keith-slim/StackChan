@@ -1,5 +1,6 @@
 #include "event_log.h"
 #include "lifecycle_log_policy.h"
+#include "speech_text_log.h"
 #include "../events/core/event_manager.h"
 
 #include "hal/board/hal_bridge.h"
@@ -45,8 +46,8 @@ struct Rule {
     Category category;
 };
 
-// 固定書式だけを記録する。通常会話の本文・接続情報・APIキーは収集しない。
-// 天気発話だけは独立イベントの定型文と生成された字幕を記録する。
+// 固定書式だけを捕捉する。発話本文は専用のイベントID付き経路で記録する。
+// 接続情報・APIキー・認識したユーザー音声の本文はこの経路に追加しない。
 constexpr Rule kRules[] = {
     {"[EVENT] ", Group::Events, Category::Lifecycle},
     {"[SERVO_EVENT] ", Group::Servo, Category::Lifecycle},
@@ -95,6 +96,7 @@ public:
     Status GetStatus(Group group);
     bool ReadArchive(Group group, Snapshot& snapshot);
     static int CaptureEntry(const char* format, va_list args);
+    void RecordSpeechText(uint32_t id, const char* kind, const char* text);
 private:
     Ring& GetRing(Queue queue);
     void Record(Group group, Category category, const char* message);
@@ -118,6 +120,12 @@ int LogManager::CaptureEntry(const char* format, va_list args) {
 }
 
 Ring& LogManager::GetRing(Queue queue) { return rings[Index(queue)]; }
+
+void LogManager::RecordSpeechText(uint32_t id, const char* kind, const char* text) {
+    ForEachSpeechText<sizeof(Entry::message)>(id, kind, text, [this](const char* line) {
+        Record(Group::Events, Category::Speech, line);
+    });
+}
 
 void LogManager::Record(Group group, Category category, const char* message) {
     // Keep routine idle expressions and memory diagnostics in the SD export
@@ -321,6 +329,10 @@ Status LogManager::GetStatus(Group group) {
 
 bool LogManager::ReadArchive(Group group, Snapshot& snapshot) { return Save(group, &snapshot); }
 
+void RecordSpeechText(uint32_t id, const char* kind, const char* text) {
+    log_manager.RecordSpeechText(id, kind, text);
+}
+
 void Start() { log_manager.Start(); }
 void Poll() { log_manager.Poll(); }
 Snapshot Recent(Group group) { return log_manager.Recent(group); }
@@ -425,3 +437,7 @@ void RecordEventLifecycle(const events::LifecycleRecord& record) {
                  phase, id, parent, kind, result, elapsed, acquired, held);
 }
 } // namespace stackchan::stage1
+
+extern "C" void stackchan_record_speech_text(uint32_t id, const char* kind, const char* text) {
+    stackchan::stage1::event_log::RecordSpeechText(id, kind, text);
+}

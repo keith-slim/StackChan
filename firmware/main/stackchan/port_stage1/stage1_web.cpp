@@ -288,7 +288,7 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <button type="button" data-log-group="events" aria-pressed="true">通常ログ</button><button type="button" data-log-group="servo" aria-pressed="false">サーボログ</button>
 <button type="button" id="logRefresh">更新</button><button type="button" id="logDownload">SD履歴をダウンロード</button>
 </div>
-<small>起動後の通常ログ・サーボログをそれぞれ直近最大1000件からまとめて、新しい順に表示します。メモリ診断はWeb表示に含めず、SD履歴にのみ保存します。SDにはそれぞれ最大1万件を保存します。ダウンロードは発話・会話が終わってから実行してください。</small>
+<small>起動後の通常ログ・サーボログをそれぞれ直近最大1000件からまとめて、新しい順に表示します。メモリ診断はWeb表示に含めず、SD履歴にのみ保存します。SDにはそれぞれ最大1万件を保存します。発話文（受信）もイベント内に記録します。実際に再生された範囲は終了結果・音声診断と合わせて確認してください。ダウンロードには発話本文が含まれます。ダウンロードは発話・会話が終わってから実行してください。</small>
 <p id="logStorage" class="status" role="status"></p>
 <div id="logScroll" class="log-scroll" tabindex="0" role="region" aria-label="動作履歴の一覧"><table class="log-table">
 <thead><tr><th scope="col">日時</th><th scope="col">分類</th><th scope="col">内容</th></tr></thead><tbody id="logEntries"></tbody>
@@ -1286,6 +1286,12 @@ function groupNormalLogs(events){
    }
    continue;
   }
+  // Text is a detail of its exact managed event, never a new speech start.
+  const spoken=text.match(/^\[SPEECH\] kind=(\w+) phase=subtitle managed_id=(\d+) text=/);
+  if(spoken){
+   const owner=managed.get(epochs.get(event)+':'+spoken[2]);
+   if(owner){owner.events.push(event);continue;}
+  }
   const speech=text.match(/^\[SPEECH\] kind=(\w+) phase=(\w+)/);
   if(speech){
    const [,kind,phase]=speech;
@@ -1506,7 +1512,8 @@ function logGroupCategory(item){
 }
 function logDetail(entry){
  const line=document.createElement('div'),time=document.createElement('time');line.className='log-line';
- time.textContent=logTime(entry);line.append(time,'　'+logEntryCategory(entry)+'　'+entry.message);
+ const spoken=entry.message.match(/^\[SPEECH\] kind=\w+ phase=subtitle managed_id=\d+ text=(.*)$/);
+ time.textContent=logTime(entry);line.append(time,spoken?'　発話文（受信）　'+spoken[1]:'　'+logEntryCategory(entry)+'　'+entry.message);
  return line;
 }
 function renderLogEntries(events,group){
