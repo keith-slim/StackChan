@@ -174,6 +174,7 @@ class LTR5XX {
     bool begin(Ltr5xx_Init_Basic_Para *init_base_para);
     bool begin(Ltr5xx_Init_Interrupt_Para *init_interrupt_para);
     bool setPsMode(uint8_t mode);
+    bool setPsSaturationIndicator(bool enabled);
     bool getPsValue(uint16_t& value, bool* saturated = nullptr);
     bool setAlsMode(uint8_t mode);
     // Raw channels, not lux. CH0 includes visible + IR; CH1 primarily IR.

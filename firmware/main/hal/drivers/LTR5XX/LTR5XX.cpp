@@ -307,6 +307,13 @@ bool LTR5XX::setPsMode(uint8_t mode) {
     return ltr5xx_write(LTR5XX_PS_CONTR_REG, &write_reg, 1);
 }
 
+bool LTR5XX::setPsSaturationIndicator(bool enabled) {
+    uint8_t value;
+    if (!ltr5xx_read(LTR5XX_PS_CONTR_REG, &value, 1)) return false;
+    value = enabled ? (value | 0x20) : (value & ~0x20);
+    return ltr5xx_write(LTR5XX_PS_CONTR_REG, &value, 1);
+}
+
 bool LTR5XX::getPsValue(uint16_t& value, bool* saturated) {
     uint8_t buffer[2]{};
     if (!ltr5xx_read(LTR5XX_PS_DATA_LOW_REG, buffer, sizeof(buffer))) return false;

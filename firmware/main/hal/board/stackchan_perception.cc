@@ -1,4 +1,5 @@
 #include "stackchan_perception.h"
+#include <stackchan/port_stage1/sensor_monitor.h>
 #include "perception_stream.h"
 #include "perception_contention.h"
 #include "wake_doa_job.h"
@@ -494,6 +495,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                                               body_target_x, body_target_y, body_score, valid_frame, gaze);
         const bool current_frame = generation == stackchan::stage1::PerceptionGeneration() &&
             stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
+        stackchan::stage1::sensors::NoteVision(context.frame, frame_started_us / 1000,
+            valid_frame && current_frame, valid_frame && current_frame && face_detected && score >= kMinimumFaceScore,
+            valid_frame && current_frame && body_score >= kMinimumBodyScore);
         const auto age_ms = static_cast<unsigned long>((esp_timer_get_time() - frame_started_us) / 1000);
         if (initial_view_pending && !initial_valid_logged) {
             initial_valid_logged = valid_frame && current_frame;

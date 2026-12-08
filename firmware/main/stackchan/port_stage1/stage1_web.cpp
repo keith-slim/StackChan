@@ -8,6 +8,8 @@
 #include "voice_client.h"
 #include "quiet_mode.h"
 #include "environment.h"
+#include "sensor_monitor.h"
+#include <cmath>
 #include "setup_web.h"
 #include <stackchan/services/settings/settings_manager.h>
 #include <stackchan/config/perception_rate.h>
@@ -104,7 +106,7 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 </style></head><body>
 <div class="app"><aside class="sidebar"><strong class="brand">StackChan</strong>
 <nav aria-label="設定メニュー">
-<a href="#daily" data-page="daily">日常・睡眠</a><a href="#voice" data-page="voice">音声・文言</a><a href="#conversation" data-page="conversation">会話・音声入力</a><a href="#quiet" data-page="quiet">お黙り</a><a href="#environment" data-page="environment">天気・位置</a><a href="#actions" data-page="actions">実機テスト</a><a href="#face-monitor" data-page="face-monitor">顔追従モニター</a><a href="#logs" data-page="logs">動作履歴</a><a href="#wifi" data-page="wifi">ネットワーク</a><a href="#device" data-page="device">デバイス・AI</a><a href="#deviceInfo" data-page="deviceInfo">端末情報</a>
+<a href="#daily" data-page="daily">日常・睡眠</a><a href="#voice" data-page="voice">音声・文言</a><a href="#conversation" data-page="conversation">会話・音声入力</a><a href="#quiet" data-page="quiet">お黙り</a><a href="#environment" data-page="environment">天気・位置</a><a href="#actions" data-page="actions">実機テスト</a><a href="#face-monitor" data-page="face-monitor">顔追従モニター</a><a href="#sensors" data-page="sensors">照度・カメラ</a><a href="#logs" data-page="logs">動作履歴</a><a href="#wifi" data-page="wifi">ネットワーク</a><a href="#device" data-page="device">デバイス・AI</a><a href="#deviceInfo" data-page="deviceInfo">端末情報</a>
 </nav></aside><main>
 <h1 id="pageTitle">日常・睡眠</h1>
 <div class="settings-page" data-settings-page="daily">
@@ -287,6 +289,33 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <small>画像取得・送信の上限です。実際のFPSはカメラ・通信・検知速度によって変わります。</small>
 </section>
 </div>
+<div class="settings-page" data-settings-page="sensors" hidden>
+<section class="card"><h2>LTR553・GC0308 モニター</h2>
+<p id="sensorLive" class="status" style="white-space:pre-wrap">読み込み中…</p>
+<small>監視は約5秒間隔。カメラ使用中は採取を見送ります。未取得・無効値は「—」。人物検知は直近結果であり同一画像の計測値ではありません。</small>
+</section><form id="sensorSettings">
+<section class="card"><h2>LTR553（照度・近接）</h2><label class="check"><input id="sensor_ltr_enabled" type="checkbox">LTR553測定</label>
+<label>照度ゲイン<select id="sensor_als_gain"><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option><option value="48">48</option><option value="96">96</option></select></label>
+<label>積分時間（ms）<select id="sensor_als_ms"><option value="50">50</option><option value="100">100</option><option value="150">150</option><option value="200">200</option><option value="250">250</option><option value="300">300</option><option value="350">350</option><option value="400">400</option></select></label>
+<label>近接判定しきい値（raw）<input id="sensor_proximity_threshold" type="number" min="0" max="2047" step="1" required></label>
+<small>luxは未校正の推定値。近接しきい値は監視上の判定にのみ使用し、動作は変更しません。</small></section>
+<section class="card"><h2>GC0308（カメラ）</h2><label class="check"><input id="sensor_camera_monitor" type="checkbox">GC0308監視</label>
+<label>解像度（再起動時反映）<select id="sensor_resolution"><option value="0">ドライバー標準</option><option value="320">QVGA 320×240</option><option value="640">VGA 640×480</option></select></label>
+<label class="check"><input id="sensor_camera_override" type="checkbox">手動設定を有効化（OFFで起動時の値へ復元）</label>
+<label>目標輝度（raw）<input id="sensor_target_y" type="number" min="0" max="255" step="1" required></label>
+<label class="check"><input id="sensor_auto_exposure" type="checkbox">自動露出（AEC）</label>
+<label>手動露出（lines、AEC OFF時のみ）<input id="sensor_exposure_lines" type="number" min="1" max="4095" step="1" required></label>
+<label>グローバルゲイン（raw、16=1倍）<input id="sensor_global_gain" type="number" min="1" max="63" step="1" required></label>
+<label>プリゲイン上限（raw）<input id="sensor_pre_limit" type="number" min="0" max="255" step="1" required></label>
+<label>ポストゲイン上限（raw）<input id="sensor_post_limit" type="number" min="0" max="255" step="1" required></label>
+<small>解像度の変更は保存後に手動で再起動してください。対応形式がビルドに含まれている必要があります。長い手動露出は実際のFPS低下やブレの原因になります。手動設定は待機中に適用し、照度による自動補正は行いません。</small>
+<div class="buttons"><button type="button" id="sensorUseCurrent">現在のカメラ値を入力欄へコピー</button></div></section>
+<section class="card"><h2>ログ採取</h2><label class="check"><input id="sensor_log_enabled" type="checkbox">サーボログへ記録</label>
+<label>記録間隔（秒）<input id="sensor_log_seconds" type="number" min="10" max="3600" step="1" required></label>
+<small>通常ログには記録しません。サーボログ／SD履歴へ保存します。</small>
+<div class="buttons"><button id="sensorSave" type="submit" disabled>設定を保存</button><button id="sensorReload" type="button">設定を再読込</button></div>
+<p id="sensorStatus" class="status">読み込み中…</p></section>
+</form></div>
 <div class="settings-page" id="logPage" data-settings-page="logs" hidden><section class="card">
 <div class="buttons log-controls" role="group" aria-label="ログの種類">
 <button type="button" data-log-group="events" aria-pressed="true">通常ログ</button><button type="button" data-log-group="servo" aria-pressed="false">サーボログ</button>
@@ -1423,7 +1452,7 @@ function normalLogDiagnostic(entry){
 }
 function groupServoLogs(events){
  const groups=[],managed=new Map(),epochs=logEpochs(events);
- let tracking=null,normal=null,gaze=null,lastUptime=null;
+ let tracking=null,normal=null,gaze=null,lastUptime=null,sensorRow=null;
  const outcomes={completed:'完了',canceled:'中断',stall:'過負荷保護',interrupted:'中断',replaced:'別動作へ移行'};
  const priority={completed:0,replaced:1,canceled:2,interrupted:2,stall:3};
  const periodic=/^\[SERVO_(?:CYCLE|DISPATCH|UART|IO|RX_RESYNC|BUS|WRITE_RATE|WRITE_ACK|RX_HEADER|RX_LAST|STALL_BUS)\]/;
@@ -1434,9 +1463,18 @@ function groupServoLogs(events){
   normal=null;
  }
  for(const event of events){
-  if(lastUptime!==null&&event.uptime_ms<lastUptime)managed.clear();
+  if(lastUptime!==null&&event.uptime_ms<lastUptime){managed.clear();sensorRow=null;}
   lastUptime=event.uptime_ms;
   const text=event.message;
+  if(text.startsWith('[SENSOR] ')){
+   sensorRow=logGroupRow(event,'照度・カメラ','sensor');sensorRow.sample=text.match(/\bms=(\d+)/)?.[1];groups.push(sensorRow);continue;
+  }
+  if(text.startsWith('[SENSOR_VISION] ')){
+   const key=text.match(/\bsample_ms=(\d+)/)?.[1];
+   if(sensorRow&&key&&sensorRow.sample===key)sensorRow.events.push(event);
+   else groups.push(logGroupRow(event,'人物検知・センサー','sensor'));
+   continue;
+  }
   if(groupLifecycleRecord(event,groups,managed,epochs))continue;
   const gazePhase=text.match(/^\[SERVO_GAZE\] phase=(start|hold|return|end)\b/)?.[1];
   if(gazePhase){
@@ -1633,6 +1671,78 @@ logDownload.addEventListener('click',async()=>{
 window.addEventListener('hashchange',()=>{if(logPage.hidden)stopLogRefresh();else readLogs();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopLogRefresh();else readLogs();});
 setInterval(readLogs,5000);
+
+const sensorKeys=["ltr_enabled","als_gain","als_ms","proximity_threshold","camera_monitor","resolution","camera_override","target_y","auto_exposure","exposure_lines","global_gain","pre_limit","post_limit","log_enabled","log_seconds"],sensorChecks=new Set(["ltr_enabled","camera_monitor","camera_override","auto_exposure","log_enabled"]);
+const sensorEl=k=>document.getElementById('sensor_'+k);
+const sensorPage=document.querySelector('[data-settings-page="sensors"]');
+const sensorStatus=document.getElementById('sensorStatus'),sensorSave=document.getElementById('sensorSave');
+let sensorLoaded=false,sensorBusy=false,sensorLatest=null;
+function sensorSyncInputs(){
+ const override=sensorEl('camera_override').checked;
+ for(const key of ['target_y','auto_exposure','exposure_lines','global_gain','pre_limit','post_limit'])
+  sensorEl(key).disabled=!override||(key==='exposure_lines'&&sensorEl('auto_exposure').checked);
+}
+sensorEl('camera_override').addEventListener('change',sensorSyncInputs);
+sensorEl('auto_exposure').addEventListener('change',sensorSyncInputs);
+function renderSensors(d,loadSettings){
+ const c=d.settings,v=d.snapshot;sensorLatest=v;
+ if(loadSettings||!sensorLoaded){
+  for(const key of sensorKeys){const e=sensorEl(key);if(sensorChecks.has(key))e.checked=!!c[key];else e.value=String(c[key]);}
+  sensorLoaded=true;sensorSyncInputs();
+ }
+ const value=(x,unit='')=>Number.isFinite(x)&&x>=0?String(x)+unit:'—';
+ const flag=x=>x===1?'ON':x===0?'OFF':'—';
+ const result=x=>x===0?'OK':x===-11?'待ち':x===-16?'使用中':x===-61?'停止':x===-1?'未取得':'エラー '+x;
+ const applied=v.revision===v.applied_revision&&v.apply_rc===0?'適用済み':v.apply_rc===0?'反映待ち':result(v.apply_rc);
+ const reboot=c.resolution!==v.boot_resolution?'／再起動待ち':v.boot_rc?'／起動時設定失敗 '+v.boot_rc:'';
+ document.getElementById('sensorLive').textContent=[
+  '測定: '+(v.sampled_ms>0?((v.age_ms/1000).toFixed(1)+'秒前'):'未取得'),
+  'LTR553: '+result(v.ltr_rc)+'　CH0 / CH1: '+value(v.ch0)+' / '+value(v.ch1),
+  '照度: '+(v.lux>=0?v.lux.toFixed(2)+' lx':'—')+'　測定ゲイン: '+value(v.als_gain,'倍')+' / '+value(v.als_ms,'ms')+'　近接: '+value(v.proximity)+'　飽和: '+flag(v.saturated)+'　近接判定: '+flag(v.near),
+  'GC0308: '+result(v.camera_rc)+'　'+(v.width>0?v.width+'×'+v.height+' / '+v.fps+' fps':'—')+reboot,
+  '対応: QVGA '+flag(v.qvga_supported)+' / VGA '+flag(v.vga_supported),
+  '平均 / 目標輝度: '+value(v.luma)+' / '+value(v.target)+'　AEC: '+flag(v.aec),
+  '露出: '+value(v.exposure,' lines')+'　グローバルゲイン: '+value(v.gain),
+  'プリ / ポストゲイン: '+value(v.pre_gain)+' / '+value(v.post_gain)+'　上限: '+value(v.pre_limit)+' / '+value(v.post_limit),
+  '設定反映: '+applied,
+  '直近人物検知: '+(v.vision_ms>0?'frame '+v.frame+' / '+(v.vision_age_ms/1000).toFixed(1)+'秒前 / 有効 '+flag(v.vision_valid)+' / 顔 '+flag(v.face)+' / 人体 '+flag(v.body):'—')
+ ].join('\n');
+}
+async function readSensors(force=false){
+ if(sensorBusy||(!force&&(sensorPage.hidden||document.hidden)))return;
+ sensorBusy=true;
+ try{
+  const r=await fetch('/api/stage1/sensors',{cache:'no-store'});
+  if(!r.ok)throw Error('HTTP '+r.status);
+  const first=!sensorLoaded;
+  renderSensors(await r.json(),force);
+  if(force||first)sensorStatus.textContent='読み込みました';
+ }catch(e){sensorStatus.textContent='読込失敗: '+e.message;}
+ finally{sensorBusy=false;sensorSave.disabled=!sensorLoaded;}
+}
+document.getElementById('sensorReload').addEventListener('click',()=>readSensors(true));
+document.getElementById('sensorUseCurrent').addEventListener('click',()=>{
+ if(!sensorLatest||sensorLatest.camera_rc!==0){sensorStatus.textContent='正常なカメラ測定値がありません';return;}
+ const map={target_y:'target',auto_exposure:'aec',exposure_lines:'exposure',global_gain:'gain',pre_limit:'pre_limit',post_limit:'post_limit'};
+ for(const [key,source] of Object.entries(map)){const e=sensorEl(key),v=sensorLatest[source];if(v<0)continue;if(sensorChecks.has(key))e.checked=!!v;else e.value=String(v);}
+ sensorSyncInputs();sensorStatus.textContent='入力欄へコピーしました（未保存）';
+});
+document.getElementById('sensorSettings').addEventListener('submit',async e=>{
+ e.preventDefault();if(!sensorLoaded||sensorBusy)return;
+ const body={};for(const key of sensorKeys){const el=sensorEl(key);body[key]=sensorChecks.has(key)?Number(el.checked):Number(el.value);if((!sensorChecks.has(key)&&el.value==='')||!Number.isInteger(body[key])){sensorStatus.textContent='入力値が不正です';return;}}
+ sensorBusy=true;sensorSave.disabled=true;
+ try{
+  const r=await fetch('/api/stage1/sensors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok)throw Error('HTTP '+r.status+' '+await r.text());
+  const d=await r.json();renderSensors(d,true);sensorStatus.textContent='NVSへ保存しました。カメラ制御は待機中、解像度は再起動時に適用します。';
+ }catch(e){sensorStatus.textContent='保存失敗: '+e.message;}
+ finally{sensorBusy=false;sensorSave.disabled=false;}
+});
+window.addEventListener('hashchange',()=>readSensors());
+document.addEventListener('visibilitychange',()=>readSensors());
+setInterval(readSensors,5000);
+readSensors();
+
 // Avoid concurrent large JSON responses on the memory-constrained server.
 Promise.resolve().then(load).then(loadVoice).then(loadQuiet).then(loadEnvironment).then(wifiLoad).then(setupLoad).then(loadConversation).then(loadCharge).then(readLogs);
 </script></body></html>)STAGE1PAGE";
@@ -1793,6 +1903,121 @@ esp_err_t ReadLogs(httpd_req_t* req) {
     if (SendLog(req, snapshot, download) != ESP_OK) return ESP_FAIL;
     if (!download && httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
     return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
+
+struct SensorField { const char* name; int32_t sensors::Settings::* member; };
+constexpr SensorField kSensorFields[] = {
+    {"ltr_enabled", &sensors::Settings::ltr_enabled},
+    {"als_gain", &sensors::Settings::als_gain},
+    {"als_ms", &sensors::Settings::als_ms},
+    {"proximity_threshold", &sensors::Settings::proximity_threshold},
+    {"camera_monitor", &sensors::Settings::camera_monitor},
+    {"resolution", &sensors::Settings::resolution},
+    {"camera_override", &sensors::Settings::camera_override},
+    {"target_y", &sensors::Settings::target_y},
+    {"auto_exposure", &sensors::Settings::auto_exposure},
+    {"exposure_lines", &sensors::Settings::exposure_lines},
+    {"global_gain", &sensors::Settings::global_gain},
+    {"pre_limit", &sensors::Settings::pre_limit},
+    {"post_limit", &sensors::Settings::post_limit},
+    {"log_enabled", &sensors::Settings::log_enabled},
+    {"log_seconds", &sensors::Settings::log_seconds},
+};
+esp_err_t ReadSensors(httpd_req_t* req) {
+    const auto c=sensors::GetSettings();
+    const auto v=sensors::Read();
+    cJSON* root=cJSON_CreateObject();
+    if(!root) return httpd_resp_send_500(req);
+    cJSON* settings=cJSON_AddObjectToObject(root,"settings");
+    cJSON* snapshot=cJSON_AddObjectToObject(root,"snapshot");
+    bool ok=settings&&snapshot;
+    for(const auto& field:kSensorFields) if(ok) ok=cJSON_AddNumberToObject(settings,field.name,c.*field.member)!=nullptr;
+    const int64_t now=esp_timer_get_time()/1000;
+    const struct {const char* key;double value;} fields[] = {
+        {"sampled_ms",static_cast<double>(v.sampled_ms)},
+        {"vision_ms",static_cast<double>(v.vision_ms)},
+        {"vision_capture_ms",static_cast<double>(v.vision_capture_ms)},
+        {"frame",static_cast<double>(v.frame)},
+        {"ltr_rc",static_cast<double>(v.ltr_rc)},
+        {"camera_rc",static_cast<double>(v.camera_rc)},
+        {"apply_rc",static_cast<double>(v.apply_rc)},
+        {"boot_rc",static_cast<double>(v.boot_rc)},
+        {"als_gain",static_cast<double>(v.als_gain)},
+        {"als_ms",static_cast<double>(v.als_ms)},
+        {"als_status",static_cast<double>(v.als_status)},
+        {"ch0",static_cast<double>(v.ch0)},
+        {"ch1",static_cast<double>(v.ch1)},
+        {"proximity",static_cast<double>(v.proximity)},
+        {"saturated",static_cast<double>(v.saturated)},
+        {"near",static_cast<double>(v.near)},
+        {"lux",static_cast<double>(v.lux)},
+        {"width",static_cast<double>(v.width)},
+        {"height",static_cast<double>(v.height)},
+        {"fps",static_cast<double>(v.fps)},
+        {"format",static_cast<double>(v.format)},
+        {"vga_supported",static_cast<double>(v.vga_supported)},
+        {"qvga_supported",static_cast<double>(v.qvga_supported)},
+        {"luma",static_cast<double>(v.luma)},
+        {"target",static_cast<double>(v.target)},
+        {"aec",static_cast<double>(v.aec)},
+        {"exposure",static_cast<double>(v.exposure)},
+        {"gain",static_cast<double>(v.gain)},
+        {"pre_gain",static_cast<double>(v.pre_gain)},
+        {"post_gain",static_cast<double>(v.post_gain)},
+        {"pre_limit",static_cast<double>(v.pre_limit)},
+        {"post_limit",static_cast<double>(v.post_limit)},
+        {"face",static_cast<double>(v.face)},
+        {"body",static_cast<double>(v.body)},
+        {"vision_valid",static_cast<double>(v.vision_valid)},
+        {"applied_revision",static_cast<double>(v.applied_revision)},
+        {"revision",static_cast<double>(v.revision)},
+        {"boot_resolution",static_cast<double>(v.boot_resolution)},
+        {"age_ms",static_cast<double>(v.sampled_ms?now-v.sampled_ms:0)},
+        {"vision_age_ms",static_cast<double>(v.vision_ms?now-v.vision_ms:0)}
+    };
+    for(const auto& field:fields) if(ok) ok=cJSON_AddNumberToObject(snapshot,field.key,field.value)!=nullptr;
+    char* body=ok?cJSON_PrintUnformatted(root):nullptr;
+    cJSON_Delete(root);
+    if(!body) return httpd_resp_send_500(req);
+    Reply(req,"200 OK",body);
+    cJSON_free(body);
+    return ESP_OK;
+}
+esp_err_t WriteSensors(httpd_req_t* req) {
+    if(!stackchan::web::HasJsonContentType(req)) {
+        Reply(req,"415 Unsupported Media Type","{\"error\":\"JSON required\"}");return ESP_OK;
+    }
+    char body[513]{};
+    if(req->content_len<1||req->content_len>=sizeof(body)){
+        Reply(req,"400 Bad Request","{\"error\":\"invalid size\"}");return ESP_OK;
+    }
+    if(!stackchan::web::ReadBody(req,body,sizeof(body))){
+        Reply(req,"408 Request Timeout","{\"error\":\"request body timeout\"}");return ESP_OK;
+    }
+    cJSON* root=cJSON_ParseWithLength(body,req->content_len);
+    auto c=sensors::GetSettings();
+    bool valid=cJSON_IsObject(root);
+    for(const auto& field:kSensorFields){
+        const auto* value=valid?cJSON_GetObjectItemCaseSensitive(root,field.name):nullptr;
+        if(!cJSON_IsNumber(value)||!std::isfinite(value->valuedouble)||value->valuedouble<0||
+           value->valuedouble>4095||value->valuedouble!=value->valueint){valid=false;break;}
+        c.*field.member=value->valueint;
+    }
+    cJSON_Delete(root);
+    if(!valid||!sensors::Valid(c)){
+        Reply(req,"400 Bad Request","{\"error\":\"invalid sensor settings\"}");return ESP_OK;
+    }
+    // Prevent persisting a known unsupported format; unknown capability may
+    // be validated on next boot (e.g. monitoring was disabled).
+    const auto v=sensors::Read();
+    if((c.resolution==640&&v.vga_supported==0)||(c.resolution==320&&v.qvga_supported==0)){
+        Reply(req,"400 Bad Request","{\"error\":\"format not compiled in\"}");return ESP_OK;
+    }
+    if(!sensors::Save(c)){
+        Reply(req,"500 Internal Server Error","{\"error\":\"NVS save failed\"}");return ESP_OK;
+    }
+    return ReadSensors(req);
 }
 
 esp_err_t ReadEnvironment(httpd_req_t* req) {
@@ -2345,7 +2570,7 @@ bool WebConfigController::Start() {
     // IDF 6.1 supports allocating the HTTP server task stack from PSRAM.
     // Keep the HTTPD/lwIP kernel and DMA-only allocations on their default heaps.
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    config.max_uri_handlers = 19;
+    config.max_uri_handlers = 21;
     config.max_open_sockets = 4;
     const esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK) {
@@ -2369,6 +2594,7 @@ bool WebConfigController::Start() {
         {"wifi", stackchan::wifi::web::WriteSettings},
         {"setup", setup_web::Write},
         {"perception", WritePerception},
+        {"sensors", WriteSensors},
     };
     httpd_uri_t page{};
     page.uri = "/"; page.method = HTTP_GET; page.handler = Page;
@@ -2414,7 +2640,13 @@ bool WebConfigController::Start() {
     perception_read.uri = "/api/stage1/perception"; perception_read.method = HTTP_GET; perception_read.handler = ReadPerception;
     httpd_uri_t perception_write{};
     perception_write.uri = "/api/stage1/perception"; perception_write.method = HTTP_POST; perception_write.handler = MonitorPost; perception_write.user_ctx = &posts[8];
-    if (httpd_register_uri_handler(server, &perception_read) != ESP_OK ||
+    httpd_uri_t sensors_read{};
+    sensors_read.uri = "/api/stage1/sensors"; sensors_read.method = HTTP_GET; sensors_read.handler = ReadSensors;
+    httpd_uri_t sensors_write{};
+    sensors_write.uri = "/api/stage1/sensors"; sensors_write.method = HTTP_POST; sensors_write.handler = MonitorPost; sensors_write.user_ctx = &posts[9];
+    if (httpd_register_uri_handler(server, &sensors_read) != ESP_OK ||
+        httpd_register_uri_handler(server, &sensors_write) != ESP_OK ||
+        httpd_register_uri_handler(server, &perception_read) != ESP_OK ||
         httpd_register_uri_handler(server, &perception_write) != ESP_OK ||
         httpd_register_uri_handler(server, &page) != ESP_OK ||
         httpd_register_uri_handler(server, &face_monitor) != ESP_OK ||

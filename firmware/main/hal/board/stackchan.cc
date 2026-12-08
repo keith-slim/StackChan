@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <mutex>
 #include "stackchan_camera.h"
+#include <stackchan/port_stage1/sensor_monitor.h>
 #include "stackchan_perception.h"
 #include "stackchan/storage/cores3_sd.h"
 #include "hal_bridge.h"
@@ -809,7 +810,7 @@ private:
             .dvp = &dvp_config,
         };
 
-        camera_ = new StackChanCamera(video_config);
+        camera_ = new StackChanCamera(video_config, stackchan::stage1::sensors::BeforeCameraBuffers);
         camera_->SetStorageMutex(&camera_storage_mutex_);
         camera_->SetHMirror(false);
     }

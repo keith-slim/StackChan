@@ -226,9 +226,22 @@ int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
         if (candidate.width != width || candidate.height != height ||
             candidate.format != current.format || candidate.port != current.port ||
             candidate.xclk != current.xclk) continue;
-        // The official API rejects a change with allocated buffers (EBUSY).
-        // Do not bypass it or release buffers owned by the camera.
-        return Ioctl(fd_, VIDIOC_S_SENSOR_FMT, &candidate);
+        // The official API refuses allocated buffers. This entry point is
+        // only called before buffer setup; never free another owner's buffers.
+        rc=Ioctl(fd_, VIDIOC_S_SENSOR_FMT, &candidate);
+        esp_cam_sensor_format_t actual{};
+        if (!rc) {
+            rc=GetFormat(actual);
+            if (!rc && actual.width==width && actual.height==height &&
+                actual.format==candidate.format && actual.port==candidate.port) return 0;
+            if (!rc) rc=-EIO;
+        }
+        // A failed sensor write can leave some registers programmed.
+        // Restore the complete original mode, not just the metadata.
+        if (Ioctl(fd_,VIDIOC_S_SENSOR_FMT,&current) || GetFormat(actual) ||
+            actual.width!=current.width || actual.height!=current.height ||
+            actual.format!=current.format || actual.port!=current.port) return kUnsafeFormat;
+        return rc;
     }
     return -ENOTSUP;
 }

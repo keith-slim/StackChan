@@ -51,6 +51,8 @@ struct Rule {
 constexpr Rule kRules[] = {
     {"[EVENT] ", Group::Events, Category::Lifecycle},
     {"[SERVO_EVENT] ", Group::Servo, Category::Lifecycle},
+    {"[SENSOR] ", Group::Servo, Category::Sensors},
+    {"[SENSOR_VISION] ", Group::Servo, Category::Sensors},
     {"State: %s -> %s", Group::Events, Category::Conversation},
     {"Wake word detected:", Group::Events, Category::Conversation},
     {"[SPEECH] kind=", Group::Events, Category::Speech},
@@ -353,6 +355,7 @@ const char* CategoryName(Category category) {
         case Category::Theatre: return "小芝居";
         case Category::Gaze: return "目そらし";
         case Category::Lifecycle: return "イベント管理";
+        case Category::Sensors: return "照度・カメラ";
     }
     return "その他";
 }

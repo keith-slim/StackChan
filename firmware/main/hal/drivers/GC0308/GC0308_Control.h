@@ -10,6 +10,7 @@
 class GC0308_Control {
 public:
     enum class Resolution { QVGA, VGA };
+    static constexpr int kUnsafeFormat = -10000; // mode rollback failed; do not stream
     struct Settings {
         uint8_t target_y = 0;
         uint8_t global_gain = 0; // Q2.4, 0x10 = 1x

@@ -2,6 +2,8 @@
 #include "perception_capture_policy.h"
 #include "assets/assets.h"
 #include "hal_bridge.h"
+#include <hal/drivers/GC0308/GC0308_Control.h>
+#include <cerrno>
 #include <stackchan/events/core/controller_events.h>
 #include <esp_timer.h>
 #include <cstring>
@@ -145,4 +147,20 @@ bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t p
         frame_.data = nullptr;
         return true;
     }, "raw_transfer", timing, true, previous_capture_us);
+}
+
+int StackChanCamera::WithSensorControl(const std::function<int(GC0308_Control&)>& operation) {
+    std::unique_lock<std::mutex> storage;
+    if (storage_mutex_) {
+        storage=std::unique_lock<std::mutex>(*storage_mutex_,std::try_to_lock);
+        if (!storage.owns_lock()) return -EBUSY;
+    }
+    std::unique_lock<std::recursive_mutex> frame_lock(capture_mutex_,std::try_to_lock);
+    if (!frame_lock.owns_lock()) return -EBUSY;
+    stackchan::events::ResourceLease lease;
+    if (!AcquireCamera(lease)) return -EBUSY;
+    if (VideoFd()<0) return -ENODEV;
+    GC0308_Control control(VideoFd(),capture_mutex_);
+    const int rc=control.VerifySensor();
+    return rc ? rc : operation(control);
 }

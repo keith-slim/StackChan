@@ -17,6 +17,7 @@
 #include "stackchan/storage/nvs_snapshot.h"
 #include "stackchan/storage/factory_reset.h"
 #include "stackchan/port_stage1/event_log.h"
+#include "stackchan/port_stage1/sensor_monitor.h"
 #include "stackchan/controllers/lighting/lighting_controller.h"
 #include "stackchan/config/server_boot_policy.h"
 #include <stackchan/config/low_battery.h>
@@ -256,6 +257,7 @@ static void _stackchan_update_task(void* param)
         if (now - last_sd_backup_check >= 1000) {
             last_sd_backup_check = now;
             stackchan::stage1::event_log::Poll();
+            stackchan::stage1::sensors::Poll();
             // Retry a pending NVS-save event outside the LVGL lock. No
             // periodic SD snapshot is made without a committed NVS change.
             if (_sd_nvs_revision.load(std::memory_order_acquire) !=

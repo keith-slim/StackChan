@@ -1,5 +1,6 @@
 #pragma once
 #include "esp_video.h"
+class GC0308_Control;
 #include <mutex>
 #include <functional>
 #include <cstdint>
@@ -17,6 +18,7 @@ public:
 
     bool Capture() override;
     bool StreamCaptures();
+    int WithSensorControl(const std::function<int(GC0308_Control&)>& operation);
     // Silent capture for the local perception worker. JPEG output is allocated
     // in PSRAM and must be released with heap_caps_free().
     struct CaptureTiming {
