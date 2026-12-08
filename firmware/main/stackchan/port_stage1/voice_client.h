@@ -36,7 +36,7 @@ void LeaveNap();
 void Quiet(); // Suppress autonomous voice; does not touch ordinary conversation.
 void ResumeNap(const Settings& config, uint32_t now);
 bool SleepActive();
-Kind FinishSleep(const Settings& config, uint32_t now, SpeechEventResult* outcome = nullptr); // Exact event receipt, not global idle.
+Kind FinishSleep(const Settings& config, uint32_t now, SpeechEventResult* outcome = nullptr, SpeechEventReceipt* finished_receipt = nullptr); // Exact event receipt, not global idle.
 bool Due(Kind kind, uint32_t now);
 void DiscardDueSleep(const Settings& config, uint32_t now);
 bool RequestSleep(Kind kind, const Settings& config, const char* text, uint32_t now, events::Token parent = {});

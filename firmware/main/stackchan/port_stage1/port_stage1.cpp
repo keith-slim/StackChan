@@ -6,6 +6,7 @@
 #include "rest_face.h"
 #include "dream_face.h"
 #include "dream_context.h"
+#include "dream_remark_memory.h"
 #include "thinking_face.h"
 #include "listening_nod.h"
 #include "avatar_config.h"
@@ -82,19 +83,29 @@ constexpr const char* LOG_TAG = "STAGE1";
 // Scene-specific payload only. The shared voice manager owns the dependency,
 // completion receipt, deadline and release of the linked event.
 avatar_dream::Motif dream_remark_motif = avatar_dream::Motif::None;
+avatar_dream::RemarkMemory completed_dream;
 
 std::atomic<bool> dream_remark_cancel_requested{false};
-void CancelDreamRemark(const char* reason = "interrupted") {
+void CancelDreamRemark(const char* reason = "interrupted", bool keep_completed = false) {
     voice::CancelFollowup(reason);
     dream_remark_motif = avatar_dream::Motif::None;
     dream_remark_cancel_requested.store(false);
+    if (!keep_completed) completed_dream.Clear();
 }
 // Capture the result of the exact accepted sleep event before releasing its
 // dream lock, including a completed receipt just before the timer wake.
 void FinishNapSpeech(const voice::Settings& config, uint32_t now) {
     SpeechEventResult result = SpeechEventResult::Pending;
-    if (voice::FinishSleep(config, now, &result) == voice::Kind::SleepTalk)
-        avatar_dream::EndTalk(result == SpeechEventResult::Completed);
+    SpeechEventReceipt receipt;
+    if (voice::FinishSleep(config, now, &result, &receipt) == voice::Kind::SleepTalk) {
+        const auto motif = avatar_dream::TalkMotif();
+        if (result == SpeechEventResult::Completed) {
+            auto text = Application::GetInstance().TakeCompletedSleepTranscript(receipt);
+            completed_dream.Remember(motif, std::move(text));
+        }
+        Application::GetInstance().DiscardSleepTranscript(receipt);
+        avatar_dream::EndTalk();
+    }
 }
 // The scene chooses the utterance and dream context; voice_client owns
 // queueing, audio lifecycle, completion/retry timing, and error rearming.
@@ -530,7 +541,10 @@ struct Runtime {
             sc.rightNeonLight().setColor(0, 0, 0);
             GetHAL().setSleepRgbBlackout(true);
             ESP_LOGI(LOG_TAG, "sleep action: settled; LEDs off");
-            if (next == Phase::NapSleep) avatar_dream::Begin();
+            if (next == Phase::NapSleep) {
+                completed_dream.Clear();
+                avatar_dream::Begin();
+            }
         } else if (next == Phase::NapWake || next == Phase::NightWake) {
             // S3 DayNap wake: briefly show the popping sleeping bubble, then
             // the crossed-eye Startled face and source-specific greeting.
@@ -1043,6 +1057,7 @@ SpeechEffectsRuntime speech_effects;
 void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool interrupted_by_user) {
     if (!voice::FollowupActive()) {
         dream_remark_motif = avatar_dream::Motif::None;
+        if (state.phase != Phase::NapSleep) completed_dream.Clear();
         return;
     }
     auto& app = Application::GetInstance();
@@ -1057,11 +1072,12 @@ void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool inter
                                           SubtitleController::PresentationPending() || IsWakeSequenceActive());
     if (!voice::FollowupActive()) {
         dream_remark_motif = avatar_dream::Motif::None;
+        completed_dream.Clear();
         dream_remark_cancel_requested.store(false);
         return;
     }
     if (!ready) return;
-    const char* words = avatar_dream::Remark(dream_remark_motif);
+    const char* words = completed_dream.Dream() == dream_remark_motif ? completed_dream.Payload() : nullptr;
     const auto* cfg = voice::Current();
     if (!words || !cfg) {
         CancelDreamRemark("missing_payload");
@@ -1071,6 +1087,7 @@ void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool inter
         ESP_LOGI(LOG_TAG, "[SPEECH] kind=dream_remark phase=requested motif=%s",
                  avatar_dream::Name(dream_remark_motif));
         dream_remark_motif = avatar_dream::Motif::None;
+        completed_dream.Clear(); // RequestAnnouncement has copied the context.
         dream_remark_cancel_requested.store(false);
     }
 }
@@ -1770,7 +1787,7 @@ void Update(StackChan& sc) {
     const Kind old_kind = r.kind;
     if (old_phase == Phase::NapSleep && state.phase != Phase::NapSleep && !quiet_mode::Active())
         if (const auto* config = voice::Current()) FinishNapSpeech(*config, now);
-    const auto previous_dream = avatar_dream::CompletedTalkMotif();
+    const auto previous_dream = completed_dream.Dream();
     if (!BeginManagedScene(sc, state, now)) {
         scene_lease.Defer(state);
         if (state.phase == Phase::NapWake || state.phase == Phase::NightWake || state.phase == Phase::MorningWake)
@@ -1803,7 +1820,7 @@ void Update(StackChan& sc) {
     // Never link a non-timer wake or a dream without completed sleep talk.
     if (old_phase == Phase::NapSleep && state.phase == Phase::NapWake &&
         state.wake_reason == WakeReason::Timer) {
-        CancelDreamRemark();
+        CancelDreamRemark("new_wake", true);
         const auto dream = previous_dream;
         if (dream != avatar_dream::Motif::None && !quiet_mode::Active() &&
             voice::Current() && voice::Current()->timer[0] &&
@@ -1811,7 +1828,9 @@ void Update(StackChan& sc) {
             dream_remark_motif = dream;
             voice::SelectFollowup(now);
             ESP_LOGI(LOG_TAG, "dream remark selected: motif=%s", avatar_dream::Name(dream));
-        }
+        } else completed_dream.Clear();
+    } else if (old_phase == Phase::NapSleep && state.phase != Phase::NapSleep) {
+        completed_dream.Clear();
     }
     if (Runtime::SleepYawn(old_phase) && Runtime::Sleeping(state.phase)) {
         if (sleep_home_ready)

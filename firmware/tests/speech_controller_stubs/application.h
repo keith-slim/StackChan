@@ -26,6 +26,7 @@ public:
         if (slot.IdForReceipt(receipt)) { ++cancel_requests; return true; }
         return SpeechResult(receipt) != SpeechEventResult::Pending;
     }
+    void DiscardSleepTranscript(const SpeechEventReceipt&) {}
     void CancelSleepAnnouncement() { if (last_kind == "sleep_talk" || last_kind == "snore") Finish(SpeechEventResult::Canceled); }
     void Finish(SpeechEventResult result) { auto event=slot.Current(); if (event.id) assert(slot.End(event.id,result)); }
     AudioActivityToken Activity() const { return slot.Current().activity; }

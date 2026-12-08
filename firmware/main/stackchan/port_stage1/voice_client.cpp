@@ -25,7 +25,7 @@ void LeaveNap() { speech_manager.LeaveNap(); }
 void Quiet() { speech_manager.Quiet(); }
 void ResumeNap(const Settings& config, uint32_t now) { speech_manager.ResumeNap(config, now); }
 bool SleepActive() { return speech_manager.SleepActive(); }
-Kind FinishSleep(const Settings& config, uint32_t now, SpeechEventResult* outcome) { return speech_manager.FinishSleep(config, now, outcome); }
+Kind FinishSleep(const Settings& config, uint32_t now, SpeechEventResult* outcome, SpeechEventReceipt* finished_receipt) { return speech_manager.FinishSleep(config, now, outcome, finished_receipt); }
 bool Due(Kind kind, uint32_t now) { return speech_manager.Due(kind, now); }
 void DiscardDueSleep(const Settings& config, uint32_t now) { speech_manager.DiscardDueSleep(config, now); }
 bool RequestSleep(Kind kind, const Settings& config, const char* text, uint32_t now, events::Token parent) { return speech_manager.RequestSleep(kind, config, text, now, parent); }

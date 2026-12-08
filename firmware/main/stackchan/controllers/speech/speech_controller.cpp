@@ -161,6 +161,7 @@ bool SpeechController::RequestFollowup(const Settings& config, const char* text)
 }
 void SpeechController::Reset() {
     CancelFollowup("reset");
+    Application::GetInstance().DiscardSleepTranscript(active_sleep_receipt);
     active_sleep_receipt.reset();
     pending_scene = active_sleep = Kind::None;
     pending_scene_parent = {};
@@ -215,6 +216,7 @@ void SpeechController::TickScene(const Settings& config, Phase phase, uint32_t n
     }
 }
 void SpeechController::EnterNap(const Settings& config, uint32_t now) {
+    Application::GetInstance().DiscardSleepTranscript(active_sleep_receipt);
     active_sleep = Kind::None;
     active_sleep_receipt.reset();
     next_snore_at.Clear(); next_talk_at.Clear();
@@ -222,6 +224,7 @@ void SpeechController::EnterNap(const Settings& config, uint32_t now) {
     Rearm(config, Kind::SleepTalk, now);
 }
 void SpeechController::LeaveNap() {
+    Application::GetInstance().DiscardSleepTranscript(active_sleep_receipt);
     Cancel();
     active_sleep = Kind::None;
     active_sleep_receipt.reset();
@@ -231,6 +234,7 @@ void SpeechController::Quiet() {
     // Morning, bedtime and explicit touch greetings are not background speech.
     if (pending_scene == Kind::Timer) { pending_scene = Kind::None; pending_scene_parent = {}; }
     next_snore_at.Clear(); next_talk_at.Clear();
+    Application::GetInstance().DiscardSleepTranscript(active_sleep_receipt);
     if (active_sleep != Kind::None) Cancel();
     active_sleep = Kind::None;
     active_sleep_receipt.reset();
@@ -241,13 +245,16 @@ void SpeechController::ResumeNap(const Settings& config, uint32_t now) {
         EnterNap(config, now);
 }
 bool SpeechController::SleepActive() { return active_sleep != Kind::None; }
-Kind SpeechController::FinishSleep(const Settings& config, uint32_t now, SpeechEventResult* outcome) {
+Kind SpeechController::FinishSleep(const Settings& config, uint32_t now, SpeechEventResult* outcome, SpeechEventReceipt* finished_receipt) {
     if (outcome) *outcome = SpeechEventResult::Pending;
+    if (finished_receipt) finished_receipt->reset();
     if (active_sleep == Kind::None) return Kind::None;
     const auto result = SpeechResult(active_sleep_receipt);
     if (result == SpeechEventResult::Pending) return Kind::None;
     if (outcome) *outcome = result;
     const Kind completed = active_sleep;
+    if (finished_receipt) *finished_receipt = active_sleep_receipt;
+    else if (completed == Kind::SleepTalk) Application::GetInstance().DiscardSleepTranscript(active_sleep_receipt);
     Rearm(config, completed, now);
     active_sleep = Kind::None;
     active_sleep_receipt.reset();

@@ -30,7 +30,6 @@ void SubtitleController::ResetSubtitleQueue()
     subtitle_playback_synced_ = false;
     subtitle_next_playback_ms_ = 0;
     subtitle_latest_playback_ms_ = 0;
-    subtitle_pcm_started_ = false;
     subtitle_prestart_queued_ = false;
     subtitle_until_ms_ = 0;
     subtitle_review_wait_until_ms_ = 0;
@@ -144,7 +143,7 @@ void SubtitleController::AdvanceSubtitle()
 
 void SubtitleController::AdvanceLiveSubtitle(uint32_t played_ms, bool at_phrase_boundary)
 {
-    if (!subtitle_speaking_ || subtitle_queue_.empty()) return;
+    if ((!subtitle_speaking_ && !subtitle_prestart_queued_) || subtitle_queue_.empty()) return;
     if (subtitle_playback_started_) {
         const uint32_t target = subtitle_next_playback_ms_ +
             (at_phrase_boundary ? 0u : 300u);
@@ -187,13 +186,10 @@ void SubtitleController::AdvanceLiveSubtitle(uint32_t played_ms, bool at_phrase_
 void SubtitleController::BeginPlayback()
 {
     if (subtitle_prestart_queued_) {
-        // The new response has already delivered text before SPEAKING.
-        // Reset PCM timing but keep those new captions for the first tick.
-        auto pending = std::move(subtitle_queue_);
-        ResetSubtitleQueue();
-        subtitle_queue_ = std::move(pending);
-        if (!subtitle_queue_.empty() && GetStackChan().hasAvatar())
-            GetStackChan().avatar().reserveSpeechPresentation();
+        // Append already reset the old response and consumed its first
+        // visible part. Preserve that revision, remaining pages and PCM-zero
+        // deadline; resetting here would display the same answer twice.
+        subtitle_prestart_queued_ = false;
         ESP_LOGI(TAG, "[SUBTITLE] preserved %u pre-start parts",
                  static_cast<unsigned>(subtitle_queue_.size()));
     } else {
@@ -207,6 +203,7 @@ void SubtitleController::BeginPlayback()
         ResetSubtitleQueue();
     }
     subtitle_speaking_ = true;
+    if (!subtitle_playback_started_) AdvanceLiveSubtitle(0, false);
 }
 void SubtitleController::FinishPlayback()
 {
@@ -230,9 +227,8 @@ void SubtitleController::OnProgress(const char* role, const char* content)
     const auto played = std::strtoul(content, &end, 10);
     if (end == content || *end != '\0') return;
     const uint32_t played_ms = static_cast<uint32_t>(played);
-    // Remember PCM progress even if the first subtitle has not arrived yet.
-    // The next assistant message can then display its first phrase immediately.
-    subtitle_pcm_started_ = true;
+    // Preserve the audio timeline for subsequent pages, even when text
+    // arrives before the first PCM progress callback.
     subtitle_latest_playback_ms_ = played_ms;
     AdvanceLiveSubtitle(played_ms, at_phrase_boundary);
 }
@@ -290,11 +286,9 @@ void SubtitleController::Append(const char* content)
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
     }
 
-    // If PCM is already playing, display the first queued phrase now,
-    // instead of waiting for the next 180-ms progress notification.
-    if (subtitle_speaking_ && subtitle_pcm_started_ && !subtitle_playback_started_) {
-        AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
-    }
+    // Show the first phrase on the TTS text handoff, not the first PCM
+    // progress tick. Subsequent pages retain the existing PCM pacing.
+    if (!subtitle_playback_started_) AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
 }
 bool SubtitleController::KeepReviewOnClear() const
 {
