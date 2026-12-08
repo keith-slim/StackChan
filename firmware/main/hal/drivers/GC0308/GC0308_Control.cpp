@@ -1,0 +1,234 @@
+#include "GC0308_Control.h"
+#include <cerrno>
+#include <sys/ioctl.h>
+
+namespace {
+constexpr uint8_t kPage = 0xfe;
+constexpr uint8_t kAec = 0xd2;
+constexpr uint8_t kAecEnable = 0x80;
+constexpr uint8_t kTarget = 0xd3;
+constexpr uint8_t kAverage = 0xd4;
+constexpr uint8_t kExposureHigh = 0x03;
+constexpr uint8_t kExposureLow = 0x04;
+constexpr uint8_t kGain = 0x50;
+constexpr uint8_t kPreLimit = 0xef;
+constexpr uint8_t kPostLimit = 0xee;
+
+int Ioctl(int fd, unsigned long request, void* data) {
+    if (fd < 0) return -EBADF;
+    errno = 0;
+    return ioctl(fd, request, data) == 0 ? 0 : -(errno ? errno : EIO);
+}
+}
+
+int GC0308_Control::SensorIoctl(bool write, uint32_t id, void* data, uint32_t size) {
+    struct v4l2_ext_control control{};
+    control.id = id;
+    control.p_u8 = static_cast<uint8_t*>(data);
+    control.size = size;
+    struct v4l2_ext_controls controls{};
+    controls.ctrl_class = V4L2_CTRL_CLASS_ESP_CAM_IOCTL;
+    controls.count = 1;
+    controls.controls = &control;
+    return Ioctl(fd_, write ? VIDIOC_S_EXT_CTRLS : VIDIOC_G_EXT_CTRLS, &controls);
+}
+
+int GC0308_Control::VerifySensor() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    esp_cam_sensor_id_t id{};
+    int rc = SensorIoctl(false, ESP_CAM_SENSOR_IOC_G_CHIP_ID, &id, sizeof(id));
+    verified_ = rc == 0 && id.pid == 0x9b;
+    return rc ? rc : (verified_ ? 0 : -ENODEV);
+}
+
+int GC0308_Control::ReadRaw(uint8_t reg, uint8_t& value) {
+    esp_cam_sensor_reg_val_t data{};
+    data.regaddr = reg;
+    int rc = SensorIoctl(false, ESP_CAM_SENSOR_IOC_G_REG, &data, sizeof(data));
+    if (!rc) value = static_cast<uint8_t>(data.value);
+    return rc;
+}
+
+int GC0308_Control::WriteRaw(uint8_t reg, uint8_t value) {
+    esp_cam_sensor_reg_val_t data{};
+    data.regaddr = reg;
+    data.value = value;
+    return SensorIoctl(true, ESP_CAM_SENSOR_IOC_S_REG, &data, sizeof(data));
+}
+
+int GC0308_Control::PageZero() {
+    if (!verified_) {
+        int rc = VerifySensor();
+        if (rc) return rc;
+    }
+    return WriteRaw(kPage, 0);
+}
+
+int GC0308_Control::ReadPageZero(uint8_t reg, uint8_t& value) {
+    int rc = PageZero();
+    return rc ? rc : ReadRaw(reg, value);
+}
+
+int GC0308_Control::UpdateBits(uint8_t reg, uint8_t mask, uint8_t value) {
+    uint8_t previous;
+    int rc = ReadPageZero(reg, previous);
+    if (rc) return rc;
+    uint8_t next = static_cast<uint8_t>((previous & ~mask) | (value & mask));
+    return next == previous ? 0 : WriteRaw(reg, next);
+}
+
+int GC0308_Control::ReadRegister(uint8_t reg, uint8_t& value) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return ReadPageZero(reg, value);
+}
+int GC0308_Control::GetAverageLuma(uint8_t& value) {
+    return ReadRegister(kAverage, value);
+}
+int GC0308_Control::GetTargetLuma(uint8_t& value) {
+    return ReadRegister(kTarget, value);
+}
+int GC0308_Control::SetTargetLuma(uint8_t value) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return UpdateBits(kTarget, 0xff, value);
+}
+int GC0308_Control::GetAutoExposure(bool& enabled) {
+    uint8_t mode;
+    int rc = ReadRegister(kAec, mode);
+    if (!rc) enabled = (mode & kAecEnable) != 0;
+    return rc;
+}
+int GC0308_Control::SetAutoExposure(bool enabled) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return UpdateBits(kAec, kAecEnable, enabled ? kAecEnable : 0);
+}
+int GC0308_Control::GetGlobalGain(uint8_t& value) {
+    uint8_t raw;
+    int rc = ReadRegister(kGain, raw);
+    if (!rc) value = raw & 0x3f;
+    return rc;
+}
+int GC0308_Control::SetGlobalGain(uint8_t value) {
+    if (value > 0x3f) return -EINVAL;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return UpdateBits(kGain, 0x3f, value);
+}
+int GC0308_Control::GetGainLimits(uint8_t& pre, uint8_t& post) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    uint8_t p, q;
+    int rc = ReadPageZero(kPreLimit, p);
+    if (!rc) rc = ReadRaw(kPostLimit, q);
+    if (!rc) { pre = p; post = q; }
+    return rc;
+}
+int GC0308_Control::SetGainLimits(uint8_t pre, uint8_t post) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    uint8_t old_pre, old_post;
+    int rc = GetGainLimits(old_pre, old_post);
+    if (rc) return rc;
+    if (pre != old_pre && (rc = WriteRaw(kPreLimit, pre))) return rc;
+    if (post != old_post && (rc = WriteRaw(kPostLimit, post))) {
+        if (pre != old_pre && WriteRaw(kPreLimit, old_pre)) return -EIO;
+        return rc;
+    }
+    return 0;
+}
+int GC0308_Control::GetExposureLines(uint16_t& lines) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    int rc = PageZero();
+    if (rc) return rc;
+    // AEC can update exposure while reading. Reject unstable high bytes.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        uint8_t hi, lo, check;
+        if ((rc = ReadRaw(kExposureHigh, hi)) ||
+            (rc = ReadRaw(kExposureLow, lo)) ||
+            (rc = ReadRaw(kExposureHigh, check))) return rc;
+        if ((hi & 0x0f) == (check & 0x0f)) {
+            lines = static_cast<uint16_t>(((hi & 0x0f) << 8) | lo);
+            return 0;
+        }
+    }
+    return -EAGAIN;
+}
+int GC0308_Control::SetExposureLines(uint16_t lines) {
+    if (lines == 0 || lines > 0x0fff) return -EINVAL;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    bool automatic;
+    int rc = GetAutoExposure(automatic);
+    if (rc) return rc;
+    if (automatic) return -EBUSY;
+    uint8_t old_hi, old_lo;
+    if ((rc = ReadRaw(kExposureHigh, old_hi)) ||
+        (rc = ReadRaw(kExposureLow, old_lo))) return rc;
+    const uint8_t hi = static_cast<uint8_t>((old_hi & 0xf0) | (lines >> 8));
+    const uint8_t lo = static_cast<uint8_t>(lines);
+    if (hi != old_hi && (rc = WriteRaw(kExposureHigh, hi))) return rc;
+    if (lo != old_lo && (rc = WriteRaw(kExposureLow, lo))) {
+        if (hi != old_hi && WriteRaw(kExposureHigh, old_hi)) return -EIO;
+        return rc;
+    }
+    return 0;
+}
+int GC0308_Control::ReadSettings(Settings& settings) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    Settings value;
+    int rc;
+    if ((rc = GetAutoExposure(value.auto_exposure)) ||
+        (rc = GetTargetLuma(value.target_y)) ||
+        (rc = GetGlobalGain(value.global_gain)) ||
+        (rc = GetGainLimits(value.pre_gain_limit, value.post_gain_limit)) ||
+        (rc = GetExposureLines(value.exposure_lines))) return rc;
+    settings = value;
+    return 0;
+}
+int GC0308_Control::RestoreSettings(const Settings& settings) {
+    if (settings.global_gain > 0x3f ||
+        (!settings.auto_exposure && (settings.exposure_lines == 0 || settings.exposure_lines > 0x0fff)))
+        return -EINVAL;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    int rc;
+    if ((rc = SetTargetLuma(settings.target_y)) ||
+        (rc = SetGlobalGain(settings.global_gain)) ||
+        (rc = SetGainLimits(settings.pre_gain_limit, settings.post_gain_limit))) return rc;
+    if ((rc = SetAutoExposure(settings.auto_exposure))) return rc;
+    // When AEC is enabled, exposure is dynamic and must not be restored manually.
+    return settings.auto_exposure ? 0 : SetExposureLines(settings.exposure_lines);
+}
+
+int GC0308_Control::GetFormat(esp_cam_sensor_format_t& format) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    esp_cam_sensor_format_t value{};
+    int rc = Ioctl(fd_, VIDIOC_G_SENSOR_FMT, &value);
+    if (!rc) format = value;
+    return rc;
+}
+int GC0308_Control::EnumerateFormat(uint32_t index, esp_cam_sensor_format_t& format) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    struct v4l2_sensor_format_enum entry{};
+    entry.index = index;
+    int rc = Ioctl(fd_, VIDIOC_ENUM_SENSOR_FMT, &entry);
+    if (!rc) format = entry.format;
+    return rc;
+}
+int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
+    if (resolution != Resolution::QVGA && resolution != Resolution::VGA) return -EINVAL;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    int rc = VerifySensor();
+    if (rc) return rc;
+    esp_cam_sensor_format_t current{};
+    if ((rc = GetFormat(current))) return rc;
+    const int width = resolution == Resolution::VGA ? 640 : 320;
+    const int height = resolution == Resolution::VGA ? 480 : 240;
+    if (current.width == width && current.height == height) return 0;
+    for (uint32_t index = 0; index < 32; ++index) {
+        esp_cam_sensor_format_t candidate{};
+        rc = EnumerateFormat(index, candidate);
+        if (rc) return rc == -EINVAL ? -ENOTSUP : rc;
+        if (candidate.width != width || candidate.height != height ||
+            candidate.format != current.format || candidate.port != current.port ||
+            candidate.xclk != current.xclk) continue;
+        // The official API rejects a change with allocated buffers (EBUSY).
+        // Do not bypass it or release buffers owned by the camera.
+        return Ioctl(fd_, VIDIOC_S_SENSOR_FMT, &candidate);
+    }
+    return -ENOTSUP;
+}

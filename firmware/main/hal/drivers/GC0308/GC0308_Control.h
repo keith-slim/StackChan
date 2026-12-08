@@ -1,0 +1,61 @@
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+#include "esp_video_ioctl.h"
+
+// Non-owning extension of the already initialized GC0308 video driver.
+// All results are 0 on success or negative errno on failure.
+// Pass the camera owner's existing capture mutex; do not open a second fd.
+class GC0308_Control {
+public:
+    enum class Resolution { QVGA, VGA };
+    struct Settings {
+        uint8_t target_y = 0;
+        uint8_t global_gain = 0; // Q2.4, 0x10 = 1x
+        uint8_t pre_gain_limit = 0;
+        uint8_t post_gain_limit = 0;
+        uint16_t exposure_lines = 0;
+        bool auto_exposure = false;
+    };
+
+    GC0308_Control(int video_fd, std::recursive_mutex& camera_mutex)
+        : fd_(video_fd), mutex_(camera_mutex) {}
+    GC0308_Control(const GC0308_Control&) = delete;
+    GC0308_Control& operator=(const GC0308_Control&) = delete;
+
+    int VerifySensor();
+    int ReadRegister(uint8_t reg, uint8_t& value); // Page 0 only
+    int GetAverageLuma(uint8_t& value);
+    int GetTargetLuma(uint8_t& value);
+    int SetTargetLuma(uint8_t value);
+    int GetAutoExposure(bool& enabled);
+    int SetAutoExposure(bool enabled);
+    int GetGlobalGain(uint8_t& value);
+    int SetGlobalGain(uint8_t value);
+    int GetGainLimits(uint8_t& pre, uint8_t& post);
+    int SetGainLimits(uint8_t pre, uint8_t post);
+    int GetExposureLines(uint16_t& lines);
+    int SetExposureLines(uint16_t lines); // manual only; AEC must be disabled
+
+    // Snapshot/restore the exposed controls, not every camera register.
+    int ReadSettings(Settings& settings);
+    int RestoreSettings(const Settings& settings);
+
+    int GetFormat(esp_cam_sensor_format_t& format);
+    int EnumerateFormat(uint32_t index, esp_cam_sensor_format_t& format);
+    // Only before REQBUFS/STREAMON, with exclusive ownership. Never tears down
+    // a running stream. Retains the current pixel format and DVP interface.
+    int SelectResolutionBeforeBuffers(Resolution resolution);
+
+private:
+    int fd_;
+    std::recursive_mutex& mutex_;
+    bool verified_ = false;
+    int SensorIoctl(bool write, uint32_t id, void* data, uint32_t size);
+    int ReadRaw(uint8_t reg, uint8_t& value);
+    int WriteRaw(uint8_t reg, uint8_t value);
+    int PageZero();
+    int ReadPageZero(uint8_t reg, uint8_t& value);
+    int UpdateBits(uint8_t reg, uint8_t mask, uint8_t value);
+};
