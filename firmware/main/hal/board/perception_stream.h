@@ -61,6 +61,7 @@ private:
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
     std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
     unsigned immediate_turns_ = 0;
+    bool loan_disabled_ = false; // per conversation
     int fd_ = -1;
     uint32_t session_ = 0, sequence_ = 0, timestamp_offset_ = 0;
     std::string last_monitor_;

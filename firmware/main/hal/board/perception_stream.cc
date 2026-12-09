@@ -52,6 +52,7 @@ void PerceptionStream::Close()
     ClearPrepared();
     mjpeg_encoder_.Reset();
     mjpeg_raw_ = {};
+    loan_disabled_ = false;
     contexts_ = {};
     last_monitor_.clear();
     last_capture_us_ = -1;
@@ -220,6 +221,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
             if(failure) ESP_LOGW(kTag,"[TRACK_JPEG] n=%lu q=%d enc=%lu result=%s",
                 context.frame,context.quality,encode_ms,failure);
             const bool returned = raw.ReleaseBorrowed();
+            if (!returned) loan_disabled_ = true;
             if (failure || !returned || !eligible(context) || !fresh(context)) {
                 ClearPrepared();
                 context.camera.result = diag.stop = failure ? failure :
@@ -268,7 +270,12 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
             const auto previous_us = same_policy && recent_queue
                 ? previous.camera.capture_started_us : -1;
-            if (!camera.CaptureRaw(raw,&context.camera,previous_us,false,!prefetch_.Active())) {
+            if (!camera.CaptureRaw(raw,&context.camera,previous_us,false,
+                                   !loan_disabled_ && !prefetch_.Active())) {
+                if (context.camera.zero_copy && !loan_disabled_) {
+                    loan_disabled_ = true;
+                    ESP_LOGW(kTag,"[TRACK_DVP_LOAN] fallback=copy result=%s",context.camera.result);
+                }
                 diag.stop = context.camera.result; return SendResult::CaptureFailed;
             }
         }

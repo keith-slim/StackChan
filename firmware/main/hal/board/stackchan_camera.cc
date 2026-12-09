@@ -81,7 +81,7 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
         discard = CaptureBufferCount() > 1 ? std::max(plan.discard, 2) : plan.discard;
         image_started_us = plan.image_started_us;
     }
-    // One queued frame plus the frame that may straddle the mode correction.
+    // Flush all queued frames plus one that may straddle the mode correction.
     // Keep this one-time flush pending until a complete capture succeeds.
     if (flush) discard = std::max(discard, CaptureBufferCount() > 1 ? 3 : 2);
     if (timing) {
@@ -158,6 +158,7 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
     }
     const bool borrow = allow_borrow && !try_only && reuse_frame && CanBorrowCapture();
     if (borrow) *reuse_frame = RawFrame{};
+    if (timing) timing->zero_copy = borrow; // also identify a failed loan attempt
     // Lend the streaming owner's spare allocation only while holding all
     // existing locks. The public camera/Explain frame is never overwritten.
     // CaptureFrame validates length/alignment before overwriting the spare.
