@@ -392,6 +392,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         }
 
         diagnostics.Poll(static_cast<int>(loop_state));
+        stream.ReportStats();
         if (*wait_reason) log_wait("resumed", loop_state);
         wait_reason = "";
         // Start the one-shot DOA request before the first vision request.
@@ -457,17 +458,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                     stream.WaitForWork();
                     continue;
                 }
-                ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx discard=%u api_us=%lu api_max_us=%lu calls=%u wait_us=%lu pressure=%u stop=%s",
-                         context.frame, static_cast<int>(context.state),
-                         sent == PerceptionStream::SendResult::Sent ? "ok" :
-                         sent == PerceptionStream::SendResult::CaptureFailed ? context.camera.result :
-                         sent == PerceptionStream::SendResult::Dropped ? "udp_drop" : "disconnected",
-                         context.camera.sd_ms, context.camera.lock_ms, context.camera.lease_ms,
-                         context.camera.capture_ms, context.camera.copy_ms, context.send_ms,
-                         static_cast<unsigned long>(context.bytes), context.width, context.height,
-                         static_cast<unsigned long>(context.format), context.camera.discarded_frames,
-                         static_cast<unsigned long>(send_diag.api_us), static_cast<unsigned long>(send_diag.api_max_us),
-                         send_diag.calls, static_cast<unsigned long>(send_diag.wait_us), send_diag.pressure, send_diag.stop);
+                stream.RecordSend(context,sent,send_diag);
                 if (sent == PerceptionStream::SendResult::CaptureFailed || sent == PerceptionStream::SendResult::Disconnected) {
                     stackchan::stage1::NoteEyeContact(false, 0);
                     person_missing.Reset();
@@ -483,7 +474,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
 
         const auto& context = result.context;
         frame_started_us = context.started_us;
-        const auto state = context.state;
         const auto mode_at_capture = context.observe_only ? ConversationPerceptionMode::ObserveOnly : ConversationPerceptionMode::Track;
         const bool was_searching = context.was_searching;
         const bool request_gaze = context.request_gaze;
@@ -505,12 +495,11 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         }
         const auto state_after = app.GetDeviceState();
         const auto log_frame = [&](const char* decision) {
-            ESP_LOGI(kTag, "[TRACK_FRAME] n=%lu state=%d>%d result=%s io=%s sd=%lu lock=%lu lease=%lu cap=%lu jpg=0 copy=%lu send=%lu age=%lu valid=%d face=%d body=%d",
-                     context.frame, static_cast<int>(state), static_cast<int>(state_after), decision,
-                     valid_frame ? "ok" : "invalid_json", context.camera.sd_ms, context.camera.lock_ms,
-                     context.camera.lease_ms, context.camera.capture_ms, context.camera.copy_ms, context.send_ms,
-                     static_cast<unsigned long>((esp_timer_get_time() - frame_started_us) / 1000),
-                     valid_frame, face_detected && score >= kMinimumFaceScore, body_score >= kMinimumBodyScore);
+            const bool usable = std::strcmp(decision,"usable")==0;
+            stream.RecordResult(usable,face_detected && score>=kMinimumFaceScore,
+                                body_score>=kMinimumBodyScore,
+                                static_cast<unsigned>((esp_timer_get_time()-frame_started_us)/1000));
+            if(!valid_frame) ESP_LOGW(kTag,"[TRACK_FRAME] n=%lu result=%s io=invalid_json",context.frame,decision);
         };
         if (stop_requested_.load(std::memory_order_acquire)) {
             log_frame("stop");
@@ -693,9 +682,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             const int yaw_delta = face_center_locked || std::abs(error_x) < 0.025f
                                       ? 0
                                       : static_cast<int>(std::clamp(error_x * 500.0f, -160.0f, 160.0f));
-            ESP_LOGI(kTag, "Track face=(%.3f,%.3f) filtered=(%.3f,%.3f) score=%.3f locked=%d correction=(%d,%d) face_h=%.3f pitch_band=%.3f",
-                     center_x, center_y, filtered_center_x, filtered_center_y, score, face_center_locked,
-                     yaw_delta, pitch_delta, face_height, face_pitch.ResumeBand());
             monitor_phase = "face";
             monitor_band = face_pitch.ResumeBand();
             if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, true, captured, generation, max_age_ms, context.pose_us)) {
@@ -728,8 +714,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 const int pitch_delta = std::abs(error_y) < 0.08f
                                             ? 0
                                             : static_cast<int>(std::clamp(error_y * 300.0f, -100.0f, 100.0f));
-                ESP_LOGI(kTag, "Track body head_hint=(%.3f,%.3f) score=%.3f correction=(%d,%d)",
-                         body_target_x, body_target_y, body_score, yaw_delta, pitch_delta);
                 monitor_phase = "body";
                 if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, false, captured, generation, max_age_ms, context.pose_us)) {
                     monitor_yaw = yaw_delta;

@@ -51,6 +51,9 @@ public:
     SendResult Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested);
     bool Take(Result& result);
     bool ReportDecision(const char* monitor);
+    void RecordSend(const Context& context, SendResult result, const stackchan::perception_diag::SendTiming& diag);
+    void RecordResult(bool usable,bool face,bool body,unsigned age) { stats_.Result(usable,face,body,age); }
+    void ReportStats() { stats_.Report(false); }
 private:
     void Fail();
     void ReportPace(bool final);
@@ -74,6 +77,7 @@ private:
     stackchan::perception::RetryWait retry_wait_;
     stackchan::perception::RtpPacer pacer_;
     stackchan::perception::MjpegEncoder mjpeg_encoder_;
+    stackchan::perception_diag::FrameStats stats_;
     // One aligned PSRAM input across frames. No DMA buffer or camera lock
     // is retained during encoding.
     StackChanCamera::RawFrame mjpeg_raw_;

@@ -20,6 +20,55 @@ struct Counter {
     uint32_t runtime=0;
 };
 }
+void FrameStats::Begin() {
+    if(start_us_<0) start_us_=esp_timer_get_time();
+}
+void FrameStats::Jpeg(unsigned quality,unsigned bytes,unsigned elapsed,unsigned process,
+                      unsigned copy,unsigned reuse,bool ok) {
+    Begin();
+    quality_=quality;
+    if(ok) {
+        jpeg_.Add(elapsed); process_.Add(process); jpeg_copy_.Add(copy); scan_.Add(bytes);
+        if((reuse&3)==3) ++reused_;
+    } else ++jpeg_fail_;
+}
+void FrameStats::Send(bool ok,bool policy,unsigned capture,unsigned send,unsigned copy,unsigned discard) {
+    Begin();
+    if(policy) ++policy_;
+    else if(!ok) ++dropped_;
+    else ++sent_;
+    discarded_+=discard;
+    if(ok) { capture_.Add(capture); capture_copy_.Add(copy); send_.Add(send); }
+}
+void FrameStats::Result(bool usable,bool face,bool body,unsigned age) {
+    Begin();
+    if(!usable) { ++rejected_; return; }
+    ++usable_; age_.Add(age);
+    if(face) ++face_;
+    else if(body) ++body_;
+    else ++none_;
+}
+void FrameStats::Receive(unsigned elapsed_us) {
+    Begin(); rx_.Add(elapsed_us);
+}
+void FrameStats::Report(bool final) {
+    if(start_us_<0) return;
+    const auto now=esp_timer_get_time();
+    if(!final && now-start_us_<1000000) return;
+    const auto span=static_cast<unsigned long>((now-start_us_)/1000);
+    if(jpeg_.count || jpeg_fail_)
+        ESP_LOGI(kTag,"[TRACK_JPEG_SUM] span=%lu n=%u fail=%u q=%u enc_avg=%u enc_max=%u proc_us=%u copy_us=%u scan_avg=%u scan_max=%u reuse=%u final=%d",
+            span,jpeg_.count,jpeg_fail_,quality_,jpeg_.Mean(),jpeg_.max,process_.Mean(),jpeg_copy_.Mean(),scan_.Mean(),scan_.max,reused_,final);
+    if(sent_ || dropped_ || policy_)
+        ESP_LOGI(kTag,"[TRACK_SEND_SUM] span=%lu ok=%u drop=%u policy=%u cap_avg=%u cap_max=%u copy_avg=%u send_avg=%u send_max=%u discard=%u final=%d",
+            span,sent_,dropped_,policy_,capture_.Mean(),capture_.max,capture_copy_.Mean(),send_.Mean(),send_.max,discarded_,final);
+    if(usable_ || rejected_ || rx_.count)
+        ESP_LOGI(kTag,"[TRACK_FRAME_SUM] span=%lu usable=%u reject=%u face=%u body=%u none=%u age_avg=%u age_max=%u rx_n=%u rx_us=%u rx_max=%u final=%d",
+            span,usable_,rejected_,face_,body_,none_,age_.Mean(),age_.max,rx_.count,rx_.Mean(),rx_.max,final);
+    *this={};
+    // Retain the window boundary so rate calculations include the idle gap.
+    if(!final) start_us_=now;
+}
 struct CpuSampler::Storage {
     TaskStatus_t tasks[kCapacity]{};
     Counter previous[kCount]{};

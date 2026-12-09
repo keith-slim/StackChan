@@ -45,6 +45,7 @@ void PerceptionStream::Close()
         fd_ = -1;
     }
     ReportPace(true);
+    stats_.Report(true);
     pacer_.Reset();
     ClearPrepared();
     mjpeg_encoder_.Reset();
@@ -112,6 +113,18 @@ void PerceptionStream::ReportPace(bool final)
         static_cast<int>(pacer_.GapUs()),final?1:0,
         static_cast<unsigned>(pace_.credit_us));
     pace_={};
+}
+
+void PerceptionStream::RecordSend(const Context& context, SendResult result, const stackchan::perception_diag::SendTiming& diag) {
+    const bool policy = std::strcmp(diag.stop,"policy_change")==0 ||
+        (result==SendResult::CaptureFailed &&
+         (std::strcmp(context.camera.result,"stale_prepared")==0 ||
+          std::strcmp(context.camera.result,"stale_capture")==0 ||
+          std::strcmp(context.camera.result,"stale_jpeg")==0));
+    stats_.Send(result==SendResult::Sent,policy,context.camera.capture_ms,
+                context.send_ms,context.camera.copy_ms,context.camera.discarded_frames);
+    if(!policy && result==SendResult::CaptureFailed)
+        ESP_LOGW(kTag,"[TRACK_SEND] n=%lu result=%s cap=%lu",context.frame,context.camera.result,context.camera.capture_ms);
 }
 
 bool PerceptionStream::Due(int64_t now) const {
@@ -189,11 +202,10 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
             const auto* failure = mjpeg_encoder_.Encode(raw.data.get(),raw.size,raw.width,raw.height,
                 raw.format,context.quality,compressed,jpeg_timing);
             const auto encode_ms = static_cast<unsigned long>((esp_timer_get_time()-encode_start)/1000);
-            ESP_LOGI(kTag,"[TRACK_JPEG] n=%lu q=%d raw=%lu scan=%lu enc=%lu result=%s alloc_us=%lu copy_us=%lu open_us=%lu proc_us=%lu parse_us=%lu reuse=%u",
-                context.frame,context.quality,static_cast<unsigned long>(raw.size),
-                static_cast<unsigned long>(compressed.size),encode_ms,failure?failure:"ok",
-                jpeg_timing.alloc_us,jpeg_timing.copy_us,jpeg_timing.open_us,
-                jpeg_timing.process_us,jpeg_timing.parse_us,jpeg_timing.reuse);
+            stats_.Jpeg(context.quality,compressed.size,encode_ms,jpeg_timing.process_us,
+                        jpeg_timing.copy_us,jpeg_timing.reuse,!failure);
+            if(failure) ESP_LOGW(kTag,"[TRACK_JPEG] n=%lu q=%d enc=%lu result=%s",
+                context.frame,context.quality,encode_ms,failure);
             if (failure || !eligible(context) || !fresh(context)) {
                 ClearPrepared();
                 context.camera.result = diag.stop = failure ? failure :
@@ -338,14 +350,16 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
     if(!sent) {
         if (large) large_gate_.Dropped(context.generation, esp_timer_get_time() +
             stackchan::perception_rate::IntervalUs(stackchan::stage1::SettingsManager::PerceptionFps()));
-        constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
-        constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
-        ESP_LOGW(kTag,"[TRACK_RTP] drop frame=%lu packets=%u pressure=%u errno=%d send_ms=%lu stop=%s internal=%u largest=%u dma=%u dma_largest=%u",
-                 context.frame,packets,pressure,error,context.send_ms,diag.stop,
-                 static_cast<unsigned>(heap_caps_get_free_size(internal)),
-                 static_cast<unsigned>(heap_caps_get_largest_free_block(internal)),
-                 static_cast<unsigned>(heap_caps_get_free_size(dma)),
-                 static_cast<unsigned>(heap_caps_get_largest_free_block(dma)));
+        if(std::strcmp(diag.stop,"policy_change")!=0) {
+            constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+            constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
+            ESP_LOGW(kTag,"[TRACK_RTP] drop frame=%lu packets=%u pressure=%u errno=%d send_ms=%lu stop=%s internal=%u largest=%u dma=%u dma_largest=%u",
+                     context.frame,packets,pressure,error,context.send_ms,diag.stop,
+                     static_cast<unsigned>(heap_caps_get_free_size(internal)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(internal)),
+                     static_cast<unsigned>(heap_caps_get_free_size(dma)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(dma)));
+        }
         // Packet loss/congestion is not a conversation disconnect.
         if(error==EBADF || error==ENOTSOCK) { Fail(); return SendResult::Disconnected; }
         return SendResult::Dropped;
@@ -368,6 +382,7 @@ bool PerceptionStream::Take(Result& result)
         const auto size=recv(fd_,buffer,sizeof(buffer),MSG_DONTWAIT);
         if(size<=0) break;
         if(static_cast<size_t>(size)>kResponseLimit) continue;
+        const auto parse_started=esp_timer_get_time();
         cJSON* root=cJSON_ParseWithLength(buffer,static_cast<size_t>(size));
         const cJSON* frame=root?cJSON_GetObjectItemCaseSensitive(root,"frame"):nullptr;
         const cJSON* session=root?cJSON_GetObjectItemCaseSensitive(root,"session"):nullptr;
@@ -385,6 +400,7 @@ bool PerceptionStream::Take(Result& result)
             }
         }
         cJSON_Delete(root);
+        stats_.Receive(static_cast<unsigned>(esp_timer_get_time()-parse_started));
     }
     if(!newest) return false;
     large_gate_.Received(newest);

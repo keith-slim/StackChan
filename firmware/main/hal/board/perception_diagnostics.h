@@ -17,6 +17,26 @@ struct SendTiming {
         if(us>api_max_us) api_max_us=us;
     }
 };
+struct Metric {
+    uint64_t total=0;
+    unsigned count=0, max=0;
+    void Add(unsigned n) { total+=n; ++count; if(n>max) max=n; }
+    unsigned Mean() const { return count ? static_cast<unsigned>(total/count) : 0; }
+};
+struct FrameStats {
+    void Jpeg(unsigned quality, unsigned bytes, unsigned elapsed, unsigned process,
+              unsigned copy, unsigned reuse, bool ok);
+    void Send(bool ok, bool policy, unsigned capture, unsigned send, unsigned copy, unsigned discard);
+    void Result(bool usable, bool face, bool body, unsigned age);
+    void Receive(unsigned elapsed_us);
+    void Report(bool final);
+private:
+    int64_t start_us_=-1;
+    unsigned quality_=0, jpeg_fail_=0, reused_=0, sent_=0, dropped_=0, policy_=0;
+    unsigned discarded_=0, usable_=0, face_=0, body_=0, none_=0, rejected_=0;
+    Metric jpeg_, process_, jpeg_copy_, scan_, capture_, send_, capture_copy_, age_, rx_;
+    void Begin();
+};
 class CpuSampler {
 public:
     ~CpuSampler();

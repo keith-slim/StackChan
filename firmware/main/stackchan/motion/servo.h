@@ -239,7 +239,8 @@ protected:
     void begin_normal_log(const char* profile, int target);
     void finish_normal_log(const char* cleanup, const char* result = nullptr);
     bool _normal_log_active = false;
-    int _normal_log_goal = 0;
+    int _normal_log_goal = 0, _normal_log_first_goal = 0;
+    uint32_t _normal_log_started = 0, _normal_log_changes = 0;
     const char* _normal_log_profile = nullptr;
     const char* _normal_log_result = "completed";
 

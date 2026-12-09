@@ -402,8 +402,11 @@ void Servo::begin_normal_log(const char* profile, int target)
     if (_normal_log_active && _normal_log_goal == target &&
         std::strcmp(_normal_log_profile, profile) == 0 &&
         std::strcmp(_normal_log_result, "completed") == 0) return;
-    ESP_LOGI("Motion", "[SERVO_MOTION] phase=%s id=%d profile=%s target=%d",
-             _normal_log_active ? "retarget" : "start", id, profile, target);
+    if (!_normal_log_active) {
+        _normal_log_started = GetHAL().millis();
+        _normal_log_first_goal = target;
+        _normal_log_changes = 0;
+    } else ++_normal_log_changes;
     _normal_log_active = true;
     _normal_log_goal = target;
     _normal_log_profile = profile;
@@ -413,8 +416,11 @@ void Servo::begin_normal_log(const char* profile, int target)
 void Servo::finish_normal_log(const char* cleanup, const char* result)
 {
     if (!_normal_log_active) return;
-    ESP_LOGI("Motion", "[SERVO_MOTION] phase=end id=%d result=%s cleanup=%s",
-             normal_log_id(), result ? result : _normal_log_result, cleanup);
+    ESP_LOGI("Motion", "[SERVO_MOTION] phase=end id=%d profile=%s first=%d target=%d changes=%lu elapsed_ms=%lu result=%s cleanup=%s",
+             normal_log_id(), _normal_log_profile, _normal_log_first_goal, _normal_log_goal,
+             static_cast<unsigned long>(_normal_log_changes),
+             static_cast<unsigned long>(GetHAL().millis()-_normal_log_started),
+             result ? result : _normal_log_result, cleanup);
     _normal_log_active = false;
 }
 

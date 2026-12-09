@@ -79,12 +79,9 @@ struct OwnedTracking {
             stationary_since = now;
             stationary_angle = angle;
         }
-        if (sampled && now != last_sample) {
-            const float rate = (angle - last_angle) * 100.0f / (now - last_sample);
-            ESP_LOGI("STAGE1", "[TRACK_FEEDBACK] axis=%s actual=%d deg_per_sec=%.2f", axis, angle, rate);
-        } else {
-            ESP_LOGI("STAGE1", "[TRACK_FEEDBACK] axis=%s actual=%d", axis, angle);
-        }
+        // Routine samples are kept for the existing stall/arrival logic,
+        // not printed individually. Faults and sweep boundaries still log.
+        (void)axis;
         sampled = true;
         last_sample = now;
         last_angle = angle;
@@ -145,6 +142,7 @@ public:
     bool Stopping() const { return search_cancel.load(); }
     bool PitchRequested() const { return face_pitch_requested.load(); }
     void Reset() {
+        ReportCorrections(GetHAL().millis(),true);
         speech_tracking_paused.store(false);
         if (!person_event_) person_search = PersonSearch{};
         if (!face_event_) {
@@ -260,6 +258,40 @@ private:
                 return true;
             })) return false;
         return ManagedEvents().AcquireOptional(face_event_, axis);
+    }
+    struct CorrectionStats {
+        unsigned count=0, face=0, body=0, pose=0, suppressed=0;
+        uint64_t distance=0;
+        unsigned maximum=0;
+        int first=0, last=0;
+        void Add(int actual,int target,bool is_face,bool pose_ok,bool stopped) {
+            if(!count) first=actual;
+            ++count; last=target;
+            if(is_face) ++face; else ++body;
+            if(pose_ok) ++pose;
+            if(stopped) ++suppressed;
+            const auto d=static_cast<unsigned>(std::abs(target-actual));
+            distance+=d;
+            maximum=std::max(maximum,d);
+        }
+    };
+    CorrectionStats correction_stats_[2]{};
+    uint32_t correction_started_=0;
+    void RecordCorrection(bool yaw_axis,int actual,int target,bool face,bool pose_ok,bool stopped,uint32_t now) {
+        if(!correction_stats_[0].count && !correction_stats_[1].count) correction_started_=now;
+        correction_stats_[yaw_axis?0:1].Add(actual,target,face,pose_ok,stopped);
+    }
+    void ReportCorrections(uint32_t now,bool final) {
+        if(!final && now-correction_started_<1000) return;
+        for(unsigned i=0;i<2;++i) {
+            auto& v=correction_stats_[i];
+            if(!v.count) continue;
+            ESP_LOGI("STAGE1","[TRACK_CORRECTION_SUM] axis=%s span=%lu n=%u face=%u body=%u pose=%u suppressed=%u first=%d target=%d avg=%u max=%u final=%d",
+                     i==0?"yaw":"pitch",static_cast<unsigned long>(now-correction_started_),
+                     v.count,v.face,v.body,v.pose,v.suppressed,v.first,v.last,
+                     static_cast<unsigned>(v.distance/v.count),v.maximum,final);
+            v={};
+        }
     }
     events::Token face_event_;
     StackChan* face_owner_ = nullptr;
@@ -486,6 +518,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
     const int sweep_right = search_limits.y - search_margin;
     auto& app = Application::GetInstance();
     const auto device_state = app.GetDeviceState();
+    ReportCorrections(now,!ConversationPerceptionAllowed(device_state,app.IsStandaloneSpeechActive()));
     const bool search_blocked = (device_state == kDeviceStateSpeaking &&
         !ConversationPerceptionAllowed(device_state, app.IsStandaloneSpeechActive())) || speech_tracking_paused.load() ||
         scene_blocked || search_motion.isModifyLocked() || sc.avatar().isModifyLocked();
@@ -727,14 +760,13 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                     return;
                 }
                 if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured, look.max_age_ms)) return;
-                const int requested = delta;
                 int image_angle = 0;
                 const bool pose_ok = look.pose_us >= 0 &&
                     servo.tryGetAngleAt(static_cast<uint32_t>(look.pose_us/1000), image_angle);
                 if (pose_ok) delta = motion::RemainingCorrection(delta, image_angle, actual);
                 if (delta == 0) {
                     owned.Stop(servo, &actual);
-                    ESP_LOGI("STAGE1", "[TRACK_POSE] axis=%s actual=%d image=%d requested=%d applied=0", axis, actual, image_angle, requested);
+                    RecordCorrection(&servo==&yaw,actual,actual,face,pose_ok,true,now);
                     return;
                 }
                 if (!AcquireFaceAxis(sc, now, &servo == &yaw ? kYaw : kPitch)) return;
@@ -745,8 +777,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                     last_yaw_direction.store(target < actual ? -1 : 1);
                 const int rate = face ? kFaceTrackingRate : kPerceptionRate;
                 owned.Issue(servo, target, now, rate, &actual);
-                ESP_LOGI("STAGE1", "[TRACK_CORRECTION] kind=%s axis=%s actual=%d target=%d rate=%d pose=%d requested=%d applied=%d",
-                         face ? "face" : "body", axis, actual, target, rate, pose_ok, requested, delta);
+                RecordCorrection(&servo==&yaw,actual,target,face,pose_ok,false,now);
             };
             correct(yaw, perception_yaw, yaw_delta, "yaw");
             correct(pitch, perception_pitch, pitch_delta, "pitch");
