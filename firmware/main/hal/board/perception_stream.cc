@@ -1,7 +1,5 @@
 #include "perception_stream.h"
 #include "perception_capture_policy.h"
-#include "perception_contention.h"
-#include "audio/contention_trace.h"
 #include "rtp_header.h"
 #include <cJSON.h>
 #include <esp_log.h>
@@ -369,9 +367,6 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 diag.Api(api_us);
                 pacer_.AccountApi(api_us);
                 const bool enqueued=n==static_cast<ssize_t>(size);
-                stackchan::contention::Record(stackchan::contention::Kind::Rtp,
-                    before,finished,enqueued?size:0,enqueued?0:send_error,static_cast<int>(context.state));
-                if(!enqueued && send_error==ENOMEM) stackchan::contention::SampleEnomem(finished);
                 if(enqueued) { ++packets; pacer_.OnSent(); return true; }
                 error=send_error;
                 if(!LocalPressure(error)) { diag.stop="send_error"; return false; }
@@ -385,8 +380,6 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 const auto waited_us=static_cast<uint32_t>(wait_finished-wait_started);
                 diag.wait_us+=waited_us;
                 pacer_.AccountWait(waited_us);
-                stackchan::contention::Record(stackchan::contention::Kind::Wait,
-                    wait_started,wait_finished,0,0,static_cast<int>(context.state));
             }
             if(!error) error=ETIMEDOUT;
             return false;

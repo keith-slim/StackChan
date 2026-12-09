@@ -1,7 +1,6 @@
 #include "stackchan_perception.h"
 #include <stackchan/port_stage1/sensor_monitor.h>
 #include "perception_stream.h"
-#include "perception_contention.h"
 #include "wake_doa_job.h"
 #include <stackchan/port_stage1/perception_mailbox.h>
 #include <stackchan/port_stage1/conversation_perception_policy.h>
@@ -325,8 +324,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     const std::string monitor_device  = SystemInfo::GetMacAddress();
     auto monitor_session              = static_cast<unsigned long>(esp_random());
     PerceptionStream stream;
-    stackchan::contention::Session contention;
-    stackchan::perception_diag::CpuSampler diagnostics;
     unsigned long frame_number = 0, monitor_frame = 0, reported_monitor_frame = 0;
     const char* monitor_phase = "search";
     float monitor_band = 0.0f;
@@ -392,7 +389,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             continue;
         }
 
-        diagnostics.Poll(static_cast<int>(loop_state));
         stream.ReportStats();
         if (*wait_reason) log_wait("resumed", loop_state);
         wait_reason = "";
@@ -756,7 +752,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     stream.Close();
     stackchan::stage1::NoteEyeContact(false, 0);
     stackchan::stage1::StopPersonSearch();
-    contention.Finish();
     ESP_LOGI(kTag, "[TRACK_STOP] reason=%s frames=%lu", stop_reason, frame_number);
     set_log_phase("stopped");
     ESP_LOGI(kTag, "Realtime face tracking stopped");

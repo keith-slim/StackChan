@@ -39,19 +39,4 @@ private:
     Metric jpeg_, process_, jpeg_copy_, scan_, capture_, send_, capture_copy_, age_, rx_, dq_, buffer_;
     void Begin();
 };
-class CpuSampler {
-public:
-    ~CpuSampler();
-    CpuSampler()=default;
-    CpuSampler(const CpuSampler&)=delete;
-    CpuSampler& operator=(const CpuSampler&)=delete;
-    void Poll(int state);
-private:
-    struct Storage;
-    Storage* data_=nullptr;
-    int64_t next_us_=0;
-    int previous_state_=-1;
-    int previous_ps_=-2;
-    bool allocation_failed_=false;
-};
 }
