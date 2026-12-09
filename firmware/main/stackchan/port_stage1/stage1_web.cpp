@@ -289,6 +289,14 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <span id="monitorFpsStatus" class="status" role="status">読み込み中…</span>
 <small>画像取得・送信の上限です。実際のFPSはカメラ・通信・検知速度によって変わります。</small>
 </section>
+<section class="card monitor-fps" aria-label="映像転送設定">
+<label for="monitorCodec">映像転送方式</label>
+<select id="monitorCodec" disabled><option value="raw">RAW（非圧縮）</option><option value="mjpeg">MJPEG（RTP/UDP）</option></select>
+<label for="monitorQuality">JPEG品質</label><input id="monitorQuality" type="number" min="1" max="100" step="1" value="75" disabled>
+<button id="monitorCodecSave" type="button" disabled>適用・保存</button>
+<span id="monitorCodecStatus" class="status" role="status">読み込み中…</span>
+<small>MJPEGを有効にする前に認識サーバーを更新してください。解像度は照度・カメラ設定に従います。</small>
+</section>
 </div>
 <div class="settings-page" data-settings-page="sensors" hidden>
 <section class="card"><h2>LTR553・GC0308 モニター</h2>
@@ -425,6 +433,40 @@ async function monitorFpsRequest(save){
  }
 }
 monitorFpsSave.addEventListener('click',()=>monitorFpsRequest(true));
+const monitorCodec=document.getElementById('monitorCodec');
+const monitorQuality=document.getElementById('monitorQuality');
+const monitorCodecSave=document.getElementById('monitorCodecSave');
+const monitorCodecStatus=document.getElementById('monitorCodecStatus');
+let monitorCodecBusy=false,monitorCodecReady=false;
+function monitorCodecControls(){
+ monitorCodec.disabled=monitorCodecSave.disabled=monitorCodecBusy||!monitorCodecReady;
+ monitorQuality.disabled=monitorCodec.disabled||monitorCodec.value!=='mjpeg';
+}
+async function monitorCodecRequest(save){
+ if(monitorCodecBusy)return;
+ const quality=Number(monitorQuality.value);
+ if(save&&(!Number.isInteger(quality)||quality<1||quality>100)){
+  monitorCodecStatus.textContent='JPEG品質は1～100の整数です';return;
+ }
+ monitorCodecBusy=true;monitorCodecControls();
+ try{
+  const res=await fetch('/api/stage1/perception',save?{
+   method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({codec:monitorCodec.value,quality})
+  }:{cache:'no-store'});
+  if(!res.ok)throw Error('HTTP '+res.status);
+  const c=await res.json();
+  if(!['raw','mjpeg'].includes(c.codec)||!Number.isInteger(c.quality)||c.quality<1||c.quality>100)
+   throw Error('invalid codec settings');
+  monitorCodec.value=c.codec;monitorQuality.value=String(c.quality);monitorCodecReady=true;
+  monitorCodecStatus.textContent=save?'適用・保存済み':'設定値を読み込みました';
+ }catch(e){
+  monitorCodecStatus.textContent=(save?'保存失敗: ':'読み込み失敗: ')+e.message;
+  if(!save)monitorCodecReady=false;
+ }finally{monitorCodecBusy=false;monitorCodecControls();}
+}
+monitorCodec.addEventListener('change',monitorCodecControls);
+monitorCodecSave.addEventListener('click',()=>monitorCodecRequest(true));
 function showSettingsPage(){
  const hash=location.hash.slice(1),requested=pageAliases[hash]||hash;
  const selected=pageLinks.find(a=>a.dataset.page===requested)||pageLinks[0];
@@ -441,6 +483,7 @@ function showSettingsPage(){
    frame.src='/face-monitor';
    faceMonitorFrame.append(frame);
    monitorFpsRequest(false);
+   monitorCodecRequest(false);
   }
  }else{
   faceMonitorFrame.replaceChildren();
@@ -1809,9 +1852,11 @@ esp_err_t FaceMonitor(httpd_req_t* req) {
 }
 esp_err_t ReadPerception(httpd_req_t* req) {
 #if CONFIG_STACKCHAN_PERCEPTION_ENABLED
-    char json[96];
-    std::snprintf(json, sizeof(json), "{\"fps\":%d,\"min_fps\":%d,\"max_fps\":%d}",
-                  SettingsManager::PerceptionFps(), perception_rate::kMinFps, perception_rate::kMaxFps);
+    char json[160];
+    const auto video=SettingsManager::PerceptionVideo();
+    std::snprintf(json, sizeof(json), "{\"fps\":%d,\"min_fps\":%d,\"max_fps\":%d,\"codec\":\"%s\",\"quality\":%d}",
+                  SettingsManager::PerceptionFps(), perception_rate::kMinFps, perception_rate::kMaxFps,
+                  video.mjpeg?"mjpeg":"raw",video.quality);
     Reply(req, "200 OK", json);
 #else
     Reply(req, "404 Not Found", "{\"error\":\"face tracking disabled\"}");
@@ -2406,15 +2451,22 @@ esp_err_t WritePerception(httpd_req_t* req) {
         return ESP_OK;
     }
     cJSON* root = cJSON_ParseWithOpts(buf, nullptr, 1);
-    int fps = 0;
-    const bool valid = cJSON_IsObject(root) &&
-        Uint(root, "fps", perception_rate::kMinFps, perception_rate::kMaxFps, 1, fps);
+    int fps=0, quality=0;
+    const auto* codec=cJSON_GetObjectItemCaseSensitive(root,"codec");
+    const bool video_request=codec!=nullptr;
+    const bool valid=cJSON_IsObject(root) && (video_request?
+        !cJSON_GetObjectItemCaseSensitive(root,"fps") && cJSON_IsString(codec) && codec->valuestring &&
+        (std::strcmp(codec->valuestring,"raw")==0 || std::strcmp(codec->valuestring,"mjpeg")==0) &&
+        Uint(root,"quality",1,100,1,quality):
+        !cJSON_GetObjectItemCaseSensitive(root,"quality") &&
+        Uint(root,"fps",perception_rate::kMinFps,perception_rate::kMaxFps,1,fps));
+    const bool mjpeg=valid && video_request && std::strcmp(codec->valuestring,"mjpeg")==0;
     cJSON_Delete(root);
     if (!valid) {
-        Reply(req, "400 Bad Request", "{\"error\":\"invalid FPS\"}");
+        Reply(req, "400 Bad Request", "{\"error\":\"invalid tracking settings\"}");
         return ESP_OK;
     }
-    if (!SettingsManager::SavePerceptionFps(fps)) {
+    if (!(video_request?SettingsManager::SavePerceptionVideo({mjpeg,quality}):SettingsManager::SavePerceptionFps(fps))) {
         Reply(req, "500 Internal Server Error", "{\"error\":\"NVS save failed\"}");
         return ESP_OK;
     }

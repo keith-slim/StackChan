@@ -15,6 +15,31 @@ constexpr const char* CONFIG_NS = "sc_stage1";
 constexpr const char* PERCEPTION_FPS_KEY = "track_fps";
 std::atomic<int> perception_fps{0}; // zero means not loaded
 std::mutex perception_settings_mutex;
+constexpr const char* VIDEO_KEY = "track_video";
+std::atomic<int> perception_video{0}; // zero means not loaded; low byte quality
+constexpr int kDefaultVideo = 75;
+bool ValidVideo(int value) {
+    return (value>>8)<=1 && (value&255)>=1 && (value&255)<=100;
+}
+int LoadVideoLocked() {
+    const int cached=perception_video.load(std::memory_order_relaxed);
+    if(cached) return cached;
+    int value=kDefaultVideo;
+    nvs_handle_t handle;
+    const auto opened=nvs_open(CONFIG_NS,NVS_READONLY,&handle);
+    if(opened==ESP_OK) {
+        uint16_t stored=0;
+        const auto rc=nvs_get_u16(handle,VIDEO_KEY,&stored);
+        nvs_close(handle);
+        if(rc==ESP_OK && ValidVideo(stored)) value=stored;
+        else if(rc!=ESP_ERR_NVS_NOT_FOUND)
+            ESP_LOGW(LOG_TAG,"invalid tracking video setting; using RAW default");
+    } else if(opened!=ESP_ERR_NVS_NOT_FOUND) {
+        return value;
+    }
+    perception_video.store(value,std::memory_order_release);
+    return value;
+}
 
 // Caller holds perception_settings_mutex. Missing/invalid key never alters
 // unrelated scheduler settings.
@@ -41,6 +66,7 @@ int LoadPerceptionFpsLocked() {
 }
 Config SettingsManager::Load() {
     (void)PerceptionFps(); // Cache the tracking limit before the conversation worker starts.
+    (void)PerceptionVideo();
     Config cfg{}; // Preserve the stage-1 defaults when no settings exist.
     nvs_handle_t handle;
     esp_err_t err = nvs_open(CONFIG_NS, NVS_READONLY, &handle);
@@ -130,6 +156,37 @@ bool SettingsManager::SavePerceptionFps(int fps) {
     }
     stackchan_nvs_commit_observer();
     ESP_LOGI(LOG_TAG, "[TRACK_RATE] fps=%d", fps);
+    return true;
+}
+SettingsManager::TrackingVideo SettingsManager::PerceptionVideo() {
+    int value=perception_video.load(std::memory_order_acquire);
+    if(!value) {
+        std::lock_guard<std::mutex> lock(perception_settings_mutex);
+        value=LoadVideoLocked();
+    }
+    return {bool(value>>8),value&255};
+}
+bool SettingsManager::SavePerceptionVideo(TrackingVideo video) {
+    if(video.quality<1 || video.quality>100) return false;
+    const int value=(video.mjpeg?256:0)|video.quality;
+    {
+        std::lock_guard<std::mutex> lock(perception_settings_mutex);
+        if(LoadVideoLocked()==value && perception_video.load(std::memory_order_relaxed)) return true;
+        nvs_handle_t handle;
+        auto rc=nvs_open(CONFIG_NS,NVS_READWRITE,&handle);
+        if(rc==ESP_OK) {
+            rc=nvs_set_u16(handle,VIDEO_KEY,static_cast<uint16_t>(value));
+            if(rc==ESP_OK) rc=nvs_commit(handle);
+            nvs_close(handle);
+        }
+        if(rc!=ESP_OK) {
+            ESP_LOGE(LOG_TAG,"tracking video NVS save failed: %s",esp_err_to_name(rc));
+            return false;
+        }
+        perception_video.store(value,std::memory_order_release);
+    }
+    stackchan_nvs_commit_observer();
+    ESP_LOGI(LOG_TAG,"[TRACK_VIDEO] codec=%s quality=%d",video.mjpeg?"mjpeg":"raw",video.quality);
     return true;
 }
 } // namespace stackchan::stage1

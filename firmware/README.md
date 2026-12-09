@@ -158,3 +158,9 @@ Verification after deployment:
 4. Check a camera/HTTP failure does not claim an image was recognized.
 5. Regression-check normal conversation, servo, LED, quiet mode and camera
    streaming. This requires a physical device; a source commit is not a test.
+
+## Tracking video transport (RAW / MJPEG)
+
+The face tracking monitor settings retain the original RAW default and allow selecting RTP/MJPEG (RFC 2435, PT 26, baseline YUV420, explicit 8-bit quantization tables) and JPEG quality (1–100, default 75). The choice is saved independently of frame rate and resolution and takes effect on the next capture. Update stackchan-perception first. JPEG uses esp_new_jpeg 1.0.2 after releasing the camera/SD locks; UYVY/YUYV is encoded directly, with PSRAM buffers and no second encoding task. Unsupported JPEG headers or encoding errors drop the frame; no silent RAW fallback. Existing freshness and UDP send budgets remain unchanged. Compare [TRACK_JPEG] (raw bytes, scan bytes, encoding ms) with [TRACK_SEND], [TRACK_RTP], audio and heap diagnostics. Browser monitor rendering, camera color correction and ordinary photo capture remain unchanged.
+
+Host packetizer test: `g++ -std=c++17 firmware/tests/rtp_jpeg_packetizer_test.cpp -o rtp_jpeg_test && ./rtp_jpeg_test`.

@@ -21,6 +21,14 @@ constexpr uint32_t kRgb = Fourcc('R','G','B','3');
 constexpr uint32_t WireFormat(uint32_t fmt) { return fmt == kYuyv ? kUyvy : fmt; }
 inline void Put16(uint8_t* p, uint16_t v) { p[0]=v>>8; p[1]=v; }
 inline void Put32(uint8_t* p, uint32_t v) { Put16(p,v>>16); Put16(p+2,v); }
+inline void WriteHeader(uint8_t* packet,uint8_t pt,bool marker,uint32_t seq,uint32_t stamp,
+                        uint32_t ssrc,const char* meta,size_t nmeta,size_t padded) {
+    packet[0]=0x90; // RTP V2, extension present, no CSRC/padding
+    packet[1]=pt | (marker?0x80:0);
+    Put16(packet+2,seq); Put32(packet+4,stamp); Put32(packet+8,ssrc);
+    Put16(packet+12,kExtensionProfile); Put16(packet+14,padded/4);
+    std::memset(packet+16,0,padded); std::memcpy(packet+16,meta,nmeta);
+}
 inline bool Supported(int w, int h, uint32_t fmt, size_t bytes) {
     if (w <= 0 || h <= 0 || w > 640 || h > 640 || w*h > 640*480) return false;
     if (fmt == kRgb) return bytes == size_t(w)*h*3;
@@ -54,12 +62,8 @@ bool Packetize(const uint8_t* data, size_t bytes, int w, int h, uint32_t fmt,
             if (pos%linebytes) break;
         }
         if (!count) return false;
-        packet[0]=0x90; // RTP V2, extension present, no CSRC/padding
-        packet[1]=kPayloadType | (pos==bytes?0x80:0);
         const uint32_t packetseq=seq++;
-        Put16(packet+2,packetseq); Put32(packet+4,stamp); Put32(packet+8,ssrc);
-        Put16(packet+12,kExtensionProfile); Put16(packet+14,padded/4);
-        std::memset(packet+16,0,padded); std::memcpy(packet+16,meta,nmeta);
+        WriteHeader(packet,kPayloadType,pos==bytes,packetseq,stamp,ssrc,meta,nmeta,padded);
         Put16(packet+fixed,packetseq>>16); // RFC 4175 extended sequence
         size_t header=fixed+2, out=header+count*6;
         for(size_t i=0;i<count;++i) {
