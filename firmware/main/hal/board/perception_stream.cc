@@ -259,12 +259,13 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
             const bool recent_queue =
                 stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
             const auto previous_us = same_policy && recent_queue
-                ? previous.camera.requeued_us : -1;
+                ? previous.camera.capture_started_us : -1;
             if (!camera.CaptureRaw(raw,&context.camera,previous_us)) {
                 diag.stop = "capture"; return SendResult::CaptureFailed;
             }
         }
-        if (context.camera.image_started_us >= 0)
+        if (context.camera.image_started_us >= 0 &&
+            context.camera.image_started_us < context.started_us)
             context.started_us = context.camera.image_started_us;
         context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
         const auto queued = context.camera.queued_us >= 0 ? context.camera.queued_us :
@@ -285,7 +286,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         // original serial capture path. Never hold the DVP buffer in JPEG.
         if(raw.width==320 && raw.height==240 && mjpeg_encoder_.Ready() &&
             prefetch_.Schedule(camera,raw,context.generation,context.camera.requeued_us,
-                last_capture_us_+stackchan::perception_rate::IntervalUs(
+                context.camera.capture_started_us,last_capture_us_+stackchan::perception_rate::IntervalUs(
                     stackchan::stage1::SettingsManager::PerceptionFps()),stop_requested))
             prefetch_policy_=context;
         prepared_ = context;

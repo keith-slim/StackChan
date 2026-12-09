@@ -46,7 +46,8 @@ public:
         uint32_t format = 0;
     };
     // A previously returned raw frame may be passed back for exact-size
-    // aligned storage reuse. Failure leaves raw empty.
+    // aligned storage reuse. Failure leaves raw empty except a skipped
+    // try-only request (prefetch_busy), which preserves its spare.
     bool CaptureRaw(RawFrame& raw, CaptureTiming* timing = nullptr, int64_t previous_capture_us = -1,
                     bool try_only = false);
 

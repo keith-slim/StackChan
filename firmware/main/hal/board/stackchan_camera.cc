@@ -93,9 +93,8 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
             timing->requeued_us = window.requeued_us;
             timing->wait_us = window.wait_us;
             timing->buffer_us = window.buffer_us;
-            // With a single DVP buffer, the last discarded buffer was
-            // requeued before the accepted image could have been acquired.
-            if (window.queued_us >= 0) timing->image_started_us = window.queued_us;
+            // Retain the established conservative image age. QBUF/DQBUF
+            // measure driver transfer bounds, not sensor exposure.
         }
     }
     return captured;
@@ -132,6 +131,11 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
         }
     } else frame_lock.lock();
     if (timing) timing->lock_ms = lap();
+    if (try_only && reuse_frame &&
+        (reuse_frame->width != frame_.width || reuse_frame->height != frame_.height)) {
+        if (timing) timing->result = "prefetch_busy";
+        return false;
+    }
     stackchan::events::ResourceLease lease;
     const bool acquired = AcquireCamera(lease);
     if (timing) timing->lease_ms = lap();

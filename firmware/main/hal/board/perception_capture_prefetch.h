@@ -25,7 +25,8 @@ public:
     bool Busy() const { return state_.load(std::memory_order_acquire)!=Idle; }
     bool Ready() const { return state_.load(std::memory_order_acquire)==Done; }
     bool Schedule(StackChanCamera& camera,const StackChanCamera::RawFrame& current,
-                  uint32_t generation,int64_t queued,int64_t due,const std::atomic<bool>& stop) {
+                  uint32_t generation,int64_t queued,int64_t previous_started,
+                  int64_t due,const std::atomic<bool>& stop) {
         if(Busy() || disabled_) return false;
         constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
         constexpr uint32_t external=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
@@ -52,7 +53,7 @@ public:
             raw_.height=current.height; raw_.format=current.format;
             closing_.store(false,std::memory_order_release);
             exited_.store(false,std::memory_order_release);
-            if(xTaskCreateWithCaps(Entry,"track_capture",6144,this,2,&task_,external)!=pdPASS) {
+            if(xTaskCreateWithCaps(Entry,"track_capture",8192,this,2,&task_,external)!=pdPASS) {
                 task_=nullptr; raw_={}; disabled_=true;
                 ESP_LOGW("PerceptionStream","[TRACK_PREFETCH] disabled=task");
                 return false;
@@ -66,7 +67,8 @@ public:
             disabled_=true;
             return false;
         }
-        camera_=&camera; generation_=generation; queued_=queued; due_=due; stop_=&stop;
+        camera_=&camera; generation_=generation; queued_=queued;
+        previous_started_=previous_started; due_=due; stop_=&stop;
         state_.store(Requested,std::memory_order_release);
         xTaskNotifyGive(task_);
         return true;
@@ -102,7 +104,7 @@ private:
     StackChanCamera* camera_=nullptr;
     const std::atomic<bool>* stop_=nullptr;
     uint32_t generation_=0;
-    int64_t due_=0,queued_=-1,started_=-1;
+    int64_t due_=0,queued_=-1,previous_started_=-1,started_=-1;
     StackChanCamera::RawFrame raw_;
     StackChanCamera::CaptureTiming timing_;
     bool Eligible() const {
@@ -127,7 +129,7 @@ private:
             }
             timing_={}; started_=esp_timer_get_time(); ok_=false;
             if(Eligible()) {
-                const auto previous=RecentQueue(started_,queued_)?queued_:-1;
+                const auto previous=RecentQueue(started_,queued_)?previous_started_:-1;
                 ok_=camera_->CaptureRaw(raw_,&timing_,previous,true);
                 if(!Eligible()) { ok_=false; timing_.result="policy_change"; }
             } else timing_.result="policy_change";
