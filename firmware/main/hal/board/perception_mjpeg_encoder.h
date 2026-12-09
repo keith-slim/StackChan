@@ -30,7 +30,7 @@ public:
     const char* Encode(const uint8_t* input,size_t bytes,int width,int height,
                        uint32_t format,int quality,rtp_jpeg::Frame& frame,Timing& timing) {
         frame={}; timing={};
-        if(!input || !rtp_raw::Supported(width,height,format,bytes) ||
+        if(!input || !rtp::Supported(width,height,format,bytes) ||
            width%16 || height%16 || quality<1 || quality>100) return Failure("jpeg_format");
 
         const auto allocation_start=esp_timer_get_time();
@@ -67,8 +67,8 @@ public:
             CloseEncoder();
             jpeg_enc_config_t cfg=DEFAULT_JPEG_ENC_CONFIG();
             cfg.width=width; cfg.height=height;
-            cfg.src_type=format==rtp_raw::kUyvy?JPEG_PIXEL_FORMAT_CbYCrY:
-                         format==rtp_raw::kYuyv?JPEG_PIXEL_FORMAT_YCbYCr:JPEG_PIXEL_FORMAT_RGB888;
+            cfg.src_type=format==rtp::kUyvy?JPEG_PIXEL_FORMAT_CbYCrY:
+                         format==rtp::kYuyv?JPEG_PIXEL_FORMAT_YCbYCr:JPEG_PIXEL_FORMAT_RGB888;
             cfg.subsampling=JPEG_SUBSAMPLE_420;
             cfg.quality=static_cast<uint8_t>(quality); cfg.task_enable=false;
             jpeg_enc_handle_t opened=nullptr;

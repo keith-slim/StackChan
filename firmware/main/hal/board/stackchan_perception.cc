@@ -406,7 +406,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         diagnostics.Poll(static_cast<int>(loop_state));
         if (*wait_reason) log_wait("resumed", loop_state);
         wait_reason = "";
-        // Start the one-shot DOA request before the first RAW/vision request.
+        // Start the one-shot DOA request before the first vision request.
         // The existing worker owns image decisions and all servo requests.
         if (initial_view_pending) doa.Start(LaunchWakeDoa);
 

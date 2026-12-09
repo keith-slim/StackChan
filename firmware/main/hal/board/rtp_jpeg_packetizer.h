@@ -1,10 +1,10 @@
 #pragma once
 // RFC 2435 baseline RTP/JPEG, explicit quantization tables, no restart interval.
-#include "rtp_raw_packetizer.h"
+#include "rtp_header.h"
 #include <array>
 
 namespace stackchan::rtp_jpeg {
-constexpr uint32_t kFourcc = rtp_raw::Fourcc('M','J','P','G');
+constexpr uint32_t kFourcc = rtp::Fourcc('M','J','P','G');
 constexpr uint8_t kPayloadType = 26;
 constexpr size_t kMaxScan = 1024*1024;
 struct Frame {
@@ -97,16 +97,16 @@ bool Packetize(const Frame& f,const char* meta,uint32_t ssrc,uint32_t stamp,uint
     const size_t nmeta=std::strlen(meta),padded=(nmeta+3)&~size_t(3);
     if(!nmeta || nmeta>192) return false;
     const size_t fixed=16+padded;
-    uint8_t packet[rtp_raw::kMaxPacket];
+    uint8_t packet[rtp::kMaxPacket];
     for(size_t offset=0;offset<f.size;) {
         const size_t header=fixed+8+(offset==0?132:0);
         const size_t chunk=std::min(f.size-offset,sizeof(packet)-header);
-        rtp_raw::WriteHeader(packet,kPayloadType,offset+chunk==f.size,seq++,stamp,ssrc,meta,nmeta,padded);
+        rtp::WriteHeader(packet,kPayloadType,offset+chunk==f.size,seq++,stamp,ssrc,meta,nmeta,padded);
         uint8_t* p=packet+fixed;
         p[0]=0; p[1]=offset>>16; p[2]=offset>>8; p[3]=offset;
         p[4]=f.type; p[5]=255; p[6]=f.width/8; p[7]=f.height/8;
         if(!offset) {
-            p[8]=0; p[9]=0; rtp_raw::Put16(p+10,128);
+            p[8]=0; p[9]=0; rtp::Put16(p+10,128);
             std::memcpy(p+12,f.tables.data(),f.tables.size());
         }
         std::memcpy(packet+header,f.scan+offset,chunk);

@@ -2,10 +2,10 @@
 #include <cassert>
 using namespace stackchan::perception_transport;
 int main() {
-    assert(CaptureAllowed(false,false,false));
-    assert(!CaptureAllowed(true,false,true));
-    assert(CaptureAllowed(true,true,true));
-    assert(!CaptureAllowed(true,true,false));
+    assert(CaptureAllowed(false,false));
+    assert(CaptureAllowed(false,true));
+    assert(CaptureAllowed(true,true));
+    assert(!CaptureAllowed(true,false));
     assert(Next(Stage::Empty,true,true,true)==Action::Capture);
     for (auto stage : {Stage::Captured,Stage::Encoded}) {
         assert(Next(stage,false,true,true)==Action::Discard);
@@ -21,7 +21,7 @@ int main() {
     gate.Received(9); assert(gate.Blocks(999,4));
     gate.Received(10); assert(!gate.Blocks(999,4));
     gate.Dropped(4,1500);
-    assert(gate.Blocks(1000,4) && !CaptureAllowed(true,true,gate.frame!=0));
+    assert(gate.Blocks(1000,4) && !CaptureAllowed(true,gate.frame!=0));
     assert(SendDeadline(0,1200000,640,480)==600000);
     assert(SendDeadline(900000,1200000,640,480)==1120000);
     assert(SendDeadline(0,750000,320,240)==150000);

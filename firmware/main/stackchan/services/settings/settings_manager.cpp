@@ -31,9 +31,9 @@ int LoadVideoLocked() {
         uint16_t stored=0;
         const auto rc=nvs_get_u16(handle,VIDEO_KEY,&stored);
         nvs_close(handle);
-        if(rc==ESP_OK && ValidVideo(stored)) value=stored;
+        if(rc==ESP_OK && ValidVideo(stored)) value=stored&255; // migrate either legacy codec
         else if(rc!=ESP_ERR_NVS_NOT_FOUND)
-            ESP_LOGW(LOG_TAG,"invalid tracking video setting; using RAW default");
+            ESP_LOGW(LOG_TAG,"invalid tracking video setting; using JPEG quality default");
     } else if(opened!=ESP_ERR_NVS_NOT_FOUND) {
         return value;
     }
@@ -66,7 +66,7 @@ int LoadPerceptionFpsLocked() {
 }
 Config SettingsManager::Load() {
     (void)PerceptionFps(); // Cache the tracking limit before the conversation worker starts.
-    (void)PerceptionVideo();
+    (void)PerceptionJpegQuality();
     Config cfg{}; // Preserve the stage-1 defaults when no settings exist.
     nvs_handle_t handle;
     esp_err_t err = nvs_open(CONFIG_NS, NVS_READONLY, &handle);
@@ -158,24 +158,24 @@ bool SettingsManager::SavePerceptionFps(int fps) {
     ESP_LOGI(LOG_TAG, "[TRACK_RATE] fps=%d", fps);
     return true;
 }
-SettingsManager::TrackingVideo SettingsManager::PerceptionVideo() {
+int SettingsManager::PerceptionJpegQuality() {
     int value=perception_video.load(std::memory_order_acquire);
     if(!value) {
         std::lock_guard<std::mutex> lock(perception_settings_mutex);
         value=LoadVideoLocked();
     }
-    return {bool(value>>8),value&255};
+    return value;
 }
-bool SettingsManager::SavePerceptionVideo(TrackingVideo video) {
-    if(video.quality<1 || video.quality>100) return false;
-    const int value=(video.mjpeg?256:0)|video.quality;
+bool SettingsManager::SavePerceptionJpegQuality(int quality) {
+    if(quality<1 || quality>100) return false;
+    const int value=quality;
     {
         std::lock_guard<std::mutex> lock(perception_settings_mutex);
         if(LoadVideoLocked()==value && perception_video.load(std::memory_order_relaxed)) return true;
         nvs_handle_t handle;
         auto rc=nvs_open(CONFIG_NS,NVS_READWRITE,&handle);
         if(rc==ESP_OK) {
-            rc=nvs_set_u16(handle,VIDEO_KEY,static_cast<uint16_t>(value));
+            rc=nvs_set_u16(handle,VIDEO_KEY,static_cast<uint16_t>(256|value));
             if(rc==ESP_OK) rc=nvs_commit(handle);
             nvs_close(handle);
         }
@@ -186,7 +186,7 @@ bool SettingsManager::SavePerceptionVideo(TrackingVideo video) {
         perception_video.store(value,std::memory_order_release);
     }
     stackchan_nvs_commit_observer();
-    ESP_LOGI(LOG_TAG,"[TRACK_VIDEO] codec=%s quality=%d",video.mjpeg?"mjpeg":"raw",video.quality);
+    ESP_LOGI(LOG_TAG,"[TRACK_VIDEO] codec=mjpeg quality=%d",quality);
     return true;
 }
 } // namespace stackchan::stage1

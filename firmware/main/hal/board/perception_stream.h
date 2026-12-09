@@ -23,13 +23,12 @@ public:
         uint32_t generation = 0;
         DeviceState state{};
         bool observe_only = false, was_searching = false, request_gaze = false;
-        bool mjpeg = false;
         int quality = 0;
         int64_t pose_us = -1;
         bool SamePolicy(const Context& other) const {
             return generation == other.generation && state == other.state &&
                 observe_only == other.observe_only && was_searching == other.was_searching &&
-                request_gaze == other.request_gaze && mjpeg == other.mjpeg && quality == other.quality;
+                request_gaze == other.request_gaze && quality == other.quality;
         }
         StackChanCamera::CaptureTiming camera;
         unsigned long send_ms = 0;
@@ -47,7 +46,6 @@ public:
     bool Due(int64_t now) const;
     bool Pending() const { return stage_ != stackchan::perception_transport::Stage::Empty; }
     // MJPEG stages return to the existing worker between capture/encode/send.
-    // RAW continues through the same send path without staging.
     SendResult Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested);
     bool Take(Result& result);
     bool ReportDecision(const char* monitor);
@@ -73,8 +71,8 @@ private:
     stackchan::perception::RetryWait retry_wait_;
     stackchan::perception::RtpPacer pacer_;
     stackchan::perception::MjpegEncoder mjpeg_encoder_;
-    // MJPEG retains one aligned PSRAM input across frames; RAW remains
-    // transient. No DMA buffer or camera lock is retained during encoding.
+    // One aligned PSRAM input across frames. No DMA buffer or camera lock
+    // is retained during encoding.
     StackChanCamera::RawFrame mjpeg_raw_;
     struct PaceWindow {
         int64_t started_us = -1;

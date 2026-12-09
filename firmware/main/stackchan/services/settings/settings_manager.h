@@ -8,9 +8,8 @@ public:
     static bool Apply(Clock& clock, const Config& config);
     static int PerceptionFps();
     static bool SavePerceptionFps(int fps);
-    struct TrackingVideo { bool mjpeg = false; int quality = 75; };
-    static TrackingVideo PerceptionVideo();
-    static bool SavePerceptionVideo(TrackingVideo video);
+    static int PerceptionJpegQuality();
+    static bool SavePerceptionJpegQuality(int quality);
 private:
     static bool Save(const Config& config);
 };

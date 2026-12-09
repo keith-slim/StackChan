@@ -23,9 +23,9 @@ constexpr int64_t SendDeadline(int64_t started, int64_t image_deadline, int widt
         image_deadline - (Large(width,height) ? kReplyReserveUs : 0));
 }
 // One staged MJPEG image may be captured while a prior image is being
-// inferred. A RAW transfer and a congestion backoff keep the old gate.
-constexpr bool CaptureAllowed(bool blocked, bool mjpeg, bool in_flight) {
-    return !blocked || (mjpeg && in_flight);
+// inferred. A congestion backoff keeps the gate closed.
+constexpr bool CaptureAllowed(bool blocked, bool in_flight) {
+    return !blocked || in_flight;
 }
 enum class Stage { Empty, Captured, Encoded };
 enum class Action { Capture, Encode, Send, Wait, Discard };
