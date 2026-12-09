@@ -22,7 +22,8 @@ namespace stackchan::stage1::sensors {
 namespace {
 constexpr const char* kTag = "SENSOR";
 constexpr const char* kNs = "sc_sensors";
-constexpr const char* kKey = "settings_v1";
+constexpr const char* kKey = "settings_v2";
+constexpr const char* kOldKey = "settings_v1";
 constexpr int64_t kSampleMs = 5000;
 std::mutex state_mutex, save_mutex;
 std::once_flag loaded;
@@ -38,6 +39,9 @@ bool ltr_active = false;
 GC0308_Control::Settings baseline{};
 bool baseline_valid = false, camera_modified = false, camera_applied = false;
 Settings last_camera_config{};
+// Non-transient mode failures are retried only on the next explicit save.
+std::atomic<int> failed_resolution_revision{-1};
+int failed_resolution_rc = 0;
 bool sameCamera(const Settings& a, const Settings& b) {
     return a.camera_override == b.camera_override && a.target_y == b.target_y &&
            a.auto_exposure == b.auto_exposure && a.exposure_lines == b.exposure_lines &&
@@ -57,7 +61,14 @@ void Load() {
         Settings value{};
         if (nvs_open(kNs, NVS_READONLY, &h) == ESP_OK) {
             size_t size = sizeof(value);
-            const auto rc = nvs_get_blob(h, kKey, &value, &size);
+            auto rc = nvs_get_blob(h, kKey, &value, &size);
+            if (rc == ESP_ERR_NVS_NOT_FOUND) {
+                size = sizeof(value);
+                rc = nvs_get_blob(h, kOldKey, &value, &size);
+                // Previously this checkbox was inert with override disabled.
+                // Do not activate a hidden old manual-exposure preference.
+                if (rc == ESP_OK && !value.camera_override) value.auto_exposure = 1;
+            }
             nvs_close(h);
             if (rc == ESP_OK && size == sizeof(value) && Valid(value)) config = value;
         }
@@ -139,18 +150,52 @@ void SampleLtr(const Settings& s, Snapshot& out) {
     out.ltr_rc = !ok ? -EIO : (out.ch0 < 0 && out.proximity < 0 ? -EAGAIN : 0);
 }
 void SampleCamera(const Settings& s, Snapshot& out, bool idle) {
-    const bool need_apply = s.camera_override ?
+    // AEC is independent of the optional target/gain override.
+    const bool custom = s.camera_override || !s.auto_exposure;
+    const bool need_apply = custom ?
         (!camera_modified || !camera_applied || !sameCamera(s,last_camera_config)) : camera_modified;
-    if (!s.camera_monitor && !s.camera_override && !need_apply) {
+    const int target_width = s.resolution ? s.resolution : out.resolution_default;
+    const bool check_resolution = out.revision != handled_revision.load() ||
+        (target_width && target_width != out.resolution_width);
+    if (!s.camera_monitor && !custom && !need_apply && !check_resolution) {
         out.camera_rc = -ENODATA; out.apply_rc = 0; return;
     }
     auto* camera = hal_bridge::board_get_camera();
-    if (!camera) { out.camera_rc = -ENODEV; out.apply_rc = -ENODEV; return; }
+    if (!camera) {
+        out.camera_rc = out.apply_rc = -ENODEV;
+        if (check_resolution) out.resolution_rc = -ENODEV;
+        return;
+    }
     out.apply_rc=need_apply ? -EAGAIN : 0;
+    bool resolution_checked = false;
     out.camera_rc = camera->WithSensorControl([&](GC0308_Control& control) {
         int rc;
         GC0308_Control::Format fmt{};
         if ((rc = control.GetFormat(fmt))) return rc;
+        resolution_checked = true;
+        out.resolution_width = fmt.width;
+        if (target_width && target_width != fmt.width) {
+            if (failed_resolution_revision.load() == out.revision) {
+                out.resolution_rc = failed_resolution_rc;
+            } else if (!idle) {
+                out.resolution_rc = -EAGAIN;
+            } else {
+                out.resolution_rc = camera->SetResolutionLocked(control, target_width);
+                if (out.resolution_rc && out.resolution_rc != -EAGAIN && out.resolution_rc != -EBUSY) {
+                    failed_resolution_rc = out.resolution_rc;
+                    failed_resolution_revision.store(out.revision);
+                }
+                ESP_LOGI(kTag,"[SENSOR] resolution=%d->%d rc=%d",fmt.width,target_width,out.resolution_rc);
+                if (out.resolution_rc == -ENOTRECOVERABLE) {
+                    out.resolution_width = 0;
+                    return out.resolution_rc;
+                }
+                if ((rc = control.GetFormat(fmt))) { out.resolution_width=0; return rc; }
+                out.resolution_width=fmt.width;
+            }
+        } else {
+            out.resolution_rc = target_width || !s.resolution ? 0 : -ENOTSUP;
+        }
         out.width=fmt.width; out.height=fmt.height; out.fps=fmt.fps; out.format=static_cast<int>(fmt.format);
         out.vga_supported = out.qvga_supported = 0;
         for (uint32_t i=0;i<32;++i) {
@@ -163,17 +208,18 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle) {
         GC0308_Control::Settings current{};
         if ((rc=control.ReadSettings(current))) return rc;
         if (!baseline_valid) { baseline=current; baseline_valid=true; }
-        if (need_apply && idle) {
+        if (need_apply && idle && hal_bridge::is_xiaozhi_idle()) {
             GC0308_Control::Settings desired=baseline;
             if (s.camera_override) {
                 desired.target_y=s.target_y; desired.global_gain=s.global_gain;
                 desired.pre_gain_limit=s.pre_limit; desired.post_gain_limit=s.post_limit;
-                desired.auto_exposure=s.auto_exposure != 0; desired.exposure_lines=s.exposure_lines;
             }
+            desired.auto_exposure=s.auto_exposure != 0;
+            if (!desired.auto_exposure) desired.exposure_lines=s.exposure_lines;
             // Even a partial failure must remain eligible for restoring baseline.
             camera_modified=true; camera_applied=false;
             out.apply_rc=control.RestoreSettings(desired);
-            if (!out.apply_rc) { camera_modified=s.camera_override != 0; camera_applied=camera_modified; last_camera_config=s; }
+            if (!out.apply_rc) { camera_modified=custom; camera_applied=custom; last_camera_config=s; }
             if ((rc=control.ReadSettings(current))) return rc;
         }
         out.target=current.target_y; out.aec=current.auto_exposure;
@@ -189,6 +235,10 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle) {
         return 0;
     });
     if (out.camera_rc && need_apply && out.apply_rc != 0) out.apply_rc=out.camera_rc;
+    if (!resolution_checked && check_resolution) {
+        out.resolution_rc=failed_resolution_revision.load()==out.revision ? failed_resolution_rc : out.camera_rc;
+        if (out.camera_rc==-ENODEV) out.resolution_width=0;
+    }
 }
 void Worker(void*) {
     Settings s; Snapshot out; int revision;
@@ -196,6 +246,8 @@ void Worker(void*) {
         std::lock_guard<std::mutex> lock(state_mutex);
         s=config; revision=sample.revision;
         out.boot_rc=sample.boot_rc; out.boot_resolution=sample.boot_resolution;
+        out.resolution_width=sample.resolution_width; out.resolution_default=sample.resolution_default;
+        out.resolution_rc=sample.resolution_rc;
     }
     out.revision=revision; out.sampled_ms=Now();
     const bool idle=hal_bridge::is_xiaozhi_idle();
@@ -203,8 +255,10 @@ void Worker(void*) {
         SampleLtr(s,out);
         SampleCamera(s,out,idle);
     } else { out.ltr_rc=out.camera_rc=out.apply_rc=-EAGAIN; }
-    if (out.apply_rc==0 && (!s.ltr_enabled ? !ltr_active :
-        ltr_active && applied_ltr_gain==s.als_gain && applied_ltr_ms==s.als_ms))
+    const bool controls_applied = out.apply_rc==0 && (!s.ltr_enabled ? !ltr_active :
+        ltr_active && applied_ltr_gain==s.als_gain && applied_ltr_ms==s.als_ms);
+    const bool all_applied = controls_applied && out.resolution_rc==0;
+    if (all_applied || (controls_applied && failed_resolution_revision.load()==revision))
         handled_revision.store(revision);
     bool publish=false;
     {
@@ -213,7 +267,7 @@ void Worker(void*) {
             out.vision_ms=sample.vision_ms; out.vision_capture_ms=sample.vision_capture_ms;
             out.frame=sample.frame; out.vision_valid=sample.vision_valid;
             out.face=sample.face; out.body=sample.body;
-            out.applied_revision=handled_revision.load();
+            out.applied_revision=all_applied ? revision : sample.applied_revision;
             sample=out; publish=true;
         }
     }
@@ -263,6 +317,10 @@ bool Save(const Settings& s) {
         sample.applied_revision=previous.applied_revision;
         sample.boot_rc=previous.boot_rc;
         sample.boot_resolution=previous.boot_resolution;
+        sample.resolution_width=previous.resolution_width;
+        sample.resolution_default=previous.resolution_default;
+        const int requested_width=s.resolution ? s.resolution : previous.resolution_default;
+        sample.resolution_rc=requested_width && requested_width!=previous.resolution_width ? -EAGAIN : 0;
     }
     next_ms.store(0);
     stackchan_nvs_commit_observer();
@@ -271,14 +329,20 @@ bool Save(const Settings& s) {
 bool BeforeCameraBuffers(int fd) {
     const auto s=GetSettings();
     int rc=0;
+    std::recursive_mutex mutex;
+    GC0308_Control control(fd,mutex);
+    GC0308_Control::Format fmt{};
+    const int default_width=control.GetFormat(fmt)==0 ? fmt.width : 0;
     if (s.resolution) {
-        std::recursive_mutex mutex;
-        GC0308_Control control(fd,mutex);
         rc=control.SelectResolutionBeforeBuffers(s.resolution==640 ? GC0308_Control::Resolution::VGA : GC0308_Control::Resolution::QVGA);
         if (rc) ESP_LOGW(kTag,"[SENSOR] boot resolution=%d rc=%d",s.resolution,rc);
     }
+    const int actual_width=rc!=GC0308_Control::kUnsafeFormat && control.GetFormat(fmt)==0 ? fmt.width : 0;
     std::lock_guard<std::mutex> lock(state_mutex);
     sample.boot_rc=rc; sample.boot_resolution=s.resolution;
+    sample.resolution_default=default_width;
+    sample.resolution_width=actual_width;
+    sample.resolution_rc=rc;
     return rc != GC0308_Control::kUnsafeFormat;
 }
 void Poll() {
@@ -287,7 +351,8 @@ void Poll() {
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         if (!config.ltr_enabled && !config.camera_monitor && !config.camera_override &&
-            !config.log_enabled && sample.revision==handled_revision.load()) return;
+            config.auto_exposure && !config.log_enabled && sample.revision==handled_revision.load() &&
+            (!sample.resolution_rc || sample.revision==failed_resolution_revision.load())) return;
     }
     const auto now=Now();
     if (now<next_ms.load()) return;

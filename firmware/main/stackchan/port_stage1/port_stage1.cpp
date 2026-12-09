@@ -1449,14 +1449,19 @@ bool IsPersonSearchStopping() { return tracking_controller.Stopping(); }
 
 
 uint32_t PerceptionGeneration() { return tracking_controller.Generation(); }
+void InvalidatePerception() { tracking_controller.Invalidate(); tracking_controller.NoteEyeContact(false, 0); }
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking) {
     const auto generation = PerceptionGeneration();
     return RequestPerceptionLook(yaw_delta, pitch_delta, face_tracking, GetHAL().millis(), generation);
 }
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
                            uint32_t captured, uint32_t generation) {
+    return RequestPerceptionLook(yaw_delta, pitch_delta, face_tracking, captured, generation, kPerceptionMaxAgeMs);
+}
+bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
+                           uint32_t captured, uint32_t generation, uint32_t max_age_ms) {
     if (low_battery::Active() || !enabled.load()) return false;
-    return tracking_controller.Publish(yaw_delta, pitch_delta, face_tracking, captured, generation);
+    return tracking_controller.Publish(yaw_delta, pitch_delta, face_tracking, captured, generation, max_age_ms);
 }
 
 // The board latches three fresh low-battery samples. All scene work stays

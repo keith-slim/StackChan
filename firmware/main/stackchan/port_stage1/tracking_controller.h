@@ -208,10 +208,11 @@ public:
         ESP_LOGI("STAGE1", "[SWEEP_STOP_REQUEST] tick=%lu", static_cast<unsigned long>(search_cancel_tick.load()));
         search_active.store(false);
     }
-    bool Publish(int yaw_delta, int pitch_delta, bool face_tracking, uint32_t captured, uint32_t generation) {
+    bool Publish(int yaw_delta, int pitch_delta, bool face_tracking, uint32_t captured, uint32_t generation,
+                 uint32_t max_age_ms = kPerceptionMaxAgeMs) {
         if (speech_tracking_paused.load() || search_active.load() || search_cancel.load()) return false;
         return perception_looks.Publish({std::clamp(yaw_delta, -900, 900),
-            std::clamp(pitch_delta, -450, 450), face_tracking, captured, generation}, GetHAL().millis());
+            std::clamp(pitch_delta, -450, 450), face_tracking, captured, generation, max_age_ms}, GetHAL().millis());
     }
     void ServiceFaceEvent(StackChan& sc, uint32_t now) {
         if (!face_event_) return;
@@ -712,7 +713,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
             const int pitch_delta = look.pitch;
             const bool face = look.face;
             const auto correct = [&](motion::Servo& servo, OwnedTracking& owned, int delta, const char* axis) {
-                if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured)) return;
+                if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured, look.max_age_ms)) return;
                 if (delta == 0) {
                     owned.Stop(servo);
                     return;
@@ -722,9 +723,9 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                     ESP_LOGW("STAGE1", "[TRACK_CORRECTION] axis=%s skipped: no measured position", axis);
                     return;
                 }
-                if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured)) return;
+                if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured, look.max_age_ms)) return;
                 if (!AcquireFaceAxis(sc, now, &servo == &yaw ? kYaw : kPitch)) return;
-                if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured)) return;
+                if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured, look.max_age_ms)) return;
                 const auto limits = servo.getAngleLimit();
                 const int target = std::clamp(actual + delta, limits.x, limits.y);
                 if (&servo == &yaw && target != actual)

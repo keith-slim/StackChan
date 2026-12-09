@@ -26,5 +26,11 @@ int main() {
     check(m.Publish({1,2,true,100,g},100));
     check(m.Take(99,true,r)==PerceptionMailbox::Result::Waiting);
     check(m.Take(101,true,r)==PerceptionMailbox::Result::Ready);
+    check(m.Publish({1,2,true,100,g,kPerceptionVgaMaxAgeMs},1000));
+    check(m.Take(1300,true,r)==PerceptionMailbox::Result::Ready && r.max_age_ms==1200);
+    check(!m.Publish({1,2,true,100,g,kPerceptionVgaMaxAgeMs},1301));
+    check(!m.Publish({1,2,true,100,g,5000},851));
+    check(m.Publish({1,2,true,100,g,kPerceptionVgaMaxAgeMs},101));
+    check(m.Take(1301,true,r)==PerceptionMailbox::Result::Expired);
     std::puts("perception_mailbox_test: passed");
 }

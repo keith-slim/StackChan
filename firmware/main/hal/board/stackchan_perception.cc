@@ -456,7 +456,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                               monitor_device.c_str(), monitor_session, context.frame, monitor_frame,
                               monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
                 stackchan::perception_diag::SendTiming send_diag;
-                const auto sent = stream.CaptureAndSend(*camera_, context, monitor_header, send_diag);
+                const auto sent = stream.CaptureAndSend(*camera_, context, monitor_header, send_diag, stop_requested_);
                 ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx discard=%u api_us=%lu api_max_us=%lu calls=%u wait_us=%lu pressure=%u stop=%s",
                          context.frame, static_cast<int>(context.state),
                          sent == PerceptionStream::SendResult::Sent ? "ok" :
@@ -487,6 +487,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         const bool request_gaze = context.request_gaze;
         const uint32_t generation = context.generation;
         const uint32_t captured = static_cast<uint32_t>(frame_started_us / 1000);
+        const uint32_t max_age_ms = stackchan::perception_transport::AgeMs(context.width,context.height);
         float center_x = 0.5f, center_y = 0.5f, score = 0.0f, face_height = 0.0f;
         float body_target_x = 0.5f, body_target_y = 0.5f, body_score = 0.0f;
         bool valid_frame = false;
@@ -494,7 +495,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         const bool face_detected = ParseVision(result.json, request_gaze, center_x, center_y, score, face_height,
                                               body_target_x, body_target_y, body_score, valid_frame, gaze);
         const bool current_frame = generation == stackchan::stage1::PerceptionGeneration() &&
-            stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
+            stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured, max_age_ms);
         stackchan::stage1::sensors::NoteVision(context.frame, frame_started_us / 1000,
             valid_frame && current_frame, valid_frame && current_frame && face_detected && score >= kMinimumFaceScore,
             valid_frame && current_frame && body_score >= kMinimumBodyScore);
@@ -546,7 +547,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             continue;
         }
         const bool generation_matches = generation == stackchan::stage1::PerceptionGeneration();
-        const bool age_valid = stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
+        const bool age_valid = stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured, max_age_ms);
         if (!generation_matches || !age_valid || !valid_frame) {
             log_frame(!valid_frame ? "invalid" : !generation_matches ? "generation" : "stale");
             stackchan::stage1::NoteEyeContact(false, 0);
@@ -610,7 +611,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 const auto eligible = [&] {
                     return perception_mode(app.GetDeviceState()) == ConversationPerceptionMode::Track &&
                         generation == stackchan::stage1::PerceptionGeneration() &&
-                        stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured);
+                        stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured, max_age_ms);
                 };
                 doa.ResolveFallback();
                 while (!doa.Ready() && !stop_requested_.load(std::memory_order_acquire) && eligible())
@@ -688,7 +689,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                      yaw_delta, pitch_delta, face_height, face_pitch.ResumeBand());
             monitor_phase = "face";
             monitor_band = face_pitch.ResumeBand();
-            if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, true, captured, generation)) {
+            if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, true, captured, generation, max_age_ms)) {
                 monitor_yaw = yaw_delta;
                 monitor_pitch = pitch_delta;
             }
@@ -720,7 +721,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 ESP_LOGI(kTag, "Track body head_hint=(%.3f,%.3f) score=%.3f correction=(%d,%d)",
                          body_target_x, body_target_y, body_score, yaw_delta, pitch_delta);
                 monitor_phase = "body";
-                if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, false, captured, generation)) {
+                if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, false, captured, generation, max_age_ms)) {
                     monitor_yaw = yaw_delta;
                     monitor_pitch = pitch_delta;
                 }
@@ -738,7 +739,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 person_missing_logged = true;
             }
             if (valid_frame && person_acquired) {
-                stackchan::stage1::RequestPerceptionLook(0, 0, false, captured, generation);
+                stackchan::stage1::RequestPerceptionLook(0, 0, false, captured, generation, max_age_ms);
                 if (++person_missing_frames >= 4 && !stop_requested_.load(std::memory_order_acquire) &&
                     stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive())) {
                     person_acquired = false; // one bounded sweep per loss, not endless retries

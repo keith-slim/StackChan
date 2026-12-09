@@ -62,9 +62,12 @@ bool IsPersonSearchStopping();
 bool IsSpeechTrackingPaused(); // Lock-free for perception worker.
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking = false);  // 0.1-degree units.
 uint32_t PerceptionGeneration();
+void InvalidatePerception();
 void NoteEyeContact(bool contact, uint32_t captured);
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
                            uint32_t captured, uint32_t generation);
+bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
+                           uint32_t captured, uint32_t generation, uint32_t max_age_ms);
 void Update(StackChan& stackchan);
 } // namespace stage1
 } // namespace stackchan

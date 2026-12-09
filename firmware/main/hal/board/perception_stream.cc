@@ -10,6 +10,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <stackchan/port_stage1/perception_mailbox.h>
+#include <stackchan/port_stage1/port_stage1.h>
 #include <stackchan/services/settings/settings_manager.h>
 #include <algorithm>
 #include <cerrno>
@@ -25,7 +26,7 @@ namespace {
 constexpr char kTag[] = "PerceptionStream";
 constexpr int64_t kReconnectUs = 1000000;
 constexpr size_t kResponseLimit = stackchan::rtp_raw::kMaxPacket;
-constexpr int64_t kSendBudgetUs = 150000;
+namespace transport = stackchan::perception_transport;
 bool LocalPressure(int error) {
     return error == EAGAIN || error == EWOULDBLOCK || error == ENOMEM || error == ENOBUFS || error == EINTR;
 }
@@ -47,6 +48,7 @@ void PerceptionStream::Close()
     last_monitor_.clear();
     last_capture_us_ = -1;
     previous_capture_ = {};
+    large_gate_ = {};
 }
 
 void PerceptionStream::Fail()
@@ -106,11 +108,12 @@ void PerceptionStream::ReportPace(bool final)
 }
 
 bool PerceptionStream::Due(int64_t now) const {
+    if (large_gate_.until_us && large_gate_.Blocks(now, stackchan::stage1::PerceptionGeneration())) return false;
     return stackchan::perception_rate::Due(now, last_capture_us_,
         stackchan::stage1::SettingsManager::PerceptionFps());
 }
 
-PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag)
+PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested)
 {
     context.started_us=esp_timer_get_time();
     last_capture_us_=context.started_us;
@@ -123,10 +126,12 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
         previous_capture_.observe_only == context.observe_only &&
         previous_capture_.was_searching == context.was_searching &&
         previous_capture_.request_gaze == context.request_gaze;
-    const auto previous_us = same_policy ? previous_capture_.camera.capture_started_us : -1;
+    // A large RAW frame needs the full freshness budget; do not reuse an
+    // older queued image after transmitting one.
+    const auto previous_us = same_policy && !transport::Large(previous_capture_.width, previous_capture_.height)
+        ? previous_capture_.camera.capture_started_us : -1;
     previous_capture_ = {};
     if(!camera.CaptureRaw(raw,&context.camera,previous_us)) { diag.stop="capture"; return SendResult::CaptureFailed; }
-    previous_capture_ = context;
     // Keep the original request start for a fresh capture. If the buffer
     // was reused, include its conservative age in the 750ms result limit.
     if (context.camera.image_started_us >= 0 &&
@@ -134,9 +139,12 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
         context.started_us = context.camera.image_started_us;
     }
     context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
+    previous_capture_=context;
+    const bool large=transport::Large(raw.width,raw.height);
+    const uint32_t max_age_ms=transport::AgeMs(raw.width,raw.height);
     if(!Connected()) return SendResult::Disconnected;
     if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
-                                              static_cast<uint32_t>(context.started_us/1000))) {
+                                              static_cast<uint32_t>(context.started_us/1000), max_age_ms)) {
         context.camera.result="stale_capture"; diag.stop="stale_capture"; return SendResult::CaptureFailed;
     }
     if(!stackchan::rtp_raw::Supported(raw.width,raw.height,raw.format,raw.size)) {
@@ -152,8 +160,9 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     const auto started=esp_timer_get_time();
     // Match IsPerceptionFresh's inclusive millisecond age limit exactly.
     const int64_t image_deadline_us=(context.started_us/1000+
-        stackchan::stage1::kPerceptionMaxAgeMs+1)*1000;
-    const int64_t retry_deadline_us=std::min(started+kSendBudgetUs,image_deadline_us);
+        max_age_ms+1)*1000;
+    const int64_t send_budget_us=transport::BudgetUs(raw.width,raw.height);
+    const int64_t retry_deadline_us=transport::SendDeadline(started,image_deadline_us,raw.width,raw.height);
     const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(last_capture_us_*9/100);
     unsigned packets=0, pressure=0;
     int error=0;
@@ -183,9 +192,14 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
             // datagram is never retransmitted. Abandon this frame on overload.
             while(true) {
                 const auto before=esp_timer_get_time();
-                if(before-started>=kSendBudgetUs) { diag.stop="send_budget"; break; }
+                if(before-started>=send_budget_us) { diag.stop="send_budget"; break; }
+                if(large && before>=retry_deadline_us) { diag.stop="reply_reserve"; break; }
+                if(large && (stop_requested.load(std::memory_order_acquire) ||
+                    (packets%4==0 && context.generation!=stackchan::stage1::PerceptionGeneration()))) {
+                    diag.stop="policy_change"; error=ECANCELED; break;
+                }
                 if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(before/1000),
-                                                       static_cast<uint32_t>(context.started_us/1000))) {
+                                                       static_cast<uint32_t>(context.started_us/1000), max_age_ms)) {
                     diag.stop="image_age"; break;
                 }
                 const auto n=send(fd_,packet,size,MSG_DONTWAIT);
@@ -220,6 +234,8 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     pace_.retry_us+=diag.wait_us;
     ReportPace(false);
     if(!sent) {
+        if (large) large_gate_.Dropped(context.generation, esp_timer_get_time() +
+            stackchan::perception_rate::IntervalUs(stackchan::stage1::SettingsManager::PerceptionFps()));
         constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
         constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
         ESP_LOGW(kTag,"[TRACK_RTP] drop frame=%lu packets=%u pressure=%u errno=%d send_ms=%lu stop=%s internal=%u largest=%u dma=%u dma_largest=%u",
@@ -234,6 +250,9 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     }
     diag.stop="ok";
     contexts_[context.frame%contexts_.size()]=context;
+    // Poll replies in the existing worker before taking another large image.
+    // A missing reply cannot block past the original freshness deadline.
+    if (large) large_gate_.Sent(context.frame,context.generation,image_deadline_us);
     return SendResult::Sent;
 }
 
@@ -264,6 +283,7 @@ bool PerceptionStream::Take(Result& result)
         newest=id;
     }
     if(!newest) return false;
+    large_gate_.Received(newest);
     for(auto& context:contexts_) if(context.frame<=newest) context.frame=0;
     return true;
 }

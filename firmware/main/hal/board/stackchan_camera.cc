@@ -5,6 +5,8 @@
 #include <hal/drivers/GC0308/GC0308_Control.h>
 #include <cerrno>
 #include <stackchan/events/core/controller_events.h>
+#include <stackchan/port_stage1/port_stage1.h>
+#include <stackchan/config/low_battery.h>
 #include <esp_timer.h>
 #include <cstring>
 
@@ -163,4 +165,42 @@ int StackChanCamera::WithSensorControl(const std::function<int(GC0308_Control&)>
     GC0308_Control control(VideoFd(),capture_mutex_);
     const int rc=control.VerifySensor();
     return rc ? rc : operation(control);
+}
+
+int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
+    if (width != 320 && width != 640) return -EINVAL;
+    if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
+    const int height = width == 640 ? 480 : 240;
+    GC0308_Control::Format current{};
+    int rc = control.GetFormat(current);
+    if (rc) return rc;
+    if (current.width == width && current.height == height) return 0;
+    bool supported = false;
+    for (uint32_t i = 0; i < 32; ++i) {
+        GC0308_Control::Format candidate{};
+        if (control.EnumerateFormat(i, candidate)) break;
+        if (candidate.width == width && candidate.height == height &&
+            candidate.format == current.format && candidate.port == current.port &&
+            candidate.xclk == current.xclk) { supported = true; break; }
+    }
+    if (!supported) return -ENOTSUP;
+
+    // A sensor mode table rewrites these settings. Preserve the actual
+    // controls, including AEC and the board's mirror/flip configuration.
+    GC0308_Control::Settings saved{};
+    uint8_t orientation = 0;
+    if ((rc = control.ReadSettings(saved)) || (rc = control.ReadRegister(0x14, orientation))) return rc;
+    if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
+    stackchan::stage1::InvalidatePerception();
+    return ReconfigureCapture(width, height,
+        [&] {
+            return control.SelectResolutionBeforeBuffers(width == 640 ?
+                GC0308_Control::Resolution::VGA : GC0308_Control::Resolution::QVGA);
+        },
+        [&] {
+            const int result = control.RestoreSettings(saved);
+            if (result) return result;
+            if (!SetHMirror((orientation & 1) != 0) || !SetVFlip((orientation & 2) != 0)) return -EIO;
+            return 0;
+        });
 }

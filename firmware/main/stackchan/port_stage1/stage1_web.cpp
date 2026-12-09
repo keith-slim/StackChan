@@ -13,6 +13,7 @@
 #include "setup_web.h"
 #include <stackchan/services/settings/settings_manager.h>
 #include <stackchan/config/perception_rate.h>
+#include <hal/board/perception_transport_policy.h>
 #include <application.h>
 #include <stackchan/addons/neon_light/rgb_test.h>
 #include "stackchan/wifi/wifi_web.h"
@@ -300,15 +301,15 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <label>近接判定しきい値（raw）<input id="sensor_proximity_threshold" type="number" min="0" max="2047" step="1" required></label>
 <small>luxは未校正の推定値。近接しきい値は監視上の判定にのみ使用し、動作は変更しません。</small></section>
 <section class="card"><h2>GC0308（カメラ）</h2><label class="check"><input id="sensor_camera_monitor" type="checkbox">GC0308監視</label>
-<label>解像度（再起動時反映）<select id="sensor_resolution"><option value="0">ドライバー標準</option><option value="320">QVGA 320×240</option><option value="640">VGA 640×480</option></select></label>
-<label class="check"><input id="sensor_camera_override" type="checkbox">手動設定を有効化（OFFで起動時の値へ復元）</label>
-<label>目標輝度（raw）<input id="sensor_target_y" type="number" min="0" max="255" step="1" required></label>
+<label>解像度（待機中に反映）<select id="sensor_resolution"><option value="0">ドライバー標準</option><option value="320">QVGA 320×240</option><option value="640">VGA 640×480</option></select></label>
 <label class="check"><input id="sensor_auto_exposure" type="checkbox">自動露出（AEC）</label>
 <label>手動露出（lines、AEC OFF時のみ）<input id="sensor_exposure_lines" type="number" min="1" max="4095" step="1" required></label>
+<label class="check"><input id="sensor_camera_override" type="checkbox">輝度・ゲインの個別設定（OFFで標準値に復元）</label>
+<label>目標輝度（raw）<input id="sensor_target_y" type="number" min="0" max="255" step="1" required></label>
 <label>グローバルゲイン（raw、16=1倍）<input id="sensor_global_gain" type="number" min="1" max="63" step="1" required></label>
 <label>プリゲイン上限（raw）<input id="sensor_pre_limit" type="number" min="0" max="255" step="1" required></label>
 <label>ポストゲイン上限（raw）<input id="sensor_post_limit" type="number" min="0" max="255" step="1" required></label>
-<small>解像度の変更は保存後に手動で再起動してください。対応形式がビルドに含まれている必要があります。長い手動露出は実際のFPS低下やブレの原因になります。手動設定は待機中に適用し、照度による自動補正は行いません。</small>
+<small>解像度とカメラ設定は保存後、待機中に反映します（本体再起動不要）。会話中やカメラ使用中は保留します。対応形式がビルドに必要です。AECは輝度・ゲインの個別設定とは独立しています。長い手動露出はFPS低下やブレの原因になります。照度による自動補正は行いません。</small>
 <div class="buttons"><button type="button" id="sensorUseCurrent">現在のカメラ値を入力欄へコピー</button></div></section>
 <section class="card"><h2>ログ採取</h2><label class="check"><input id="sensor_log_enabled" type="checkbox">サーボログへ記録</label>
 <label>記録間隔（秒）<input id="sensor_log_seconds" type="number" min="10" max="3600" step="1" required></label>
@@ -1679,8 +1680,10 @@ const sensorStatus=document.getElementById('sensorStatus'),sensorSave=document.g
 let sensorLoaded=false,sensorBusy=false,sensorLatest=null;
 function sensorSyncInputs(){
  const override=sensorEl('camera_override').checked;
- for(const key of ['target_y','auto_exposure','exposure_lines','global_gain','pre_limit','post_limit'])
-  sensorEl(key).disabled=!override||(key==='exposure_lines'&&sensorEl('auto_exposure').checked);
+ for(const key of ['target_y','global_gain','pre_limit','post_limit'])
+  sensorEl(key).disabled=!override;
+ sensorEl('auto_exposure').disabled=false;
+ sensorEl('exposure_lines').disabled=sensorEl('auto_exposure').checked;
 }
 sensorEl('camera_override').addEventListener('change',sensorSyncInputs);
 sensorEl('auto_exposure').addEventListener('change',sensorSyncInputs);
@@ -1694,12 +1697,17 @@ function renderSensors(d,loadSettings){
  const flag=x=>x===1?'ON':x===0?'OFF':'—';
  const result=x=>x===0?'OK':x===-11?'待ち':x===-16?'使用中':x===-61?'停止':x===-1?'未取得':'エラー '+x;
  const applied=v.revision===v.applied_revision&&v.apply_rc===0?'適用済み':v.apply_rc===0?'反映待ち':result(v.apply_rc);
- const reboot=c.resolution!==v.boot_resolution?'／再起動待ち':v.boot_rc?'／起動時設定失敗 '+v.boot_rc:'';
+ const wanted=c.resolution||v.resolution_default;
+ const actual=v.resolution_width;
+ const resolutionStatus=v.resolution_rc===0?(actual===wanted&&actual>0?'適用済み':'反映待ち'):
+  v.resolution_rc===-11||v.resolution_rc===-16?'待機・カメラ空き待ち':'変更失敗 ('+v.resolution_rc+')';
+ const resolutionText=actual===640?'640×480':actual===320?'320×240':'—';
  document.getElementById('sensorLive').textContent=[
   '測定: '+(v.sampled_ms>0?((v.age_ms/1000).toFixed(1)+'秒前'):'未取得'),
   'LTR553: '+result(v.ltr_rc)+'　CH0 / CH1: '+value(v.ch0)+' / '+value(v.ch1),
   '照度: '+(v.lux>=0?v.lux.toFixed(2)+' lx':'—')+'　測定ゲイン: '+value(v.als_gain,'倍')+' / '+value(v.als_ms,'ms')+'　近接: '+value(v.proximity)+'　飽和: '+flag(v.saturated)+'　近接判定: '+flag(v.near),
-  'GC0308: '+result(v.camera_rc)+'　'+(v.width>0?v.width+'×'+v.height+' / '+v.fps+' fps':'—')+reboot,
+  'GC0308: '+result(v.camera_rc)+'　'+resolutionText+(v.width===actual&&v.fps>0?' / '+v.fps+' fps':''),
+  '解像度反映: '+resolutionStatus+'　送信上限: '+value(v.send_budget_ms,'ms')+'　鮮度: '+value(v.freshness_ms,'ms'),
   '対応: QVGA '+flag(v.qvga_supported)+' / VGA '+flag(v.vga_supported),
   '平均 / 目標輝度: '+value(v.luma)+' / '+value(v.target)+'　AEC: '+flag(v.aec),
   '露出: '+value(v.exposure,' lines')+'　グローバルゲイン: '+value(v.gain),
@@ -1734,7 +1742,7 @@ document.getElementById('sensorSettings').addEventListener('submit',async e=>{
  try{
   const r=await fetch('/api/stage1/sensors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(!r.ok)throw Error('HTTP '+r.status+' '+await r.text());
-  const d=await r.json();renderSensors(d,true);sensorStatus.textContent='NVSへ保存しました。カメラ制御は待機中、解像度は再起動時に適用します。';
+  const d=await r.json();renderSensors(d,true);sensorStatus.textContent='NVSへ保存しました。待機中に解像度・カメラ設定を適用します（再起動不要）。';
  }catch(e){sensorStatus.textContent='保存失敗: '+e.message;}
  finally{sensorBusy=false;sensorSave.disabled=false;}
 });
@@ -1973,6 +1981,11 @@ esp_err_t ReadSensors(httpd_req_t* req) {
         {"applied_revision",static_cast<double>(v.applied_revision)},
         {"revision",static_cast<double>(v.revision)},
         {"boot_resolution",static_cast<double>(v.boot_resolution)},
+        {"resolution_width",static_cast<double>(v.resolution_width)},
+        {"resolution_default",static_cast<double>(v.resolution_default)},
+        {"resolution_rc",static_cast<double>(v.resolution_rc)},
+        {"send_budget_ms",static_cast<double>(v.resolution_width>0 ? perception_transport::BudgetUs(v.resolution_width,v.resolution_width==640?480:240)/1000 : -1)},
+        {"freshness_ms",v.resolution_width>0 ? static_cast<double>(perception_transport::AgeMs(v.resolution_width,v.resolution_width==640?480:240)) : -1.0},
         {"age_ms",static_cast<double>(v.sampled_ms?now-v.sampled_ms:0)},
         {"vision_age_ms",static_cast<double>(v.vision_ms?now-v.vision_ms:0)}
     };

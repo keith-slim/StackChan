@@ -3,6 +3,8 @@
 #include "perception_diagnostics.h"
 #include "perception_retry_wait.h"
 #include "rtp_pacer.h"
+#include "perception_transport_policy.h"
+#include <atomic>
 #include <device_state.h>
 #include <stackchan/config/perception_rate.h>
 #include <array>
@@ -34,7 +36,7 @@ public:
     void Close();
     uint32_t Session() const { return session_; }
     bool Due(int64_t now) const;
-    SendResult CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag);
+    SendResult CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested);
     bool Take(Result& result);
     bool ReportDecision(const char* monitor);
 private:
@@ -48,6 +50,7 @@ private:
     bool SendControl(const char* prefix, const char* monitor);
     int64_t last_capture_us_ = -1, next_connect_us_ = 0;
     Context previous_capture_{};
+    stackchan::perception_transport::ReplyGate large_gate_{};
     stackchan::perception::RetryWait retry_wait_;
     stackchan::perception::RtpPacer pacer_;
     struct PaceWindow {

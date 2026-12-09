@@ -5,7 +5,7 @@ namespace stackchan::stage1::sensors {
 struct Settings {
     int32_t ltr_enabled = 0, camera_monitor = 0, log_enabled = 0, log_seconds = 60;
     int32_t als_gain = 1, als_ms = 100, proximity_threshold = 500;
-    int32_t resolution = 0; // 0=driver default, 320=QVGA, 640=VGA; boot only
+    int32_t resolution = 0; // 0=driver default, 320=QVGA, 640=VGA
     int32_t camera_override = 0, target_y = 72, auto_exposure = 1;
     int32_t exposure_lines = 300, global_gain = 20, pre_limit = 64, post_limit = 160;
 };
@@ -21,6 +21,7 @@ struct Snapshot {
     int pre_gain = -1, post_gain = -1, pre_limit = -1, post_limit = -1;
     int face = -1, body = -1, vision_valid = -1;
     int applied_revision = 0, revision = 0, boot_resolution = 0;
+    int resolution_width = 0, resolution_default = 0, resolution_rc = 0;
 };
 bool Valid(const Settings& settings);
 Settings GetSettings();

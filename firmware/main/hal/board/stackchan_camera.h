@@ -19,6 +19,8 @@ public:
     bool Capture() override;
     bool StreamCaptures();
     int WithSensorControl(const std::function<int(GC0308_Control&)>& operation);
+    // Only inside WithSensorControl, with storage/frame locks and camera lease.
+    int SetResolutionLocked(GC0308_Control& control, int width);
     // Silent capture for the local perception worker. JPEG output is allocated
     // in PSRAM and must be released with heap_caps_free().
     struct CaptureTiming {
