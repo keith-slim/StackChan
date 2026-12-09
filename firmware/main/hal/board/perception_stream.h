@@ -80,8 +80,8 @@ private:
     stackchan::perception::RtpPacer pacer_;
     stackchan::perception::MjpegEncoder mjpeg_encoder_;
     stackchan::perception_diag::FrameStats stats_;
-    // One aligned PSRAM input across frames. No DMA buffer or camera lock
-    // is retained during encoding.
+    // Current aligned PSRAM input, plus an optional single producer slot.
+    // Encoding never owns a DMA buffer or a camera/SD lock.
     StackChanCamera::RawFrame mjpeg_raw_;
     struct PaceWindow {
         int64_t started_us = -1;

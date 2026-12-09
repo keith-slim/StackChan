@@ -24,29 +24,47 @@ public:
     Prefetch& operator=(const Prefetch&)=delete;
     bool Busy() const { return state_.load(std::memory_order_acquire)!=Idle; }
     bool Ready() const { return state_.load(std::memory_order_acquire)==Done; }
-    bool Schedule(StackChanCamera& camera,uint32_t generation,int64_t queued,
-                  int64_t due,const std::atomic<bool>& stop) {
+    bool Schedule(StackChanCamera& camera,const StackChanCamera::RawFrame& current,
+                  uint32_t generation,int64_t queued,int64_t due,const std::atomic<bool>& stop) {
         if(Busy() || disabled_) return false;
+        constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+        constexpr uint32_t external=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
         if(!task_) {
-            constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
-            constexpr uint32_t external=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
             // Optional PSRAM slot + stack; do not start another task when
             // the internal heap is already under network/audio pressure.
             if(heap_caps_get_free_size(internal)<12*1024 ||
                heap_caps_get_largest_free_block(internal)<4096 ||
-               heap_caps_get_largest_free_block(external)<192*1024) {
+               heap_caps_get_free_size(external)<current.size+64*1024 ||
+               heap_caps_get_largest_free_block(external)<current.size+16) {
                 disabled_=true;
                 ESP_LOGI("PerceptionStream","[TRACK_PREFETCH] disabled=memory");
                 return false;
             }
+            // Allocate the spare before launching the producer. JPEG's
+            // output/codec are already open; a failed allocation is benign.
+            raw_.data.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(16,current.size,external)));
+            if(!raw_.data) {
+                disabled_=true;
+                ESP_LOGW("PerceptionStream","[TRACK_PREFETCH] disabled=buffer");
+                return false;
+            }
+            raw_.size=current.size; raw_.width=current.width;
+            raw_.height=current.height; raw_.format=current.format;
             closing_.store(false,std::memory_order_release);
             exited_.store(false,std::memory_order_release);
             if(xTaskCreateWithCaps(Entry,"track_capture",6144,this,2,&task_,external)!=pdPASS) {
-                task_=nullptr; disabled_=true;
+                task_=nullptr; raw_={}; disabled_=true;
                 ESP_LOGW("PerceptionStream","[TRACK_PREFETCH] disabled=task");
                 return false;
             }
             ESP_LOGI("PerceptionStream","[TRACK_PREFETCH] enabled=1");
+        }
+        // After a failed capture the slot may have been released. The
+        // serial path can still use its independent buffer; stop prefetching.
+        if(!raw_.data || raw_.size!=current.size || raw_.width!=current.width ||
+           raw_.height!=current.height) {
+            disabled_=true;
+            return false;
         }
         camera_=&camera; generation_=generation; queued_=queued; due_=due; stop_=&stop;
         state_.store(Requested,std::memory_order_release);
@@ -110,7 +128,7 @@ private:
             timing_={}; started_=esp_timer_get_time(); ok_=false;
             if(Eligible()) {
                 const auto previous=RecentQueue(started_,queued_)?queued_:-1;
-                ok_=camera_->CaptureRaw(raw_,&timing_,previous);
+                ok_=camera_->CaptureRaw(raw_,&timing_,previous,true);
                 if(!Eligible()) { ok_=false; timing_.result="policy_change"; }
             } else timing_.result="policy_change";
             state_.store(Done,std::memory_order_release);

@@ -47,7 +47,8 @@ public:
     };
     // A previously returned raw frame may be passed back for exact-size
     // aligned storage reuse. Failure leaves raw empty.
-    bool CaptureRaw(RawFrame& raw, CaptureTiming* timing = nullptr, int64_t previous_capture_us = -1);
+    bool CaptureRaw(RawFrame& raw, CaptureTiming* timing = nullptr, int64_t previous_capture_us = -1,
+                    bool try_only = false);
 
     auto TryLockFrame()
     {
@@ -78,5 +79,6 @@ private:
     bool CaptureModeChecked(bool preview, int discard, CaptureTiming* timing = nullptr,
                              int64_t previous_capture_us = -1, bool reuse_aligned_frame = false);
     bool CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
-                              RawFrame* reuse_frame = nullptr, int64_t previous_capture_us = -1);
+                              RawFrame* reuse_frame = nullptr, int64_t previous_capture_us = -1,
+                              bool try_only = false);
 };

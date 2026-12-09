@@ -154,7 +154,7 @@ void PerceptionStream::WaitForWork()
         ? transport::kMaxActiveWaitUs
         : transport::WaitUs(now,next_capture,Pending(),waiting,large_gate_.until_us);
     // Bound consecutive immediate returns, including a continuously readable
-    // socket, to leave time for lower-priority tasks. No new worker.
+    // socket, to leave time for lower-priority tasks.
     const auto idle_tick = [&] {
         immediate_turns_ = 0;
         vTaskDelay(1);
@@ -239,12 +239,12 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
             prefetch_policy_={};
             if(compatible) {
                 context.started_us=last_capture_us_=started;
-                if(!captured) {
+                if(!captured && std::strcmp(context.camera.result,"prefetch_busy")!=0) {
                     previous_capture_={};
                     diag.stop=context.camera.result;
                     return SendResult::CaptureFailed;
                 }
-                context.camera.prefetched=true;
+                context.camera.prefetched=captured;
             } else {
                 // The producer may have advanced the DVP queue; its old
                 // policy cannot authorize reuse for a different generation.
@@ -283,8 +283,8 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         }
         // One bounded QVGA look-ahead slot; VGA retains its reply gate and
         // original serial capture path. Never hold the DVP buffer in JPEG.
-        if(raw.width==320 && raw.height==240 &&
-            prefetch_.Schedule(camera,context.generation,context.camera.requeued_us,
+        if(raw.width==320 && raw.height==240 && mjpeg_encoder_.Ready() &&
+            prefetch_.Schedule(camera,raw,context.generation,context.camera.requeued_us,
                 last_capture_us_+stackchan::perception_rate::IntervalUs(
                     stackchan::stage1::SettingsManager::PerceptionFps()),stop_requested))
             prefetch_policy_=context;

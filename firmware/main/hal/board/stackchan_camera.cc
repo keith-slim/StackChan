@@ -102,7 +102,7 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
 }
 
 bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
-                                           RawFrame* reuse_frame, int64_t previous_capture_us)
+                                           RawFrame* reuse_frame, int64_t previous_capture_us, bool try_only)
 {
     if (timing) *timing = {};
     auto stage_started = esp_timer_get_time();
@@ -114,15 +114,29 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
         return ms;
     };
     std::unique_lock<std::mutex> exclusive;
-    if (storage_mutex_) exclusive = std::unique_lock<std::mutex>(*storage_mutex_);
+    if (storage_mutex_) {
+        exclusive = std::unique_lock<std::mutex>(*storage_mutex_, std::defer_lock);
+        if (try_only) {
+            if (!exclusive.try_lock()) {
+                if (timing) timing->result = "prefetch_busy";
+                return false;
+            }
+        } else exclusive.lock();
+    }
     if (timing) timing->sd_ms = lap();
-    std::lock_guard<std::recursive_mutex> frame_lock(capture_mutex_);
+    std::unique_lock<std::recursive_mutex> frame_lock(capture_mutex_, std::defer_lock);
+    if (try_only) {
+        if (!frame_lock.try_lock()) {
+            if (timing) timing->result = "prefetch_busy";
+            return false;
+        }
+    } else frame_lock.lock();
     if (timing) timing->lock_ms = lap();
     stackchan::events::ResourceLease lease;
     const bool acquired = AcquireCamera(lease);
     if (timing) timing->lease_ms = lap();
     if (!acquired) {
-        if (timing) timing->result = "camera_lease";
+        if (timing) timing->result = try_only ? "prefetch_busy" : "camera_lease";
         return false;
     }
     // Lend the streaming owner's spare allocation only while holding all
@@ -184,7 +198,7 @@ bool StackChanCamera::CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t qua
     return encoded;
 }
 
-bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t previous_capture_us)
+bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t previous_capture_us, bool try_only)
 {
     const bool ok = CaptureForPerception([&] {
         if (!frame_.data || !frame_.len || frame_.len > 1024 * 1024) return false;
@@ -197,8 +211,8 @@ bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t p
         raw.data.reset(frame_.data);
         frame_.data = nullptr;
         return true;
-    }, "raw_transfer", timing, &raw, previous_capture_us);
-    if (!ok) raw = RawFrame{};
+    }, "raw_transfer", timing, &raw, previous_capture_us, try_only);
+    if (!ok && !(try_only && timing && std::strcmp(timing->result,"prefetch_busy")==0)) raw = RawFrame{};
     return ok;
 }
 

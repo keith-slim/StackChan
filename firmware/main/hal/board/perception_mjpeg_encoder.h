@@ -24,6 +24,8 @@ public:
     MjpegEncoder(const MjpegEncoder&)=delete;
     MjpegEncoder& operator=(const MjpegEncoder&)=delete;
 
+    bool Ready() const { return encoder_!=nullptr; }
+
     void Reset() {
         CloseEncoder();
         output_.reset(); aligned_.reset();
