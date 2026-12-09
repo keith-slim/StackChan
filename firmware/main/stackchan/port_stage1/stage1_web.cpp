@@ -294,13 +294,16 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <section class="card"><h2>LTR553・GC0308 モニター</h2>
 <p id="sensorLive" class="status" style="white-space:pre-wrap">読み込み中…</p>
 <small>監視は約5秒間隔。カメラ使用中は採取を見送ります。未取得・無効値は「—」。人物検知は直近結果であり同一画像の計測値ではありません。</small>
-</section><form id="sensorSettings">
-<section class="card"><h2>LTR553（照度・近接）</h2><label class="check"><input id="sensor_ltr_enabled" type="checkbox">LTR553測定</label>
+</section>
+<form id="sensorSettings_ltr" class="card"><h2>LTR553（照度・近接）</h2><label class="check"><input id="sensor_ltr_enabled" type="checkbox">LTR553測定</label>
 <label>照度ゲイン<select id="sensor_als_gain"><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option><option value="48">48</option><option value="96">96</option></select></label>
 <label>積分時間（ms）<select id="sensor_als_ms"><option value="50">50</option><option value="100">100</option><option value="150">150</option><option value="200">200</option><option value="250">250</option><option value="300">300</option><option value="350">350</option><option value="400">400</option></select></label>
 <label>近接判定しきい値（raw）<input id="sensor_proximity_threshold" type="number" min="0" max="2047" step="1" required></label>
-<small>luxは未校正の推定値。近接しきい値は監視上の判定にのみ使用し、動作は変更しません。</small></section>
-<section class="card"><h2>GC0308（カメラ）</h2><label class="check"><input id="sensor_camera_monitor" type="checkbox">GC0308監視</label>
+<small>luxは未校正の推定値。近接しきい値は監視上の判定にのみ使用し、動作は変更しません。</small>
+<div class="buttons"><button id="sensorSave_ltr" type="submit" disabled>照度・近接設定を保存</button><button id="sensorReload_ltr" type="button" disabled>再読込</button></div>
+<p id="sensorStatus_ltr" class="status" role="status">読み込み中…</p>
+</form>
+<form id="sensorSettings_camera" class="card"><h2>GC0308（カメラ）</h2><label class="check"><input id="sensor_camera_monitor" type="checkbox">GC0308監視</label>
 <label>解像度（待機中に反映）<select id="sensor_resolution"><option value="0">ドライバー標準</option><option value="320">QVGA 320×240</option><option value="640">VGA 640×480</option></select></label>
 <label class="check"><input id="sensor_auto_exposure" type="checkbox">自動露出（AEC）</label>
 <label>手動露出（lines、AEC OFF時のみ）<input id="sensor_exposure_lines" type="number" min="1" max="4095" step="1" required></label>
@@ -310,12 +313,15 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <label>プリゲイン上限（raw）<input id="sensor_pre_limit" type="number" min="0" max="255" step="1" required></label>
 <label>ポストゲイン上限（raw）<input id="sensor_post_limit" type="number" min="0" max="255" step="1" required></label>
 <small>解像度とカメラ設定は保存後、待機中に反映します（本体再起動不要）。会話中やカメラ使用中は保留します。対応形式がビルドに必要です。AECは輝度・ゲインの個別設定とは独立しています。長い手動露出はFPS低下やブレの原因になります。照度による自動補正は行いません。</small>
-<div class="buttons"><button type="button" id="sensorUseCurrent">現在のカメラ値を入力欄へコピー</button></div></section>
-<section class="card"><h2>ログ採取</h2><label class="check"><input id="sensor_log_enabled" type="checkbox">サーボログへ記録</label>
+<div class="buttons"><button type="button" id="sensorUseCurrent">現在のカメラ値を入力欄へコピー</button></div>
+<div class="buttons"><button id="sensorSave_camera" type="submit" disabled>カメラ設定を保存</button><button id="sensorReload_camera" type="button" disabled>再読込</button></div>
+<p id="sensorStatus_camera" class="status" role="status">読み込み中…</p>
+</form>
+<form id="sensorSettings_log" class="card"><h2>ログ採取</h2><label class="check"><input id="sensor_log_enabled" type="checkbox">サーボログへ記録</label>
 <label>記録間隔（秒）<input id="sensor_log_seconds" type="number" min="10" max="3600" step="1" required></label>
 <small>通常ログには記録しません。サーボログ／SD履歴へ保存します。</small>
-<div class="buttons"><button id="sensorSave" type="submit" disabled>設定を保存</button><button id="sensorReload" type="button">設定を再読込</button></div>
-<p id="sensorStatus" class="status">読み込み中…</p></section>
+<div class="buttons"><button id="sensorSave_log" type="submit" disabled>ログ設定を保存</button><button id="sensorReload_log" type="button" disabled>再読込</button></div>
+<p id="sensorStatus_log" class="status" role="status">読み込み中…</p>
 </form></div>
 <div class="settings-page" id="logPage" data-settings-page="logs" hidden><section class="card">
 <div class="buttons log-controls" role="group" aria-label="ログの種類">
@@ -1673,11 +1679,25 @@ window.addEventListener('hashchange',()=>{if(logPage.hidden)stopLogRefresh();els
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopLogRefresh();else readLogs();});
 setInterval(readLogs,5000);
 
-const sensorKeys=["ltr_enabled","als_gain","als_ms","proximity_threshold","camera_monitor","resolution","camera_override","target_y","auto_exposure","exposure_lines","global_gain","pre_limit","post_limit","log_enabled","log_seconds"],sensorChecks=new Set(["ltr_enabled","camera_monitor","camera_override","auto_exposure","log_enabled"]);
+const sensorGroups={"ltr":["ltr_enabled","als_gain","als_ms","proximity_threshold"],"camera":["camera_monitor","resolution","camera_override","target_y","auto_exposure","exposure_lines","global_gain","pre_limit","post_limit"],"log":["log_enabled","log_seconds"]};
+const sensorKeys=Object.values(sensorGroups).flat(),sensorChecks=new Set(["ltr_enabled","camera_monitor","camera_override","auto_exposure","log_enabled"]);
 const sensorEl=k=>document.getElementById('sensor_'+k);
 const sensorPage=document.querySelector('[data-settings-page="sensors"]');
-const sensorStatus=document.getElementById('sensorStatus'),sensorSave=document.getElementById('sensorSave');
-let sensorLoaded=false,sensorBusy=false,sensorLatest=null;
+const sensorStatus=g=>document.getElementById('sensorStatus_'+g);
+const sensorButtons=g=>[document.getElementById('sensorSave_'+g),document.getElementById('sensorReload_'+g)];
+let sensorLoaded=false,sensorBusy=false,sensorLatest=null,sensorSaved=null;
+function sensorSetBusy(busy){
+ sensorBusy=busy;
+ for(const group of Object.keys(sensorGroups))for(const button of sensorButtons(group))button.disabled=busy||!sensorLoaded;
+ // Reload remains available after a failed first read.
+ if(!busy&&!sensorLoaded)for(const group of Object.keys(sensorGroups))sensorButtons(group)[1].disabled=false;
+}
+function sensorValue(key){const el=sensorEl(key);return sensorChecks.has(key)?Number(el.checked):el.value===''?NaN:Number(el.value);}
+function sensorDirty(group){return !sensorSaved||sensorGroups[group].some(key=>sensorValue(key)!==sensorSaved[key]);}
+function sensorLoadGroup(group,settings){
+ for(const key of sensorGroups[group]){const e=sensorEl(key);if(sensorChecks.has(key))e.checked=!!settings[key];else e.value=String(settings[key]);}
+ if(group==='camera')sensorSyncInputs();
+}
 function sensorSyncInputs(){
  const override=sensorEl('camera_override').checked;
  for(const key of ['target_y','global_gain','pre_limit','post_limit'])
@@ -1687,11 +1707,13 @@ function sensorSyncInputs(){
 }
 sensorEl('camera_override').addEventListener('change',sensorSyncInputs);
 sensorEl('auto_exposure').addEventListener('change',sensorSyncInputs);
-function renderSensors(d,loadSettings){
- const c=d.settings,v=d.snapshot;sensorLatest=v;
- if(loadSettings||!sensorLoaded){
-  for(const key of sensorKeys){const e=sensorEl(key);if(sensorChecks.has(key))e.checked=!!c[key];else e.value=String(c[key]);}
-  sensorLoaded=true;sensorSyncInputs();
+function renderSensors(d,reloadGroup=null){
+ const c=d.settings,v=d.snapshot;sensorLatest=v;sensorSaved=c;
+ if(!sensorLoaded){
+  for(const group of Object.keys(sensorGroups)){sensorLoadGroup(group,c);sensorStatus(group).textContent='読み込みました';}
+  sensorLoaded=true;
+ }else if(reloadGroup){
+  sensorLoadGroup(reloadGroup,c);sensorStatus(reloadGroup).textContent='再読込しました（未保存の変更を破棄）';
  }
  const value=(x,unit='')=>Number.isFinite(x)&&x>=0?String(x)+unit:'—';
  const flag=x=>x===1?'ON':x===0?'OFF':'—';
@@ -1716,36 +1738,44 @@ function renderSensors(d,loadSettings){
   '直近人物検知: '+(v.vision_ms>0?'frame '+v.frame+' / '+(v.vision_age_ms/1000).toFixed(1)+'秒前 / 有効 '+flag(v.vision_valid)+' / 顔 '+flag(v.face)+' / 人体 '+flag(v.body):'—')
  ].join('\n');
 }
-async function readSensors(force=false){
- if(sensorBusy||(!force&&(sensorPage.hidden||document.hidden)))return;
- sensorBusy=true;
+async function readSensors(reloadGroup=null){
+ if(sensorBusy||(!reloadGroup&&(sensorPage.hidden||document.hidden)))return;
+ sensorSetBusy(true);
  try{
   const r=await fetch('/api/stage1/sensors',{cache:'no-store'});
   if(!r.ok)throw Error('HTTP '+r.status);
-  const first=!sensorLoaded;
-  renderSensors(await r.json(),force);
-  if(force||first)sensorStatus.textContent='読み込みました';
- }catch(e){sensorStatus.textContent='読込失敗: '+e.message;}
- finally{sensorBusy=false;sensorSave.disabled=!sensorLoaded;}
+  renderSensors(await r.json(),reloadGroup);
+ }catch(e){
+  if(reloadGroup)sensorStatus(reloadGroup).textContent='読込失敗: '+e.message;
+  else if(!sensorLoaded)for(const group of Object.keys(sensorGroups))sensorStatus(group).textContent='読込失敗: '+e.message;
+  else document.getElementById('sensorLive').textContent='監視値の読込失敗: '+e.message;
+ }finally{sensorSetBusy(false);}
 }
-document.getElementById('sensorReload').addEventListener('click',()=>readSensors(true));
 document.getElementById('sensorUseCurrent').addEventListener('click',()=>{
- if(!sensorLatest||sensorLatest.camera_rc!==0){sensorStatus.textContent='正常なカメラ測定値がありません';return;}
+ if(!sensorLoaded||!sensorLatest||sensorLatest.camera_rc!==0){sensorStatus('camera').textContent='正常なカメラ測定値がありません';return;}
  const map={target_y:'target',auto_exposure:'aec',exposure_lines:'exposure',global_gain:'gain',pre_limit:'pre_limit',post_limit:'post_limit'};
  for(const [key,source] of Object.entries(map)){const e=sensorEl(key),v=sensorLatest[source];if(v<0)continue;if(sensorChecks.has(key))e.checked=!!v;else e.value=String(v);}
- sensorSyncInputs();sensorStatus.textContent='入力欄へコピーしました（未保存）';
+ sensorSyncInputs();sensorStatus('camera').textContent='入力欄へコピーしました（未保存）';
 });
-document.getElementById('sensorSettings').addEventListener('submit',async e=>{
- e.preventDefault();if(!sensorLoaded||sensorBusy)return;
- const body={};for(const key of sensorKeys){const el=sensorEl(key);body[key]=sensorChecks.has(key)?Number(el.checked):Number(el.value);if((!sensorChecks.has(key)&&el.value==='')||!Number.isInteger(body[key])){sensorStatus.textContent='入力値が不正です';return;}}
- sensorBusy=true;sensorSave.disabled=true;
- try{
-  const r=await fetch('/api/stage1/sensors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if(!r.ok)throw Error('HTTP '+r.status+' '+await r.text());
-  const d=await r.json();renderSensors(d,true);sensorStatus.textContent='NVSへ保存しました。待機中に解像度・カメラ設定を適用します（再起動不要）。';
- }catch(e){sensorStatus.textContent='保存失敗: '+e.message;}
- finally{sensorBusy=false;sensorSave.disabled=false;}
-});
+for(const [group,keys] of Object.entries(sensorGroups)){
+ const form=document.getElementById('sensorSettings_'+group),status=sensorStatus(group);
+ form.addEventListener('input',()=>{if(sensorLoaded)status.textContent=sensorDirty(group)?'未保存の変更があります':'保存済みの値と一致しています';});
+ sensorButtons(group)[1].addEventListener('click',()=>readSensors(group));
+ form.addEventListener('submit',async e=>{
+  e.preventDefault();if(!sensorLoaded||sensorBusy)return;
+  const body={group};
+  for(const key of keys){const el=sensorEl(key),value=sensorValue(key);if(!Number.isInteger(value)||(!el.disabled&&!el.checkValidity())){status.textContent='入力値が不正です';return;}body[key]=value;}
+  sensorSetBusy(true);
+  try{
+   const r=await fetch('/api/stage1/sensors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+   if(!r.ok)throw Error('HTTP '+r.status+' '+await r.text());
+   const d=await r.json();renderSensors(d);
+   const note=group==='camera'?'待機中に反映します（再起動不要）。':group==='ltr'?'次の測定処理から反映します。':'次のログ採取処理から反映します。';
+   status.textContent='NVSへ保存しました。'+note+(sensorDirty(group)?' その後の入力変更は未保存です。':'');
+  }catch(e){status.textContent='保存失敗: '+e.message;}
+  finally{sensorSetBusy(false);}
+ });
+}
 window.addEventListener('hashchange',()=>readSensors());
 document.addEventListener('visibilitychange',()=>readSensors());
 setInterval(readSensors,5000);
@@ -1914,23 +1944,23 @@ esp_err_t ReadLogs(httpd_req_t* req) {
 }
 
 
-struct SensorField { const char* name; int32_t sensors::Settings::* member; };
+struct SensorField { const char* name; int32_t sensors::Settings::* member; const char* group; };
 constexpr SensorField kSensorFields[] = {
-    {"ltr_enabled", &sensors::Settings::ltr_enabled},
-    {"als_gain", &sensors::Settings::als_gain},
-    {"als_ms", &sensors::Settings::als_ms},
-    {"proximity_threshold", &sensors::Settings::proximity_threshold},
-    {"camera_monitor", &sensors::Settings::camera_monitor},
-    {"resolution", &sensors::Settings::resolution},
-    {"camera_override", &sensors::Settings::camera_override},
-    {"target_y", &sensors::Settings::target_y},
-    {"auto_exposure", &sensors::Settings::auto_exposure},
-    {"exposure_lines", &sensors::Settings::exposure_lines},
-    {"global_gain", &sensors::Settings::global_gain},
-    {"pre_limit", &sensors::Settings::pre_limit},
-    {"post_limit", &sensors::Settings::post_limit},
-    {"log_enabled", &sensors::Settings::log_enabled},
-    {"log_seconds", &sensors::Settings::log_seconds},
+    {"ltr_enabled", &sensors::Settings::ltr_enabled, "ltr"},
+    {"als_gain", &sensors::Settings::als_gain, "ltr"},
+    {"als_ms", &sensors::Settings::als_ms, "ltr"},
+    {"proximity_threshold", &sensors::Settings::proximity_threshold, "ltr"},
+    {"camera_monitor", &sensors::Settings::camera_monitor, "camera"},
+    {"resolution", &sensors::Settings::resolution, "camera"},
+    {"camera_override", &sensors::Settings::camera_override, "camera"},
+    {"target_y", &sensors::Settings::target_y, "camera"},
+    {"auto_exposure", &sensors::Settings::auto_exposure, "camera"},
+    {"exposure_lines", &sensors::Settings::exposure_lines, "camera"},
+    {"global_gain", &sensors::Settings::global_gain, "camera"},
+    {"pre_limit", &sensors::Settings::pre_limit, "camera"},
+    {"post_limit", &sensors::Settings::post_limit, "camera"},
+    {"log_enabled", &sensors::Settings::log_enabled, "log"},
+    {"log_seconds", &sensors::Settings::log_seconds, "log"},
 };
 esp_err_t ReadSensors(httpd_req_t* req) {
     const auto c=sensors::GetSettings();
@@ -2011,12 +2041,25 @@ esp_err_t WriteSensors(httpd_req_t* req) {
     cJSON* root=cJSON_ParseWithLength(body,req->content_len);
     auto c=sensors::GetSettings();
     bool valid=cJSON_IsObject(root);
+    const auto* group_item=valid?cJSON_GetObjectItemCaseSensitive(root,"group"):nullptr;
+    // Keep the legacy complete-settings POST contract; a scoped POST only
+    // merges its own fields into the latest server-side persisted settings.
+    const char* group=cJSON_IsString(group_item)?group_item->valuestring:nullptr;
+    if(group_item && (!group || (std::strcmp(group,"ltr") &&
+       std::strcmp(group,"camera") && std::strcmp(group,"log")))) valid=false;
+    bool camera_group=valid && (!group || !std::strcmp(group,"camera"));
+    int expected_fields=group?1:0;
     for(const auto& field:kSensorFields){
-        const auto* value=valid?cJSON_GetObjectItemCaseSensitive(root,field.name):nullptr;
+        if(!valid) break;
+        if(group && std::strcmp(group,field.group)) continue;
+        ++expected_fields;
+        const auto* value=cJSON_GetObjectItemCaseSensitive(root,field.name);
         if(!cJSON_IsNumber(value)||!std::isfinite(value->valuedouble)||value->valuedouble<0||
            value->valuedouble>4095||value->valuedouble!=value->valueint){valid=false;break;}
         c.*field.member=value->valueint;
     }
+    // Reject mixed, unknown or duplicate keys in scoped requests.
+    if(valid && group && cJSON_GetArraySize(root)!=expected_fields) valid=false;
     cJSON_Delete(root);
     if(!valid||!sensors::Valid(c)){
         Reply(req,"400 Bad Request","{\"error\":\"invalid sensor settings\"}");return ESP_OK;
@@ -2024,7 +2067,7 @@ esp_err_t WriteSensors(httpd_req_t* req) {
     // Prevent persisting a known unsupported format; unknown capability may
     // be validated on next boot (e.g. monitoring was disabled).
     const auto v=sensors::Read();
-    if((c.resolution==640&&v.vga_supported==0)||(c.resolution==320&&v.qvga_supported==0)){
+    if(camera_group && ((c.resolution==640&&v.vga_supported==0)||(c.resolution==320&&v.qvga_supported==0))){
         Reply(req,"400 Bad Request","{\"error\":\"format not compiled in\"}");return ESP_OK;
     }
     if(!sensors::Save(c)){
