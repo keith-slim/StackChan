@@ -45,6 +45,7 @@ public:
     void Close();
     uint32_t Session() const { return session_; }
     bool Due(int64_t now) const;
+    void WaitForWork();
     bool Pending() const { return stage_ != stackchan::perception_transport::Stage::Empty; }
     // MJPEG stages return to the existing worker between capture/encode/send.
     SendResult Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested);
@@ -55,6 +56,7 @@ private:
     void ReportPace(bool final);
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
     std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
+    unsigned immediate_turns_ = 0;
     int fd_ = -1;
     uint32_t session_ = 0, sequence_ = 0, timestamp_offset_ = 0;
     std::string last_monitor_;

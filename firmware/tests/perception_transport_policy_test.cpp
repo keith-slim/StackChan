@@ -2,6 +2,13 @@
 #include <cassert>
 using namespace stackchan::perception_transport;
 int main() {
+    assert(WaitUs(100000,100000,false,false,0)==0);
+    assert(WaitUs(100000,105000,false,false,0)==5000);
+    assert(WaitUs(100000,150000,false,false,0)==10000);
+    assert(WaitUs(100000,150000,true,false,0)==0);
+    assert(WaitUs(100000,100000,true,true,104000)==4000);
+    assert(WaitUs(100000,100000,false,true,120000)==10000);
+    assert(WaitUs(100000,100000,true,true,99999)==0);
     assert(CaptureAllowed(false,false));
     assert(CaptureAllowed(false,true));
     assert(CaptureAllowed(true,true));

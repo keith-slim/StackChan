@@ -426,7 +426,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                           monitor_device.c_str(), monitor_session, frame_number + 1, monitor_frame,
                           monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
             if (!stream.ReportDecision(decision)) {
-                YieldWakeDoa();
+                stream.WaitForWork();
                 continue;
             }
             reported_monitor_frame = monitor_frame;
@@ -454,7 +454,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 // expensive work. A pending image never grows into a queue.
                 if (sent == PerceptionStream::SendResult::Prepared) continue;
                 if (sent == PerceptionStream::SendResult::Waiting) {
-                    YieldWakeDoa();
+                    stream.WaitForWork();
                     continue;
                 }
                 ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx discard=%u api_us=%lu api_max_us=%lu calls=%u wait_us=%lu pressure=%u stop=%s",
@@ -477,7 +477,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 }
             }
             // No result yet is not "no person".
-            YieldWakeDoa();
+            stream.WaitForWork();
             continue;
         }
 
@@ -541,7 +541,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                     !stop_requested_.load(std::memory_order_acquire))
                     wake_face_smile_shown = display_->ShowWakeFaceSmile();
             }
-            YieldWakeDoa();
+            stream.WaitForWork();
             continue;
         }
         const bool generation_matches = generation == stackchan::stage1::PerceptionGeneration();
@@ -553,7 +553,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             face_missing.Reset();
             centered.Reset();
             face_pitch.ResetMotion();
-            YieldWakeDoa();
+            stream.WaitForWork();
             continue;
         }
         log_frame("usable");
@@ -595,14 +595,14 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             }
             // No tracking corrections from a frame captured during a sweep.
             // Use a fresh image after the stop is applied by Stage1.
-            YieldWakeDoa();
+            stream.WaitForWork();
             continue;
         }
         if (settling) {
             set_log_phase("search");
             stackchan::stage1::NoteEyeContact(false, 0);
             face_pitch.Reset();
-            YieldWakeDoa();
+            stream.WaitForWork();
             continue;
         }
         if (initial_view_pending) {
@@ -766,7 +766,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             }
         }
 
-        YieldWakeDoa();
+        stream.WaitForWork();
     }
     stream.Close();
     stackchan::stage1::NoteEyeContact(false, 0);

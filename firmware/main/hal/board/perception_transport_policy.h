@@ -27,6 +27,13 @@ constexpr int64_t SendDeadline(int64_t started, int64_t image_deadline, int widt
 constexpr bool CaptureAllowed(bool blocked, bool in_flight) {
     return !blocked || in_flight;
 }
+// Bound the active wait so stop and state are checked regularly.
+inline constexpr int64_t kMaxActiveWaitUs = 10000;
+constexpr int64_t WaitUs(int64_t now, int64_t next_capture, bool pending,
+                         bool gate_waiting, int64_t gate_until) {
+    const int64_t due = gate_waiting ? gate_until : pending ? now : next_capture;
+    return std::clamp(due-now, int64_t(0), kMaxActiveWaitUs);
+}
 enum class Stage { Empty, Captured, Encoded };
 enum class Action { Capture, Encode, Send, Wait, Discard };
 constexpr Action Next(Stage stage, bool compatible, bool fresh, bool reply_blocked) {

@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <unistd.h>
 #include <utility>
 
@@ -51,6 +52,7 @@ void PerceptionStream::Close()
     contexts_ = {};
     last_monitor_.clear();
     last_capture_us_ = -1;
+    immediate_turns_ = 0;
     previous_capture_ = {};
     large_gate_ = {};
 }
@@ -118,6 +120,37 @@ bool PerceptionStream::Due(int64_t now) const {
     if (!transport::CaptureAllowed(blocked, large_gate_.frame != 0)) return false;
     return stackchan::perception_rate::Due(now, last_capture_us_,
         stackchan::stage1::SettingsManager::PerceptionFps());
+}
+
+void PerceptionStream::WaitForWork()
+{
+    const int64_t now = esp_timer_get_time();
+    const auto generation = stackchan::stage1::PerceptionGeneration();
+    const bool blocked = large_gate_.Blocks(now,generation);
+    const bool waiting = blocked && (Pending()
+        ? transport::Large(prepared_.width,prepared_.height) && prepared_.generation==generation
+        : !transport::CaptureAllowed(blocked,large_gate_.frame!=0));
+    const int64_t next_capture = last_capture_us_ < 0 ? now :
+        last_capture_us_ + stackchan::perception_rate::IntervalUs(
+            stackchan::stage1::SettingsManager::PerceptionFps());
+    const auto wait_us = transport::WaitUs(now,next_capture,Pending(),waiting,large_gate_.until_us);
+    // Bound consecutive immediate returns, including a continuously readable
+    // socket, to leave time for lower-priority tasks. No new worker.
+    const auto idle_tick = [&] {
+        immediate_turns_ = 0;
+        vTaskDelay(1);
+    };
+    if (++immediate_turns_ >= 8) { idle_tick(); return; }
+    if (!Connected() || fd_ >= FD_SETSIZE) { idle_tick(); return; }
+    if (!wait_us) return;
+    fd_set ready;
+    FD_ZERO(&ready);
+    FD_SET(fd_,&ready);
+    timeval timeout{};
+    timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(wait_us);
+    const int rc = select(fd_+1,&ready,nullptr,nullptr,&timeout);
+    if (rc < 0) { idle_tick(); return; }
+    if (esp_timer_get_time()-now >= 1000) immediate_turns_=0;
 }
 
 PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested)
