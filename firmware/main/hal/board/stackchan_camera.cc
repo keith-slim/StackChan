@@ -151,6 +151,24 @@ bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t p
     }, "raw_transfer", timing, true, previous_capture_us);
 }
 
+int StackChanCamera::RecoverIfIdle() {
+    if (!RecoveryPending()) return 0;
+    if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
+    std::unique_lock<std::mutex> storage;
+    if (storage_mutex_) {
+        storage=std::unique_lock<std::mutex>(*storage_mutex_,std::try_to_lock);
+        if (!storage.owns_lock()) return -EBUSY;
+    }
+    std::unique_lock<std::recursive_mutex> frame_lock(capture_mutex_,std::try_to_lock);
+    if (!frame_lock.owns_lock()) return -EBUSY;
+    stackchan::events::ResourceLease lease;
+    if (!AcquireCamera(lease)) return -EBUSY;
+    if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
+    if (!RecoveryPending()) return 0;
+    stackchan::stage1::InvalidatePerception();
+    return RecoverCapture();
+}
+
 int StackChanCamera::WithSensorControl(const std::function<int(GC0308_Control&)>& operation) {
     std::unique_lock<std::mutex> storage;
     if (storage_mutex_) {

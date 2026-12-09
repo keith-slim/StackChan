@@ -266,7 +266,14 @@ void Worker(void*) {
     ColorSample color;
     if (!stackchan::low_battery::Active()) {
         SampleLtr(s,out);
+        auto* camera=hal_bridge::board_get_camera();
+        const int recovery_rc=idle && camera && camera->RecoveryPending() ? camera->RecoverIfIdle() : 0;
         SampleCamera(s,out,idle,log_due ? &color : nullptr);
+        if (recovery_rc==-ENOTRECOVERABLE || recovery_rc==-ENODEV) {
+            out.camera_rc=recovery_rc;
+            out.resolution_width=0;
+            out.resolution_rc=recovery_rc;
+        }
     } else { out.ltr_rc=out.camera_rc=out.apply_rc=-EAGAIN; }
     const bool controls_applied = out.apply_rc==0 && (!s.ltr_enabled ? !ltr_active :
         ltr_active && applied_ltr_gain==s.als_gain && applied_ltr_ms==s.als_ms);
@@ -376,9 +383,11 @@ bool BeforeCameraBuffers(int fd) {
 void Poll() {
     if (!hal_bridge::is_xiaozhi_ready() || stackchan::low_battery::Active() || running.load(std::memory_order_acquire)) return;
     Load();
+    auto* camera=hal_bridge::board_get_camera();
+    const bool recover=hal_bridge::is_xiaozhi_idle() && camera && camera->RecoveryPending();
     {
         std::lock_guard<std::mutex> lock(state_mutex);
-        if (!config.ltr_enabled && !config.camera_monitor && !config.camera_override &&
+        if (!recover && !config.ltr_enabled && !config.camera_monitor && !config.camera_override &&
             config.auto_exposure && !config.log_enabled && sample.revision==handled_revision.load() &&
             (!sample.resolution_rc || sample.revision==failed_resolution_revision.load())) return;
     }
