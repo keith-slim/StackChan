@@ -213,3 +213,8 @@ add_executable(tracking_evidence_test tracking_evidence_test.cpp)
 target_include_directories(tracking_evidence_test PRIVATE ../main)
 target_compile_features(tracking_evidence_test PRIVATE cxx_std_17)
 add_test(NAME tracking_evidence_test COMMAND tracking_evidence_test)
+
+add_executable(measured_pose_history_test measured_pose_history_test.cpp)
+target_include_directories(measured_pose_history_test PRIVATE ../main)
+target_compile_features(measured_pose_history_test PRIVATE cxx_std_17)
+add_test(NAME measured_pose_history_test COMMAND measured_pose_history_test)

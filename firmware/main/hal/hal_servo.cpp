@@ -7,6 +7,10 @@
 #include "drivers/FTServo_Arduino/src/SCSCL.h"
 #include <stackchan/stackchan.h>
 #include <stackchan/motion/servo_executor.h>
+#include <stackchan/motion/measured_pose_history.h>
+#include <esp_heap_caps.h>
+#include <memory>
+#include <new>
 #include <smooth_ui_toolkit.hpp>
 #include <mooncake_log.h>
 #include <settings.h>
@@ -41,6 +45,12 @@ public:
     void init() override
     {
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
+        // Small optional history in PSRAM: do not consume the scarce DMA heap.
+        if (!pose_history_) {
+            void* storage=heap_caps_malloc(sizeof(MeasuredPoseHistory),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+            if (storage) pose_history_.reset(new(storage) MeasuredPoseHistory{});
+            else ESP_LOGW("ScsServo","[TRACK_POSE] history unavailable id=%d",_config.id);
+        }
         reset_runtime_limits();
         set_angle_limit(_config.angleLimit);
         get_zero_pos_from_nvs();
@@ -374,6 +384,14 @@ public:
         return true;
     }
 
+    bool tryGetAngleAt(uint32_t at, int& angle) override
+    {
+        std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
+        if (!pose_history_ || !pose_history_->At(at,angle)) return false;
+        angle=uitk::clamp(angle,getAngleLimit().x,getAngleLimit().y);
+        return true;
+    }
+
     bool is_moving_impl() override
     {
         if (executor::external()) {
@@ -523,6 +541,7 @@ private:
     static constexpr uint32_t kNormalRefreshMs = 250;
     int _monitor_target = -1;
     int _feedback_position = -1;
+    std::unique_ptr<MeasuredPoseHistory,decltype(&heap_caps_free)> pose_history_{nullptr,&heap_caps_free};
     int _last_valid_position = -1;
     uint32_t _last_valid_tick = 0;
     uint32_t _feedback_tick = 0;
@@ -586,6 +605,7 @@ private:
         _last_valid_position = raw;
         _last_valid_tick = _feedback_tick;
         _feedback_bulk = bulk;
+        if (pose_history_) pose_history_->Record(_feedback_tick,raw_pos_to_angle(raw));
     }
 
     void report_bus_stats()
@@ -639,6 +659,7 @@ private:
     void reset_runtime_limits()
     {
         _runtime_raw_pos_limit = _config.rawPosLimit;
+        if (pose_history_) pose_history_->Reset();
         _last_valid_position = -1;
         _monitor_target = -1;
         _feedback_position = -1;

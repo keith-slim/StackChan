@@ -66,6 +66,9 @@ public:
     bool stopHardwareSweep(uint32_t revision);
     // Hardware feedback must be distinguished from the interpolated fallback.
     virtual bool tryGetCurrentAngle(int& angle) { angle = getCurrentAngle(); return true; }
+    // Optional physical feedback history. Never use interpolated commands
+    // from generic servos as measured position.
+    virtual bool tryGetAngleAt(uint32_t, int&) { return false; }
     void stopTrackingIfOwned(uint32_t revision, const int* measured_stop = nullptr);
 
     // One physical position sync at entry, then direct timed setpoints.
