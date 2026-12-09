@@ -7,6 +7,7 @@
 #include <stackchan/port_stage1/conversation_perception_policy.h>
 #include <stackchan/config/low_battery.h>
 #include <stackchan/port_stage1/face_filter_guard.h>
+#include <stackchan/port_stage1/tracking_evidence.h>
 
 #include "sdkconfig.h"
 
@@ -325,9 +326,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     bool wake_face_smile_shown         = false;
     bool face_center_locked           = false;
     stackchan::stage1::FacePitchHold face_pitch;
-    int centered_frames               = 0;
-    int face_missing_frames           = 0;
-    int person_missing_frames         = 0;
+    stackchan::stage1::EvidenceWindow centered, face_missing, person_missing;
     bool person_acquired              = false;
     using stackchan::stage1::SearchSide;
     SearchSide last_person_side = SearchSide::Unknown;
@@ -354,9 +353,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         face_filter_initialized = false;
         face_center_locked = false;
         face_pitch.Reset();
-        centered_frames = 0;
-        face_missing_frames = 0;
-        person_missing_frames = 0;
+        centered.Reset();
+        face_missing.Reset();
+        person_missing.Reset();
         last_person_side = SearchSide::Unknown;
     };
     const char* wait_reason = "";
@@ -414,7 +413,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         if (!stream.Connected()) {
             if (!stream.Connect(Endpoint(""))) {
                 stackchan::stage1::NoteEyeContact(false, 0);
-                person_missing_frames = 0;
+                person_missing.Reset();
+                face_missing.Reset();
+                centered.Reset();
                 face_pitch.ResetMotion();
                 vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
                 continue;
@@ -481,7 +482,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                          send_diag.calls, static_cast<unsigned long>(send_diag.wait_us), send_diag.pressure, send_diag.stop);
                 if (sent == PerceptionStream::SendResult::CaptureFailed || sent == PerceptionStream::SendResult::Disconnected) {
                     stackchan::stage1::NoteEyeContact(false, 0);
-                    person_missing_frames = 0;
+                    person_missing.Reset();
+                    face_missing.Reset();
+                    centered.Reset();
                     face_pitch.ResetMotion();
                 }
             }
@@ -562,7 +565,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         if (!generation_matches || !age_valid || !valid_frame) {
             log_frame(!valid_frame ? "invalid" : !generation_matches ? "generation" : "stale");
             stackchan::stage1::NoteEyeContact(false, 0);
-            person_missing_frames = 0;
+            person_missing.Reset();
+            face_missing.Reset();
+            centered.Reset();
             face_pitch.ResetMotion();
             YieldWakeDoa();
             continue;
@@ -590,7 +595,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 const bool found_face = tracking_face;
                 stackchan::stage1::StopPersonSearch();
                 person_acquired = true;
-                person_missing_frames = 0;
+                person_missing.Reset();
                 if (!found_face && !face_sweep_attempted) {
                     stackchan::stage1::StartFacePitchSearch();
                     face_sweep_attempted = true;
@@ -601,8 +606,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                     wake_face_smile_shown = display_->ShowWakeFaceSmile();
                 face_filter_initialized = false;
                 face_center_locked = false;
-                centered_frames = 0;
-                face_missing_frames = 0;
+                centered.Reset();
+                face_missing.Reset();
             }
             // No tracking corrections from a frame captured during a sweep.
             // Use a fresh image after the stop is applied by Stage1.
@@ -667,8 +672,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             }
             person_missing_logged = false;
             person_acquired = true;
-            person_missing_frames = 0;
-            face_missing_frames   = 0;
+            person_missing.Reset();
+            face_missing.Reset();
             if (!wake_face_smile_shown && display_ && !stop_requested_.load(std::memory_order_acquire))
                 wake_face_smile_shown = display_->ShowWakeFaceSmile();
             // 距離や検出枠の揺れをそのままサーボへ渡さず、中心座標を平滑化する。
@@ -688,16 +693,17 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             const bool face_centered = stackchan::stage1::FaceCenterEligible(raw_x, raw_y, filtered_x, filtered_y);
             const float error_x = stackchan::stage1::GuardedFaceError(raw_x, filtered_x, 0.025f);
             const int pitch_delta = face_pitch.UpdateDelta(raw_y, filtered_y, face_height);
-            // 左右は顔が3フレーム中央にあれば固定する。上下は独立した保持条件を使う。
+            // 左右は中央での有効観測が500ms継続すれば固定する。上下は独立した保持条件。
             if (face_center_locked) {
                 if (stackchan::stage1::FaceCenterLost(raw_x, raw_y, filtered_x, filtered_y)) {
                     face_center_locked = false;
-                    centered_frames    = 0;
+                    centered.Reset();
                 }
             } else if (face_centered) {
-                if (++centered_frames >= 3) face_center_locked = true;
+                centered.Observe(captured, max_age_ms);
+                if (centered.Reached(stackchan::stage1::kFaceCenterHoldMs)) face_center_locked = true;
             } else {
-                centered_frames = 0;
+                centered.Reset();
             }
             // CoreS3実機のyaw負方向が画像の左、pitch正方向が画像の上を向く。
             const int yaw_delta = face_center_locked || std::abs(error_x) < 0.025f
@@ -719,16 +725,17 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         } else if (tracking_body) {
             person_missing_logged = false;
             person_acquired = true;
-            person_missing_frames = 0;
-            ++face_missing_frames;
-            // 顔検出が一瞬抜けただけでは身体追従へ切り替えず、上下の往復を防ぐ。
-            if (face_missing_frames >= 12) {
+            person_missing.Reset();
+            face_missing.Observe(captured, max_age_ms);
+            centered.Reset();
+            // 一瞬の顔検出抜けでは切り替えない。FPSに依存しない観測時間を使う。
+            if (face_missing.Reached(stackchan::stage1::kFaceResetMs)) {
                 face_filter_initialized = false;
                 face_pitch.Reset();
                 face_center_locked      = false;
-                centered_frames         = 0;
+                centered.Reset();
             }
-            if (face_missing_frames >= 4) {
+            if (face_missing.Reached(stackchan::stage1::kFaceFallbackMs)) {
                 set_log_phase("body");
                 const float error_x = body_target_x - 0.5f;
                 const float error_y = 0.5f - body_target_y;
@@ -746,12 +753,13 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 }
             }
         } else {
-            ++face_missing_frames;
-            if (face_missing_frames >= 12) {
+            face_missing.Observe(captured, max_age_ms);
+            centered.Reset();
+            if (face_missing.Reached(stackchan::stage1::kFaceResetMs)) {
                 face_filter_initialized = false;
                 face_pitch.Reset();
                 face_center_locked      = false;
-                centered_frames         = 0;
+                centered.Reset();
             }
             if (!person_missing_logged) {
                 ESP_LOGI(kTag, "No face or body in view; keeping audio direction and tracking");
@@ -759,17 +767,18 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             }
             if (valid_frame && person_acquired) {
                 stackchan::stage1::RequestPerceptionLook(0, 0, false, captured, generation, max_age_ms);
-                if (++person_missing_frames >= 4 && !stop_requested_.load(std::memory_order_acquire) &&
+                person_missing.Observe(captured, max_age_ms);
+                if (person_missing.Reached(stackchan::stage1::kPersonLossMs) && !stop_requested_.load(std::memory_order_acquire) &&
                     stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive())) {
                     person_acquired = false; // one bounded sweep per loss, not endless retries
-                    person_missing_frames = 0;
+                    person_missing.Reset();
                     set_log_phase("search");
                     ESP_LOGI(kTag, "[PERSON_SEARCH] restart: person lost side=%d", static_cast<int>(last_person_side));
                     stackchan::stage1::ResumePersonSearch(last_person_side);
                     last_person_side = SearchSide::Unknown;
                 }
             } else if (!valid_frame) {
-                person_missing_frames = 0;
+                person_missing.Reset();
             }
         }
 

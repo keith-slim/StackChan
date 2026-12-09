@@ -208,3 +208,8 @@ add_executable(perception_transport_policy_test perception_transport_policy_test
 target_include_directories(perception_transport_policy_test PRIVATE ../main)
 target_compile_features(perception_transport_policy_test PRIVATE cxx_std_17)
 add_test(NAME perception_transport_policy_test COMMAND perception_transport_policy_test)
+
+add_executable(tracking_evidence_test tracking_evidence_test.cpp)
+target_include_directories(tracking_evidence_test PRIVATE ../main)
+target_compile_features(tracking_evidence_test PRIVATE cxx_std_17)
+add_test(NAME tracking_evidence_test COMMAND tracking_evidence_test)
