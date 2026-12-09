@@ -84,5 +84,21 @@ int main() {
     for(unsigned i=0;i<4;++i) { assert(p.BeforePacket()==0); p.OnSent(); p.AccountWait(2000); }
     p.BeginFrame(true); Burst(p);
     assert(p.BeforePacket(&credit)==1000 && credit==1750);
+    // MJPEG adapts its burst size only at a boundary and starts with two.
+    p.Reset(); p.BeginFrame(true, true);
+    assert(p.BurstLimit()==2 && p.BeforePacket()==0);
+    p.OnPressure(); p.AccountWait(1250); p.OnSent();
+    assert(p.BeforePacket()==0); p.OnSent();
+    assert(p.BeforePacket()==0 && p.BurstLimit()==1);
+    p.OnSent();
+    assert(p.BeforePacket()==1250);
+    // Retain compressed-mode learning across frames, never across codecs.
+    p.BeginFrame(true,true); assert(p.BurstLimit()==1);
+    for(unsigned i=0;i<64;++i) {
+        p.BeforePacket();
+        p.OnSent();
+    }
+    p.BeginFrame(true,true); assert(p.BurstLimit()==4);
+    p.BeginFrame(false,false); assert(p.BurstLimit()==4 && p.GapUs()==1000);
     std::cout<<"RTP pacer tests passed\n";
 }

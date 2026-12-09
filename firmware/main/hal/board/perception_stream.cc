@@ -201,7 +201,9 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(last_capture_us_*9/100);
     unsigned packets=0, pressure=0;
     int error=0;
-    pacer_.BeginFrame(large); // QVGA retains the existing full-gap policy.
+    // RAW retains its existing policy; MJPEG uses smaller adaptive bursts
+    // and credits time already spent waiting on local buffer pressure.
+    pacer_.BeginFrame(large || video.mjpeg, video.mjpeg);
     retry_wait_.BeginFrame();
     if(pace_.started_us<0) pace_.started_us=started;
     const auto send_packet=[&](const uint8_t* packet,size_t size) {
