@@ -1,6 +1,7 @@
 #pragma once
 #include "stackchan_camera.h"
 #include "perception_diagnostics.h"
+#include "perception_mjpeg_encoder.h"
 #include "perception_retry_wait.h"
 #include "rtp_pacer.h"
 #include "perception_transport_policy.h"
@@ -53,6 +54,7 @@ private:
     stackchan::perception_transport::ReplyGate large_gate_{};
     stackchan::perception::RetryWait retry_wait_;
     stackchan::perception::RtpPacer pacer_;
+    stackchan::perception::MjpegEncoder mjpeg_encoder_;
     struct PaceWindow {
         int64_t started_us = -1;
         uint32_t frames = 0, sent = 0, pressure = 0, waits = 0;

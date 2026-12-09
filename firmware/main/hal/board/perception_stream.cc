@@ -2,7 +2,6 @@
 #include "perception_contention.h"
 #include "audio/contention_trace.h"
 #include "rtp_raw_packetizer.h"
-#include "perception_mjpeg_encoder.h"
 #include <cJSON.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -45,6 +44,7 @@ void PerceptionStream::Close()
     }
     ReportPace(true);
     pacer_.Reset();
+    mjpeg_encoder_.Reset();
     contexts_ = {};
     last_monitor_.clear();
     last_capture_us_ = -1;
@@ -121,6 +121,7 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     last_capture_us_=context.started_us;
     StackChanCamera::RawFrame raw;
     const auto video=stackchan::stage1::SettingsManager::PerceptionVideo();
+    if(!video.mjpeg) mjpeg_encoder_.Reset();
     // A buffered image may have been acquired just after the preceding
     // capture. Never reuse it across a conversation/policy transition.
     const bool same_policy = previous_capture_.frame &&
@@ -153,19 +154,22 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
     if(!stackchan::rtp_raw::Supported(raw.width,raw.height,raw.format,raw.size)) {
         context.camera.result="unsupported_rtp_format"; return SendResult::CaptureFailed;
     }
-    stackchan::perception::JpegBuffer jpeg(nullptr,&heap_caps_free);
     stackchan::rtp_jpeg::Frame compressed;
     if(video.mjpeg) {
         if(stop_requested.load(std::memory_order_acquire) ||
            context.generation!=stackchan::stage1::PerceptionGeneration()) {
             context.camera.result=diag.stop="policy_change"; return SendResult::CaptureFailed;
         }
+        stackchan::perception::MjpegEncoder::Timing jpeg_timing;
         const auto encode_start=esp_timer_get_time();
-        const auto* failure=stackchan::perception::EncodeMjpeg(raw,video.quality,jpeg,compressed);
+        const auto* failure=mjpeg_encoder_.Encode(raw.data.get(),raw.size,raw.width,raw.height,
+                                                 raw.format,video.quality,compressed,jpeg_timing);
         const auto encode_ms=static_cast<unsigned long>((esp_timer_get_time()-encode_start)/1000);
-        ESP_LOGI(kTag,"[TRACK_JPEG] n=%lu q=%d raw=%lu scan=%lu enc=%lu result=%s",
+        ESP_LOGI(kTag,"[TRACK_JPEG] n=%lu q=%d raw=%lu scan=%lu enc=%lu result=%s alloc_us=%lu copy_us=%lu open_us=%lu proc_us=%lu parse_us=%lu reuse=%u",
                  context.frame,video.quality,static_cast<unsigned long>(raw.size),
-                 static_cast<unsigned long>(compressed.size),encode_ms,failure?failure:"ok");
+                 static_cast<unsigned long>(compressed.size),encode_ms,failure?failure:"ok",
+                 jpeg_timing.alloc_us,jpeg_timing.copy_us,jpeg_timing.open_us,
+                 jpeg_timing.process_us,jpeg_timing.parse_us,jpeg_timing.reuse);
         if(failure) { context.camera.result=diag.stop=failure; return SendResult::CaptureFailed; }
         raw.data.reset(); // Free RAW allocation before Wi-Fi transmission.
         context.bytes=compressed.size+128; context.format=stackchan::rtp_jpeg::kFourcc;
