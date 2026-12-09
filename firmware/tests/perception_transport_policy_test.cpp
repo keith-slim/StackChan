@@ -2,6 +2,20 @@
 #include <cassert>
 using namespace stackchan::perception_transport;
 int main() {
+    LocalBackoff pressure;
+    assert(!pressure.Stalled(100000) && pressure.Deadline(150000)==150000);
+    pressure.Pressure(100000);
+    assert(pressure.DelayUs()==1000 && pressure.Deadline(150000)==124000);
+    pressure.Pressure(101000);
+    assert(pressure.DelayUs()==2000);
+    pressure.Pressure(103000);
+    assert(pressure.DelayUs()==4000);
+    assert(!pressure.Stalled(123999) && pressure.Stalled(124000));
+    assert(pressure.Deadline(120000)==120000);
+    pressure.Sent();
+    assert(!pressure.Stalled(200000) && pressure.Deadline(250000)==250000);
+    pressure.Pressure(200000);
+    assert(pressure.DelayUs()==1000 && pressure.Deadline(250000)==224000);
     assert(WaitUs(100000,100000,false,false,0)==0);
     assert(WaitUs(100000,105000,false,false,0)==5000);
     assert(WaitUs(100000,150000,false,false,0)==10000);
