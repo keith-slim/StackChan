@@ -17,7 +17,6 @@
 #include <memory>
 
 namespace stackchan::stage1 {
-constexpr int kSearchZero = 1001, kSearchResume = 1002;
 // The same owned command and feedback path is used by yaw and pitch search.
 constexpr int kPerceptionRate = 200; // tenths of a degree per second
 constexpr int kFaceTrackingRate = 300; // face following only
@@ -301,7 +300,7 @@ private:
     // Worker publishes requests/results; only the existing Stage1 update owns servos.
     std::atomic<uint32_t> search_start_epoch{0};
     std::atomic<int> search_start{0}; // signed DOA or a reserved search request
-    std::atomic<int> last_yaw_direction{0}; // last issued perception yaw direction
+    std::atomic<int> last_yaw_direction{0}; // fallback only; never overrides a visual side
     std::atomic<bool> search_cancel{false};
     std::atomic<uint32_t> search_cancel_tick{0};
     std::atomic<bool> search_active{false};
@@ -515,11 +514,12 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
     else if (start != 0) {
         perception_yaw.Stop(search_yaw);
         perception_pitch.Stop(search_motion.pitchServo());
-        const bool resume = start == kSearchResume;
-        const int delta = (resume || start == kSearchZero) ? 0 : start;
+        const auto request = DecodePersonSearch(start);
+        const bool resume = request.resume;
+        const int delta = request.delta;
         perception_looks.Invalidate();
         ps.running = true;
-        ps.direction = (resume ? last_yaw_direction.load() : delta) < 0 ? -1 : 1;
+        ps.direction = request.Direction(last_yaw_direction.load());
         int measured_origin = 0;
         if (!search_yaw.tryGetCurrentAngle(measured_origin)) {
             EndPersonEvent(sc, false, now, events::Result::Failed);
@@ -536,8 +536,8 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
         }
         ps.epoch = search_start_epoch.load();
         search_active.store(true);
-        if (ps.running) ESP_LOGI("STAGE1", "[PERSON_SEARCH] start direction=%d phase=%d target=%d return=%d limits=%d,%d resume=%d rate=%d",
-                 ps.phase == PersonSearch::Reverse ? -ps.direction : ps.direction, ps.phase, ps.target, ps.origin, search_limits.x, search_limits.y, resume, kPersonSearchRate);
+        if (ps.running) ESP_LOGI("STAGE1", "[PERSON_SEARCH] start direction=%d phase=%d target=%d return=%d limits=%d,%d resume=%d rate=%d side=%d",
+                 ps.phase == PersonSearch::Reverse ? -ps.direction : ps.direction, ps.phase, ps.target, ps.origin, search_limits.x, search_limits.y, resume, kPersonSearchRate, static_cast<int>(request.side));
     }
     if (ps.running && !search_cancel.load()) {
         if (ps.epoch != motion_epoch_.load()) {

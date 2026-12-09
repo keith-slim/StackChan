@@ -1429,11 +1429,11 @@ void RequestWakeSearchPitch() {
 }
 void StartPersonSearch(int yaw_delta) {
     if (low_battery::Active()) return;
-    tracking_controller.StartPerson(yaw_delta == 0 ? kSearchZero : std::clamp(yaw_delta, -700, 700));
+    tracking_controller.StartPerson(EncodeInitialSearch(yaw_delta));
 }
-void ResumePersonSearch() {
+void ResumePersonSearch(SearchSide side) {
     if (low_battery::Active()) return;
-    tracking_controller.StartPerson(kSearchResume);
+    tracking_controller.StartPerson(EncodeResumeSearch(side));
 }
 void StartFacePitchSearch() {
     if (low_battery::Active()) return;

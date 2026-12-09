@@ -198,3 +198,8 @@ add_executable(subtitle_timing_test subtitle_timing_test.cpp)
 target_include_directories(subtitle_timing_test PRIVATE ../main)
 target_compile_features(subtitle_timing_test PRIVATE cxx_std_17)
 add_test(NAME subtitle_timing_test COMMAND $<TARGET_FILE:subtitle_timing_test>)
+
+add_executable(person_search_policy_test person_search_policy_test.cpp)
+target_include_directories(person_search_policy_test PRIVATE ../main/stackchan/port_stage1)
+target_compile_features(person_search_policy_test PRIVATE cxx_std_17)
+add_test(NAME person_search_policy_test COMMAND person_search_policy_test)

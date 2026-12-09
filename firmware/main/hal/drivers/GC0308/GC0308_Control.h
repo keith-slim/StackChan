@@ -40,10 +40,10 @@ public:
         uint8_t meter_x=0, meter_y=0, orientation=0;
     };
     int ReadColorDiagnostics(ColorDiagnostics& value);
-    // Restore only the VGA CFA sequence to the official mode-table value.
-    // Call after STREAMON, before exposing the first frame, under the
-    // existing camera ownership. A failed check is retried on the next capture.
-    int RestoreVgaCfa();
+    // Verify horizontal orientation for both modes and the VGA CFA
+    // sequence after STREAMON. Preserve vertical flip and other bits.
+    // A failed check is retried on the next capture.
+    int RestoreImageMode(bool hmirror);
     int GetAverageLuma(uint8_t& value);
     int GetTargetLuma(uint8_t& value);
     int SetTargetLuma(uint8_t value);

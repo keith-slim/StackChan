@@ -109,18 +109,20 @@ int GC0308_Control::ReadColorDiagnostics(ColorDiagnostics& value) {
     value=result;
     return 0;
 }
-int GC0308_Control::RestoreVgaCfa() {
+int GC0308_Control::RestoreImageMode(bool hmirror) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     Format fmt{};
     int rc=GetFormat(fmt);
     if (rc) {
-        ESP_LOGW("GC0308","[SENSOR] cfa format rc=%d",rc);
+        ESP_LOGW("GC0308","[SENSOR] image_mode format rc=%d",rc);
         return rc;
     }
-    if (fmt.width!=640 || fmt.height!=480) return 0;
-    // CISCTL_Mode1[5:4] is the CFA sequence (datasheet p.11).
-    // The vendor VGA table ends with 0x14=0x10, as in normal QVGA.
-    constexpr uint8_t reg=0x14, mask=0x30, expected=0x10;
+    // CISCTL_Mode1 bit 0 is horizontal mirror. The mode table can reset it.
+    // Bits 5:4 are the VGA CFA sequence; leave the existing QVGA CFA alone.
+    const bool vga = fmt.width==640 && fmt.height==480;
+    constexpr uint8_t reg=0x14;
+    const uint8_t mask = vga ? 0x31 : 0x01;
+    const uint8_t expected = (vga ? 0x10 : 0) | (hmirror ? 1 : 0);
     // The vendor stops the sensor via analog standby (0x1a[0]).
     // The board calls this only with the stream running. If the write
     // is not immediately visible, allow one VGA frame interval and retry.
@@ -145,8 +147,8 @@ int GC0308_Control::RestoreVgaCfa() {
                 }
             }
         }
-        ESP_LOGI("GC0308","[SENSOR] cfa VGA phase=%s before=%02x wanted=%02x actual=%02x rc=%d attempt=%u stage=streaming",
-            phase,unsigned(before),unsigned(wanted),unsigned(actual),rc,attempt);
+        ESP_LOGI("GC0308","[SENSOR] image_mode %dx%d phase=%s before=%02x wanted=%02x actual=%02x rc=%d attempt=%u stage=streaming",
+            fmt.width,fmt.height,phase,unsigned(before),unsigned(wanted),unsigned(actual),rc,attempt);
         if (!rc) return 0;
         if (attempt==1) {
             const auto ticks=pdMS_TO_TICKS(70);

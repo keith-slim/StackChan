@@ -28,7 +28,7 @@ bool StackChanCamera::Capture()
     stackchan::events::ResourceLease lease;
     if (!AcquireCamera(lease)) return false;
     hal_bridge::app_play_sound(OGG_CAMERA_SHUTTER);
-    return CaptureColorChecked(true, 2);
+    return CaptureModeChecked(true, 2);
 }
 
 bool StackChanCamera::StreamCaptures()
@@ -44,26 +44,24 @@ bool StackChanCamera::StreamCaptures()
     if (!frame_lock.owns_lock()) return false;
     stackchan::events::ResourceLease lease;
     if (!AcquireCamera(lease)) return false;
-    return CaptureColorChecked(false, 0);
+    return CaptureModeChecked(false, 0);
 }
 
 // All externally visible capture paths enter here with the board's storage,
-// frame and camera service ownership already held. The stopped sensor can
-// reject CFA writes, so verify after STREAMON and before exposing any frame.
-bool StackChanCamera::CaptureColorChecked(bool preview, int discard, CaptureTiming* timing,
+// frame and camera service ownership already held. Mode tables can reset
+// orientation/CFA, so verify after STREAMON and before exposing any frame.
+bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTiming* timing,
                                          int64_t previous_capture_us) {
     if (VideoFd() < 0 || CaptureRecoveryPending()) return false;
-    const bool vga = (frame_.width == 640 && frame_.height == 480) ||
-                     (frame_.width == 480 && frame_.height == 640);
-    const bool flush = color_check_pending_ && vga;
+    const bool flush = image_mode_check_pending_;
     if (flush) {
         GC0308_Control control(VideoFd(), capture_mutex_);
-        const int rc = control.RestoreVgaCfa();
+        // CoreS3 tracking and preview share the unmirrored board orientation.
+        const int rc = control.RestoreImageMode(false);
         if (rc) {
-            // Do not expose a known-unverified VGA image. Keep the check
-            // pending for the next request; do not disable camera or SD.
-            if (timing) timing->result = "cfa";
-            ESP_LOGW("StackChanCamera", "[SENSOR] cfa first_frame deferred rc=%d", rc);
+            // Keep the check pending; do not expose an unverified image.
+            if (timing) timing->result = "image_mode";
+            ESP_LOGW("StackChanCamera", "[SENSOR] image_mode first_frame deferred rc=%d", rc);
             return false;
         }
     }
@@ -75,7 +73,7 @@ bool StackChanCamera::CaptureColorChecked(bool preview, int discard, CaptureTimi
         discard = plan.discard;
         image_started_us = plan.image_started_us;
     }
-    // One queued frame plus the frame that may straddle the CFA write.
+    // One queued frame plus the frame that may straddle the mode correction.
     // Keep this one-time flush pending until a complete capture succeeds.
     if (flush) discard = std::max(discard, 2);
     if (timing) {
@@ -84,7 +82,7 @@ bool StackChanCamera::CaptureColorChecked(bool preview, int discard, CaptureTimi
         timing->discarded_frames = static_cast<unsigned>(discard);
     }
     const bool captured = CaptureFrame(preview, discard);
-    if (captured) color_check_pending_ = false;
+    if (captured) image_mode_check_pending_ = false;
     return captured;
 }
 
@@ -138,11 +136,11 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
             }
         }
     } restore(frame_, preserve_frame);
-    const bool captured = CaptureColorChecked(false, -1, timing,
+    const bool captured = CaptureModeChecked(false, -1, timing,
         preserve_frame ? previous_capture_us : -1);
     if (timing) timing->capture_ms = lap();
     if (!captured) {
-        if (timing && std::strcmp(timing->result, "cfa") != 0) timing->result = "capture";
+        if (timing && std::strcmp(timing->result, "image_mode") != 0) timing->result = "capture";
         return false;
     }
     const bool ok = process();
@@ -203,7 +201,7 @@ int StackChanCamera::RecoverIfIdle() {
     if (!RecoveryPending()) return 0;
     stackchan::stage1::InvalidatePerception();
     const int rc = RecoverCapture();
-    if (!rc) color_check_pending_ = true;
+    if (!rc) image_mode_check_pending_ = true;
     return rc;
 }
 
@@ -242,14 +240,15 @@ int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
     if (!supported) return -ENOTSUP;
 
     // A sensor mode table rewrites these settings. Preserve the actual
-    // controls, including AEC and the board's mirror/flip configuration.
+    // controls, including AEC and vertical flip. Horizontal mirror is the
+    // fixed board orientation, not a mode-table value to carry forward.
     GC0308_Control::Settings saved{};
     uint8_t orientation = 0;
     if ((rc = control.ReadSettings(saved)) || (rc = control.ReadRegister(0x14, orientation))) return rc;
     if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
     stackchan::stage1::InvalidatePerception();
     // Reconfiguration may also restart the original stream on rollback.
-    color_check_pending_ = true;
+    image_mode_check_pending_ = true;
     return ReconfigureCapture(width, height,
         [&] {
             return control.SelectResolutionBeforeBuffers(width == 640 ?
@@ -258,7 +257,9 @@ int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
         [&] {
             const int result = control.RestoreSettings(saved);
             if (result) return result;
-            if (!SetHMirror((orientation & 1) != 0) || !SetVFlip((orientation & 2) != 0)) return -EIO;
+            if (!SetVFlip((orientation & 2) != 0)) return -EIO;
+            // STREAMON verification applies the fixed horizontal orientation
+            // to either the new stream or a restored original stream.
             return 0;
         });
 }

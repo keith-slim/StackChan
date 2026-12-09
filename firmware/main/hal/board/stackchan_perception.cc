@@ -329,6 +329,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     int face_missing_frames           = 0;
     int person_missing_frames         = 0;
     bool person_acquired              = false;
+    using stackchan::stage1::SearchSide;
+    SearchSide last_person_side = SearchSide::Unknown;
     bool face_sweep_attempted          = false;
     float filtered_center_x           = 0.5f;
     float filtered_center_y           = 0.5f;
@@ -355,6 +357,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         centered_frames = 0;
         face_missing_frames = 0;
         person_missing_frames = 0;
+        last_person_side = SearchSide::Unknown;
     };
     const char* wait_reason = "";
     const char* stop_reason = "conversation_end";
@@ -381,6 +384,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
 
         // 独り言から会話へつなぐ際の一時的な待機で追従を終了させない。
         if (wake_handoff && loop_state == kDeviceStateIdle) {
+            last_person_side = SearchSide::Unknown;
             stream.Close();
             log_wait("wake_handoff", loop_state);
             vTaskDelay(pdMS_TO_TICKS(kTrackingIntervalMs));
@@ -561,12 +565,22 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         monitor_phase = "search";
         monitor_band = 0.0f;
         monitor_yaw = monitor_pitch = 0;
-        if (stackchan::stage1::IsPersonSearchActive()) {
+        const bool tracking_face = face_detected && score >= kMinimumFaceScore;
+        const bool tracking_body = body_score >= kMinimumBodyScore;
+        const bool searching = stackchan::stage1::IsPersonSearchActive();
+        const bool settling = was_searching || stackchan::stage1::IsPersonSearchStopping();
+        // Keep the actual image observation, including a detection that
+        // stops a sweep, before filtering or servo requests.
+        if ((searching || !settling) && (tracking_face || tracking_body)) {
+            last_person_side = stackchan::stage1::ObservedPersonSide(
+                tracking_face ? center_x : body_target_x, tracking_face);
+        }
+        if (searching) {
             set_log_phase("search");
             stackchan::stage1::NoteEyeContact(false, 0);
             face_pitch.Reset();
-            if (valid_frame && ((face_detected && score >= kMinimumFaceScore) || body_score >= kMinimumBodyScore)) {
-                const bool found_face = face_detected && score >= kMinimumFaceScore;
+            if (tracking_face || tracking_body) {
+                const bool found_face = tracking_face;
                 stackchan::stage1::StopPersonSearch();
                 person_acquired = true;
                 person_missing_frames = 0;
@@ -588,15 +602,13 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             YieldWakeDoa();
             continue;
         }
-        if (was_searching || stackchan::stage1::IsPersonSearchStopping()) {
+        if (settling) {
             set_log_phase("search");
             stackchan::stage1::NoteEyeContact(false, 0);
             face_pitch.Reset();
             YieldWakeDoa();
             continue;
         }
-        const bool tracking_face = face_detected && score >= kMinimumFaceScore;
-        const bool tracking_body = body_score >= kMinimumBodyScore;
         if (initial_view_pending) {
             // 最初に有効な画像を得るまで首の探索を始めない。すでに見えている
             // 人物には、通常の顔・身体追従をそのまま適用する。
@@ -745,8 +757,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                     person_acquired = false; // one bounded sweep per loss, not endless retries
                     person_missing_frames = 0;
                     set_log_phase("search");
-                    ESP_LOGI(kTag, "[PERSON_SEARCH] restart: person lost");
-                    stackchan::stage1::ResumePersonSearch();
+                    ESP_LOGI(kTag, "[PERSON_SEARCH] restart: person lost side=%d", static_cast<int>(last_person_side));
+                    stackchan::stage1::ResumePersonSearch(last_person_side);
+                    last_person_side = SearchSide::Unknown;
                 }
             } else if (!valid_frame) {
                 person_missing_frames = 0;

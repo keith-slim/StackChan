@@ -3,6 +3,7 @@
 // under the existing LVGL lock through StackChan::update(). No new task.
 #include <cstdint>
 #include "stage1_clock.h"
+#include "person_search_policy.h"
 #include "../avatar/avatar/elements/emotion.h"
 
 namespace stackchan {
@@ -52,7 +53,7 @@ bool RequestSleep(); // Queue manual sleep until active speech/conversation drai
 // servo write is serialized by Update() under the existing LVGL/motion lock.
 void RequestWakeSearchPitch(); // Queue absolute 10-degree pitch once per wake.
 void StartPersonSearch(int yaw_delta);
-void ResumePersonSearch();
+void ResumePersonSearch(SearchSide side);
 void StopPersonSearch();
 void StartFacePitchSearch();
 void StopFacePitchSearch();
