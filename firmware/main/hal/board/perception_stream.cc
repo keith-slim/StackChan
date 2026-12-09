@@ -44,6 +44,8 @@ void PerceptionStream::Close()
         close(fd_);
         fd_ = -1;
     }
+    prefetch_.Close();
+    prefetch_policy_={};
     ReportPace(true);
     stats_.Report(true);
     pacer_.Reset();
@@ -130,6 +132,7 @@ void PerceptionStream::RecordSend(const Context& context, SendResult result, con
 
 bool PerceptionStream::Due(int64_t now) const {
     if (Pending()) return true;
+    if (prefetch_.Busy()) return prefetch_.Ready();
     const bool blocked = large_gate_.Blocks(now, stackchan::stage1::PerceptionGeneration());
     if (!transport::CaptureAllowed(blocked, large_gate_.frame != 0)) return false;
     return stackchan::perception_rate::Due(now, last_capture_us_,
@@ -147,7 +150,9 @@ void PerceptionStream::WaitForWork()
     const int64_t next_capture = last_capture_us_ < 0 ? now :
         last_capture_us_ + stackchan::perception_rate::IntervalUs(
             stackchan::stage1::SettingsManager::PerceptionFps());
-    const auto wait_us = transport::WaitUs(now,next_capture,Pending(),waiting,large_gate_.until_us);
+    const auto wait_us = !Pending() && prefetch_.Busy() && !prefetch_.Ready()
+        ? transport::kMaxActiveWaitUs
+        : transport::WaitUs(now,next_capture,Pending(),waiting,large_gate_.until_us);
     // Bound consecutive immediate returns, including a continuously readable
     // socket, to leave time for lower-priority tasks. No new worker.
     const auto idle_tick = [&] {
@@ -225,17 +230,39 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         compressed = prepared_jpeg_;
         ClearPrepared();
     } else {
-        context.started_us = esp_timer_get_time();
-        last_capture_us_ = context.started_us;
-        const auto previous = previous_capture_;
+        auto previous = previous_capture_;
+        bool captured=false;
+        if(prefetch_.Ready()) {
+            const bool compatible=prefetch_policy_.SamePolicy(context) && eligible(context);
+            int64_t started=-1;
+            captured=prefetch_.Take(raw,context.camera,started,compatible);
+            prefetch_policy_={};
+            if(compatible) {
+                context.started_us=last_capture_us_=started;
+                if(!captured) {
+                    previous_capture_={};
+                    diag.stop=context.camera.result;
+                    return SendResult::CaptureFailed;
+                }
+                context.camera.prefetched=true;
+            } else {
+                // The producer may have advanced the DVP queue; its old
+                // policy cannot authorize reuse for a different generation.
+                previous={};
+            }
+        }
         const bool same_policy = previous.frame && previous.SamePolicy(context);
-        const bool recent_queue =
-            stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
-        const auto previous_us = same_policy && recent_queue
-            ? previous.camera.requeued_us : -1;
         previous_capture_ = {};
-        if (!camera.CaptureRaw(raw,&context.camera,previous_us)) {
-            diag.stop = "capture"; return SendResult::CaptureFailed;
+        if(!captured) {
+            context.started_us = esp_timer_get_time();
+            last_capture_us_ = context.started_us;
+            const bool recent_queue =
+                stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
+            const auto previous_us = same_policy && recent_queue
+                ? previous.camera.requeued_us : -1;
+            if (!camera.CaptureRaw(raw,&context.camera,previous_us)) {
+                diag.stop = "capture"; return SendResult::CaptureFailed;
+            }
         }
         if (context.camera.image_started_us >= 0)
             context.started_us = context.camera.image_started_us;
@@ -254,6 +281,13 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         if (!eligible(context)) {
             context.camera.result=diag.stop="policy_change"; return SendResult::CaptureFailed;
         }
+        // One bounded QVGA look-ahead slot; VGA retains its reply gate and
+        // original serial capture path. Never hold the DVP buffer in JPEG.
+        if(raw.width==320 && raw.height==240 &&
+            prefetch_.Schedule(camera,context.generation,context.camera.requeued_us,
+                last_capture_us_+stackchan::perception_rate::IntervalUs(
+                    stackchan::stage1::SettingsManager::PerceptionFps()),stop_requested))
+            prefetch_policy_=context;
         prepared_ = context;
         stage_ = Stage::Captured;
         return SendResult::Prepared;
