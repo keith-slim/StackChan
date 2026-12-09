@@ -10,6 +10,8 @@ int main() {
     assert(Choose(start + kReuseWindowUs, start).discard == 0);
     assert(Choose(start + kReuseWindowUs + 1, start).discard == 1);
     assert(Choose(start, start).discard == 1);
+    // Requeue, not the preceding request start, bounds the next image.
+    assert(Choose(start + 120000, start + 30000).image_started_us == start + 30000);
     assert(Choose(start - 1, start).discard == 1);
     // A reused image ages from the prior capture, not this request.
     assert(stackchan::stage1::IsPerceptionFresh(1700, short_gap.image_started_us / 1000));

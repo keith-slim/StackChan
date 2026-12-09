@@ -34,6 +34,8 @@ public:
         // DVP transfer bounds (not the sensor exposure timestamp).
         int64_t queued_us = -1, dequeued_us = -1, requeued_us = -1;
         unsigned discarded_frames = 0;
+        unsigned long wait_us = 0, buffer_us = 0;
+        bool prefetched = false;
     };
     bool CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing = nullptr);
 

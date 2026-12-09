@@ -122,7 +122,8 @@ void PerceptionStream::RecordSend(const Context& context, SendResult result, con
           std::strcmp(context.camera.result,"stale_capture")==0 ||
           std::strcmp(context.camera.result,"stale_jpeg")==0));
     stats_.Send(result==SendResult::Sent,policy,context.camera.capture_ms,
-                context.send_ms,context.camera.copy_ms,context.camera.discarded_frames);
+                context.send_ms,context.camera.copy_ms,context.camera.discarded_frames,
+                context.camera.wait_us,context.camera.buffer_us,context.camera.prefetched);
     if(!policy && result==SendResult::CaptureFailed)
         ESP_LOGW(kTag,"[TRACK_SEND] n=%lu result=%s cap=%lu",context.frame,context.camera.result,context.camera.capture_ms);
 }
@@ -231,13 +232,12 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         const bool recent_queue =
             stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
         const auto previous_us = same_policy && recent_queue
-            ? previous.camera.capture_started_us : -1;
+            ? previous.camera.requeued_us : -1;
         previous_capture_ = {};
         if (!camera.CaptureRaw(raw,&context.camera,previous_us)) {
             diag.stop = "capture"; return SendResult::CaptureFailed;
         }
-        if (context.camera.image_started_us >= 0 &&
-            context.camera.image_started_us < context.started_us)
+        if (context.camera.image_started_us >= 0)
             context.started_us = context.camera.image_started_us;
         context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
         const auto queued = context.camera.queued_us >= 0 ? context.camera.queued_us :

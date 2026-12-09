@@ -91,6 +91,11 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
             timing->queued_us = window.queued_us;
             timing->dequeued_us = window.dequeued_us;
             timing->requeued_us = window.requeued_us;
+            timing->wait_us = window.wait_us;
+            timing->buffer_us = window.buffer_us;
+            // With a single DVP buffer, the last discarded buffer was
+            // requeued before the accepted image could have been acquired.
+            if (window.queued_us >= 0) timing->image_started_us = window.queued_us;
         }
     }
     return captured;
