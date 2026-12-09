@@ -11,6 +11,8 @@ class GC0308_Control;
 // StackChan adds only its shutter sound and the existing LAN video interface.
 class StackChanCamera : public EspVideo {
     std::mutex* storage_mutex_ = nullptr;
+    // Access only under capture_mutex_; recheck after every stream restart.
+    bool color_check_pending_ = true;
 public:
     using EspVideo::EspVideo;
     // Shared with CoreS3 SD operations so capture and storage cannot overlap.
@@ -66,6 +68,9 @@ public:
         return frame_.format;
     }
 private:
+    // Negative discard selects the existing perception freshness policy.
+    bool CaptureColorChecked(bool preview, int discard, CaptureTiming* timing = nullptr,
+                             int64_t previous_capture_us = -1);
     bool CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
                               bool preserve_frame = false, int64_t previous_capture_us = -1);
 };

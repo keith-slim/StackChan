@@ -9,6 +9,8 @@
 #include <stackchan/config/low_battery.h>
 #include <esp_timer.h>
 #include <cstring>
+#include <esp_log.h>
+#include <algorithm>
 
 namespace {
 using namespace stackchan::events;
@@ -26,7 +28,7 @@ bool StackChanCamera::Capture()
     stackchan::events::ResourceLease lease;
     if (!AcquireCamera(lease)) return false;
     hal_bridge::app_play_sound(OGG_CAMERA_SHUTTER);
-    return EspVideo::Capture();
+    return CaptureColorChecked(true, 2);
 }
 
 bool StackChanCamera::StreamCaptures()
@@ -42,7 +44,48 @@ bool StackChanCamera::StreamCaptures()
     if (!frame_lock.owns_lock()) return false;
     stackchan::events::ResourceLease lease;
     if (!AcquireCamera(lease)) return false;
-    return CaptureFrame(false, 0);
+    return CaptureColorChecked(false, 0);
+}
+
+// All externally visible capture paths enter here with the board's storage,
+// frame and camera service ownership already held. The stopped sensor can
+// reject CFA writes, so verify after STREAMON and before exposing any frame.
+bool StackChanCamera::CaptureColorChecked(bool preview, int discard, CaptureTiming* timing,
+                                         int64_t previous_capture_us) {
+    if (VideoFd() < 0 || CaptureRecoveryPending()) return false;
+    const bool vga = (frame_.width == 640 && frame_.height == 480) ||
+                     (frame_.width == 480 && frame_.height == 640);
+    const bool flush = color_check_pending_ && vga;
+    if (flush) {
+        GC0308_Control control(VideoFd(), capture_mutex_);
+        const int rc = control.RestoreVgaCfa();
+        if (rc) {
+            // Do not expose a known-unverified VGA image. Keep the check
+            // pending for the next request; do not disable camera or SD.
+            if (timing) timing->result = "cfa";
+            ESP_LOGW("StackChanCamera", "[SENSOR] cfa first_frame deferred rc=%d", rc);
+            return false;
+        }
+    }
+    const auto now = esp_timer_get_time();
+    int64_t image_started_us = now;
+    if (discard < 0) {
+        const auto plan = stackchan::perception_capture::Choose(now,
+            flush ? -1 : previous_capture_us);
+        discard = plan.discard;
+        image_started_us = plan.image_started_us;
+    }
+    // One queued frame plus the frame that may straddle the CFA write.
+    // Keep this one-time flush pending until a complete capture succeeds.
+    if (flush) discard = std::max(discard, 2);
+    if (timing) {
+        timing->capture_started_us = now;
+        timing->image_started_us = image_started_us;
+        timing->discarded_frames = static_cast<unsigned>(discard);
+    }
+    const bool captured = CaptureFrame(preview, discard);
+    if (captured) color_check_pending_ = false;
+    return captured;
 }
 
 bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
@@ -95,18 +138,11 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
             }
         }
     } restore(frame_, preserve_frame);
-    const auto capture_started = esp_timer_get_time();
-    const auto plan = stackchan::perception_capture::Choose(capture_started,
+    const bool captured = CaptureColorChecked(false, -1, timing,
         preserve_frame ? previous_capture_us : -1);
-    if (timing) {
-        timing->capture_started_us = capture_started;
-        timing->image_started_us = plan.image_started_us;
-        timing->discarded_frames = static_cast<unsigned>(plan.discard);
-    }
-    const bool captured = CaptureFrame(false, plan.discard);
     if (timing) timing->capture_ms = lap();
     if (!captured) {
-        if (timing) timing->result = "capture";
+        if (timing && std::strcmp(timing->result, "cfa") != 0) timing->result = "capture";
         return false;
     }
     const bool ok = process();
@@ -166,7 +202,9 @@ int StackChanCamera::RecoverIfIdle() {
     if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
     if (!RecoveryPending()) return 0;
     stackchan::stage1::InvalidatePerception();
-    return RecoverCapture();
+    const int rc = RecoverCapture();
+    if (!rc) color_check_pending_ = true;
+    return rc;
 }
 
 int StackChanCamera::WithSensorControl(const std::function<int(GC0308_Control&)>& operation) {
@@ -210,6 +248,8 @@ int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
     if ((rc = control.ReadSettings(saved)) || (rc = control.ReadRegister(0x14, orientation))) return rc;
     if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
     stackchan::stage1::InvalidatePerception();
+    // Reconfiguration may also restart the original stream on rollback.
+    color_check_pending_ = true;
     return ReconfigureCapture(width, height,
         [&] {
             return control.SelectResolutionBeforeBuffers(width == 640 ?
@@ -219,10 +259,6 @@ int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
             const int result = control.RestoreSettings(saved);
             if (result) return result;
             if (!SetHMirror((orientation & 1) != 0) || !SetVFlip((orientation & 2) != 0)) return -EIO;
-            // Apply after capture format and orientation restore. The helper
-            // checks the actual mode, including the rollback path.
-            // A CFA diagnostic error is not a reason to disable capture.
-            (void)control.RestoreVgaCfaBeforeBuffers();
             return 0;
         });
 }

@@ -1,6 +1,8 @@
 #include "GC0308_Control.h"
 #include "esp_video_ioctl.h"
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <cerrno>
 #include <sys/ioctl.h>
 
@@ -107,7 +109,7 @@ int GC0308_Control::ReadColorDiagnostics(ColorDiagnostics& value) {
     value=result;
     return 0;
 }
-int GC0308_Control::RestoreVgaCfaBeforeBuffers() {
+int GC0308_Control::RestoreVgaCfa() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     Format fmt{};
     int rc=GetFormat(fmt);
@@ -119,30 +121,38 @@ int GC0308_Control::RestoreVgaCfaBeforeBuffers() {
     // CISCTL_Mode1[5:4] is the CFA sequence (datasheet p.11).
     // The vendor VGA table ends with 0x14=0x10, as in normal QVGA.
     constexpr uint8_t reg=0x14, mask=0x30, expected=0x10;
-    uint8_t before=0, actual=0;
-    rc=ReadPageZero(reg,before);
-    if (rc) {
-        ESP_LOGW("GC0308","[SENSOR] cfa VGA phase=read_before rc=%d",rc);
-        return rc;
-    }
-    actual=before;
-    const auto wanted=static_cast<uint8_t>((before & ~mask) | expected);
-    const bool write_needed=wanted!=before;
-    const char* phase="unchanged";
-    if (write_needed) {
-        phase="write";
-        rc=WriteRaw(reg,wanted);
+    // The vendor stops the sensor via analog standby (0x1a[0]).
+    // The board calls this only with the stream running. If the write
+    // is not immediately visible, allow one VGA frame interval and retry.
+    for (unsigned attempt=1; attempt<=2; ++attempt) {
+        uint8_t before=0, actual=0, wanted=0;
+        const char* phase="read_before";
+        rc=ReadPageZero(reg,before);
         if (!rc) {
-            phase="readback";
-            rc=ReadRaw(reg,actual);
-            if (!rc) {
-                phase=actual==wanted ? "verified" : "mismatch";
-                if (actual!=wanted) rc=-EIO;
+            actual=before;
+            wanted=static_cast<uint8_t>((before & ~mask) | expected);
+            phase="unchanged";
+            if (wanted!=before) {
+                phase="write";
+                rc=WriteRaw(reg,wanted);
+                if (!rc) {
+                    phase="readback";
+                    rc=ReadPageZero(reg,actual);
+                    if (!rc) {
+                        phase=actual==wanted ? "verified" : "mismatch";
+                        if (actual!=wanted) rc=-EIO;
+                    }
+                }
             }
         }
+        ESP_LOGI("GC0308","[SENSOR] cfa VGA phase=%s before=%02x wanted=%02x actual=%02x rc=%d attempt=%u stage=streaming",
+            phase,unsigned(before),unsigned(wanted),unsigned(actual),rc,attempt);
+        if (!rc) return 0;
+        if (attempt==1) {
+            const auto ticks=pdMS_TO_TICKS(70);
+            vTaskDelay(ticks ? ticks : 1);
+        }
     }
-    ESP_LOGI("GC0308","[SENSOR] cfa VGA phase=%s before=%02x wanted=%02x actual=%02x rc=%d",
-        phase,unsigned(before),unsigned(wanted),unsigned(actual),rc);
     return rc;
 }
 int GC0308_Control::GetAverageLuma(uint8_t& value) {

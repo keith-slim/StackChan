@@ -372,7 +372,6 @@ bool BeforeCameraBuffers(int fd) {
         if (rc) ESP_LOGW(kTag,"[SENSOR] boot resolution=%d rc=%d",s.resolution,rc);
     }
     const int actual_width=rc!=GC0308_Control::kUnsafeFormat && control.GetFormat(fmt)==0 ? fmt.width : 0;
-    if (actual_width==640) (void)control.RestoreVgaCfaBeforeBuffers();
     std::lock_guard<std::mutex> lock(state_mutex);
     sample.boot_rc=rc; sample.boot_resolution=s.resolution;
     sample.resolution_default=default_width;
