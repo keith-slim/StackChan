@@ -18,8 +18,11 @@ int main() {
     assert(Choose(start + 600000, start, 1200).discard == 0);
     assert(Choose(start + 600001, start, 1200).discard == 1);
     assert(Choose(start + 400000, start, 750).discard == 1);
-    assert(PoseTime(start, start + 100000) == start + 50000);
-    assert(PoseTime(start, start + 150000) == start + 75000);
+    assert(RecentQueue(start+150000,start));
+    assert(!RecentQueue(start+150001,start));
+    assert(!RecentQueue(start,-1));
+    assert(PoseTime(start, start + 100000) == start + 100000);
+    assert(PoseTime(start, start + 150000) == start + 150000);
     assert(PoseTime(start, start + 150001) == -1);
     assert(PoseTime(-1, start) == -1);
     assert(PoseTime(start, start - 1) == -1);

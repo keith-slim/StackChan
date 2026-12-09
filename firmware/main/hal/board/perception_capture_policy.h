@@ -22,12 +22,15 @@ constexpr Plan Choose(int64_t now, int64_t previous_capture_us,
     }
     return {1, now};
 }
-// Only use a short, bounded DVP interval for pose compensation. A queued
-// image can be much older; never claim an exact exposure time in that case.
+// Use only a short, bounded DVP interval. In particular, never skip a
+// discard merely to increase FPS if the queued MJPEG image is old.
 inline constexpr int64_t kMaxPoseWindowUs = 150000;
+constexpr bool RecentQueue(int64_t now, int64_t queued_us) {
+    return queued_us >= 0 && now >= queued_us && now-queued_us <= kMaxPoseWindowUs;
+}
 constexpr int64_t PoseTime(int64_t queued_us, int64_t dequeued_us) {
-    if (queued_us < 0 || dequeued_us < queued_us ||
-        dequeued_us - queued_us > kMaxPoseWindowUs) return -1;
-    return queued_us + (dequeued_us - queued_us) / 2;
+    // DQBUF is the latest possible acquisition boundary, not exposure time.
+    // Compensation removes only motion after that conservative boundary.
+    return RecentQueue(dequeued_us,queued_us) ? dequeued_us : -1;
 }
 } // namespace stackchan::perception_capture

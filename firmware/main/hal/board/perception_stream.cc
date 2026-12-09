@@ -191,7 +191,9 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         const bool same_policy = previous.frame && previous.SamePolicy(context);
         // RAW VGA retains the proven discard policy. MJPEG can reuse one
         // queued image within half its existing freshness budget.
-        const auto previous_us = same_policy &&
+        const bool recent_queue = !video.mjpeg ||
+            stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
+        const auto previous_us = same_policy && recent_queue &&
             (video.mjpeg || !transport::Large(previous.width,previous.height))
             ? previous.camera.capture_started_us : -1;
         previous_capture_ = {};
