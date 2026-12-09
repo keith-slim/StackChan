@@ -70,14 +70,16 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
     int64_t image_started_us = now;
     if (discard < 0) {
         const auto plan = stackchan::perception_capture::Choose(now,
-            flush ? -1 : previous_capture_us,
+            (flush || CaptureBufferCount() > 1) ? -1 : previous_capture_us,
             stackchan::perception_transport::AgeMs(frame_.width, frame_.height));
-        discard = plan.discard;
+        // Two buffers can contain two old images. The copy fallback must
+        // discard both before claiming the established request-time bound.
+        discard = CaptureBufferCount() > 1 ? std::max(plan.discard, 2) : plan.discard;
         image_started_us = plan.image_started_us;
     }
     // One queued frame plus the frame that may straddle the mode correction.
     // Keep this one-time flush pending until a complete capture succeeds.
-    if (flush) discard = std::max(discard, 2);
+    if (flush) discard = std::max(discard, CaptureBufferCount() > 1 ? 3 : 2);
     if (timing) {
         timing->capture_started_us = now;
         timing->image_started_us = image_started_us;
