@@ -14,4 +14,13 @@ int main() {
     // A reused image ages from the prior capture, not this request.
     assert(stackchan::stage1::IsPerceptionFresh(1700, short_gap.image_started_us / 1000));
     assert(!stackchan::stage1::IsPerceptionFresh(1751, short_gap.image_started_us / 1000));
+    // VGA MJPEG may reuse a queue bounded by half of its existing age limit.
+    assert(Choose(start + 600000, start, 1200).discard == 0);
+    assert(Choose(start + 600001, start, 1200).discard == 1);
+    assert(Choose(start + 400000, start, 750).discard == 1);
+    assert(PoseTime(start, start + 100000) == start + 50000);
+    assert(PoseTime(start, start + 150000) == start + 75000);
+    assert(PoseTime(start, start + 150001) == -1);
+    assert(PoseTime(-1, start) == -1);
+    assert(PoseTime(start, start - 1) == -1);
 }

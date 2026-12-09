@@ -1,5 +1,6 @@
 #include "stackchan_camera.h"
 #include "perception_capture_policy.h"
+#include "perception_transport_policy.h"
 #include "assets/assets.h"
 #include "hal_bridge.h"
 #include <hal/drivers/GC0308/GC0308_Control.h>
@@ -69,7 +70,8 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
     int64_t image_started_us = now;
     if (discard < 0) {
         const auto plan = stackchan::perception_capture::Choose(now,
-            flush ? -1 : previous_capture_us);
+            flush ? -1 : previous_capture_us,
+            stackchan::perception_transport::AgeMs(frame_.width, frame_.height));
         discard = plan.discard;
         image_started_us = plan.image_started_us;
     }
@@ -81,8 +83,16 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
         timing->image_started_us = image_started_us;
         timing->discarded_frames = static_cast<unsigned>(discard);
     }
-    const bool captured = CaptureFrame(preview, discard, reuse_aligned_frame);
-    if (captured) image_mode_check_pending_ = false;
+    CaptureWindow window;
+    const bool captured = CaptureFrame(preview, discard, reuse_aligned_frame, timing ? &window : nullptr);
+    if (captured) {
+        image_mode_check_pending_ = false;
+        if (timing) {
+            timing->queued_us = window.queued_us;
+            timing->dequeued_us = window.dequeued_us;
+            timing->requeued_us = window.requeued_us;
+        }
+    }
     return captured;
 }
 
