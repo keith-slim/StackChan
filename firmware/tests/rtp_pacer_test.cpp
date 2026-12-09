@@ -57,5 +57,32 @@ int main() {
     assert(waits==29);
     p.BeginFrame();
     assert(p.BeforePacket()==0);
+    // QVGA does not consume wait credit, even on a slow send.
+    p.Reset(); p.BeginFrame(false);
+    uint32_t credit=0;
+    p.AccountApi(50000); p.AccountWait(10000); Burst(p);
+    assert(p.BeforePacket(&credit)==1000 && credit==0);
+    // VGA credits only actual elapsed time above the short-call threshold.
+    p.Reset(); p.BeginFrame(true);
+    p.AccountApi(400); p.AccountApi(800); p.AccountWait(200);
+    Burst(p);
+    assert(p.BeforePacket(&credit)==500 && credit==500);
+    Burst(p);
+    assert(p.BeforePacket(&credit)==1000 && credit==500);
+    // Pressure still increases the adaptive gap. Retry time can cover it,
+    // but excess credit must not carry into the next burst or frame.
+    p.OnPressure(); p.AccountWait(50000); Burst(p);
+    assert(p.BeforePacket(&credit)==0 && credit==1750);
+    Burst(p);
+    assert(p.BeforePacket(&credit)==1250 && credit==1750);
+    p.AccountWait(50000); p.BeginFrame(true); Burst(p);
+    assert(p.BeforePacket(&credit)==1250 && credit==1750);
+    p.AccountWait(50000); p.BeginFrame(false); Burst(p);
+    assert(p.BeforePacket(&credit)==1250 && credit==1750);
+    p.Reset(); p.BeginFrame(true);
+    // End of frame: no credit is consumed for a trailing burst gap.
+    for(unsigned i=0;i<4;++i) { assert(p.BeforePacket()==0); p.OnSent(); p.AccountWait(2000); }
+    p.BeginFrame(true); Burst(p);
+    assert(p.BeforePacket(&credit)==1000 && credit==1750);
     std::cout<<"RTP pacer tests passed\n";
 }
