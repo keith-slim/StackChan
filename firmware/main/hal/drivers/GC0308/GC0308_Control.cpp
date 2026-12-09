@@ -1,4 +1,5 @@
 #include "GC0308_Control.h"
+#include "esp_video_ioctl.h"
 #include <cerrno>
 #include <sys/ioctl.h>
 
@@ -194,19 +195,37 @@ int GC0308_Control::RestoreSettings(const Settings& settings) {
     return settings.auto_exposure ? 0 : SetExposureLines(settings.exposure_lines);
 }
 
-int GC0308_Control::GetFormat(esp_cam_sensor_format_t& format) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+namespace {
+int GetNativeFormat(int fd, esp_cam_sensor_format_t& format) {
     esp_cam_sensor_format_t value{};
-    int rc = Ioctl(fd_, VIDIOC_G_SENSOR_FMT, &value);
+    const int rc = Ioctl(fd, VIDIOC_G_SENSOR_FMT, &value);
     if (!rc) format = value;
     return rc;
 }
-int GC0308_Control::EnumerateFormat(uint32_t index, esp_cam_sensor_format_t& format) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+int EnumerateNativeFormat(int fd, uint32_t index, esp_cam_sensor_format_t& format) {
     struct v4l2_sensor_format_enum entry{};
     entry.index = index;
-    int rc = Ioctl(fd_, VIDIOC_ENUM_SENSOR_FMT, &entry);
+    const int rc = Ioctl(fd, VIDIOC_ENUM_SENSOR_FMT, &entry);
     if (!rc) format = entry.format;
+    return rc;
+}
+GC0308_Control::Format DescribeFormat(const esp_cam_sensor_format_t& format) {
+    return {format.width, format.height, format.fps,
+            static_cast<int>(format.format), static_cast<int>(format.port), format.xclk};
+}
+}
+int GC0308_Control::GetFormat(Format& format) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    esp_cam_sensor_format_t value{};
+    const int rc = GetNativeFormat(fd_, value);
+    if (!rc) format = DescribeFormat(value);
+    return rc;
+}
+int GC0308_Control::EnumerateFormat(uint32_t index, Format& format) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    esp_cam_sensor_format_t value{};
+    const int rc = EnumerateNativeFormat(fd_, index, value);
+    if (!rc) format = DescribeFormat(value);
     return rc;
 }
 int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
@@ -215,13 +234,13 @@ int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
     int rc = VerifySensor();
     if (rc) return rc;
     esp_cam_sensor_format_t current{};
-    if ((rc = GetFormat(current))) return rc;
+    if ((rc = GetNativeFormat(fd_, current))) return rc;
     const int width = resolution == Resolution::VGA ? 640 : 320;
     const int height = resolution == Resolution::VGA ? 480 : 240;
     if (current.width == width && current.height == height) return 0;
     for (uint32_t index = 0; index < 32; ++index) {
         esp_cam_sensor_format_t candidate{};
-        rc = EnumerateFormat(index, candidate);
+        rc = EnumerateNativeFormat(fd_, index, candidate);
         if (rc) return rc == -EINVAL ? -ENOTSUP : rc;
         if (candidate.width != width || candidate.height != height ||
             candidate.format != current.format || candidate.port != current.port ||
@@ -231,14 +250,14 @@ int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
         rc=Ioctl(fd_, VIDIOC_S_SENSOR_FMT, &candidate);
         esp_cam_sensor_format_t actual{};
         if (!rc) {
-            rc=GetFormat(actual);
+            rc=GetNativeFormat(fd_, actual);
             if (!rc && actual.width==width && actual.height==height &&
                 actual.format==candidate.format && actual.port==candidate.port) return 0;
             if (!rc) rc=-EIO;
         }
         // A failed sensor write can leave some registers programmed.
         // Restore the complete original mode, not just the metadata.
-        if (Ioctl(fd_,VIDIOC_S_SENSOR_FMT,&current) || GetFormat(actual) ||
+        if (Ioctl(fd_,VIDIOC_S_SENSOR_FMT,&current) || GetNativeFormat(fd_, actual) ||
             actual.width!=current.width || actual.height!=current.height ||
             actual.format!=current.format || actual.port!=current.port) return kUnsafeFormat;
         return rc;

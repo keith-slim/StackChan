@@ -149,12 +149,12 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle) {
     out.apply_rc=need_apply ? -EAGAIN : 0;
     out.camera_rc = camera->WithSensorControl([&](GC0308_Control& control) {
         int rc;
-        esp_cam_sensor_format_t fmt{};
+        GC0308_Control::Format fmt{};
         if ((rc = control.GetFormat(fmt))) return rc;
         out.width=fmt.width; out.height=fmt.height; out.fps=fmt.fps; out.format=static_cast<int>(fmt.format);
         out.vga_supported = out.qvga_supported = 0;
         for (uint32_t i=0;i<32;++i) {
-            esp_cam_sensor_format_t f{};
+            GC0308_Control::Format f{};
             if (control.EnumerateFormat(i,f)) break;
             if (f.format != fmt.format || f.port != fmt.port || f.xclk != fmt.xclk) continue;
             if (f.width==640 && f.height==480) out.vga_supported=1;

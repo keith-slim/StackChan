@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <mutex>
-#include "esp_video_ioctl.h"
 
 // Non-owning extension of the already initialized GC0308 video driver.
 // All results are 0 on success or negative errno on failure.
@@ -11,6 +10,12 @@ class GC0308_Control {
 public:
     enum class Resolution { QVGA, VGA };
     static constexpr int kUnsafeFormat = -10000; // mode rollback failed; do not stream
+    // Only metadata crosses the public boundary. Vendor format descriptors
+    // (including register table pointers) stay in the implementation file.
+    struct Format {
+        int width = 0, height = 0, fps = 0;
+        int format = 0, port = 0, xclk = 0;
+    };
     struct Settings {
         uint8_t target_y = 0;
         uint8_t global_gain = 0; // Q2.4, 0x10 = 1x
@@ -43,8 +48,8 @@ public:
     int ReadSettings(Settings& settings);
     int RestoreSettings(const Settings& settings);
 
-    int GetFormat(esp_cam_sensor_format_t& format);
-    int EnumerateFormat(uint32_t index, esp_cam_sensor_format_t& format);
+    int GetFormat(Format& format);
+    int EnumerateFormat(uint32_t index, Format& format);
     // Only before REQBUFS/STREAMON, with exclusive ownership. Never tears down
     // a running stream. Retains the current pixel format and DVP interface.
     int SelectResolutionBeforeBuffers(Resolution resolution);
