@@ -810,7 +810,7 @@ private:
             .dvp = &dvp_config,
         };
 
-        camera_ = new StackChanCamera(video_config, stackchan::stage1::sensors::BeforeCameraBuffers);
+        camera_ = new StackChanCamera(video_config, stackchan::stage1::sensors::BeforeCameraBuffers, 1000);
         camera_->SetStorageMutex(&camera_storage_mutex_);
         camera_->SetHMirror(false);
     }

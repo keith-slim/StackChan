@@ -52,6 +52,7 @@ constexpr Rule kRules[] = {
     {"[EVENT] ", Group::Events, Category::Lifecycle},
     {"[SERVO_EVENT] ", Group::Servo, Category::Lifecycle},
     {"[SENSOR] ", Group::Servo, Category::Sensors},
+    {"[CAMERA_FAULT] ", Group::Servo, Category::Sensors},
     {"[SENSOR_VISION] ", Group::Servo, Category::Sensors},
     {"State: %s -> %s", Group::Events, Category::Conversation},
     {"Wake word detected:", Group::Events, Category::Conversation},

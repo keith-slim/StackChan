@@ -121,20 +121,28 @@ int GC0308_Control::RestoreVgaCfaBeforeBuffers() {
     constexpr uint8_t reg=0x14, mask=0x30, expected=0x10;
     uint8_t before=0, actual=0;
     rc=ReadPageZero(reg,before);
-    if (!rc) {
-        actual=before;
-        const auto wanted=static_cast<uint8_t>((before & ~mask) | expected);
-        if (wanted!=before) {
-            rc=WriteRaw(reg,wanted);
-            if (!rc) rc=ReadRaw(reg,actual);
-            if (!rc && actual!=wanted) rc=-EIO;
+    if (rc) {
+        ESP_LOGW("GC0308","[SENSOR] cfa VGA phase=read_before rc=%d",rc);
+        return rc;
+    }
+    actual=before;
+    const auto wanted=static_cast<uint8_t>((before & ~mask) | expected);
+    const bool write_needed=wanted!=before;
+    const char* phase="unchanged";
+    if (write_needed) {
+        phase="write";
+        rc=WriteRaw(reg,wanted);
+        if (!rc) {
+            phase="readback";
+            rc=ReadRaw(reg,actual);
+            if (!rc) {
+                phase=actual==wanted ? "verified" : "mismatch";
+                if (actual!=wanted) rc=-EIO;
+            }
         }
     }
-    if (rc) {
-        ESP_LOGW("GC0308","[SENSOR] cfa VGA rc=%d",rc);
-    } else {
-        ESP_LOGI("GC0308","[SENSOR] cfa VGA orient14=%02x->%02x rc=0",unsigned(before),unsigned(actual));
-    }
+    ESP_LOGI("GC0308","[SENSOR] cfa VGA phase=%s before=%02x wanted=%02x actual=%02x rc=%d",
+        phase,unsigned(before),unsigned(wanted),unsigned(actual),rc);
     return rc;
 }
 int GC0308_Control::GetAverageLuma(uint8_t& value) {
