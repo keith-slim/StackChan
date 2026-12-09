@@ -178,6 +178,13 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
     using Action = transport::Action;
     context.quality = stackchan::stage1::SettingsManager::PerceptionJpegQuality();
     auto& raw = mjpeg_raw_;
+    // Any early exit other than a staged raw capture returns the DMA loan.
+    // Copied fallback buffers are retained for reuse.
+    struct ReleaseUnstaged {
+        StackChanCamera::RawFrame& raw;
+        const Stage& stage;
+        ~ReleaseUnstaged() { if (stage != Stage::Captured) raw.ReleaseBorrowed(); }
+    } release_unstaged{raw, stage_};
     stackchan::rtp_jpeg::Frame compressed;
     const auto eligible = [&](const Context& frame) {
         return !stop_requested.load(std::memory_order_acquire) &&
@@ -205,17 +212,18 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         if (action == Action::Encode) {
             stackchan::perception::MjpegEncoder::Timing jpeg_timing;
             const auto encode_start = esp_timer_get_time();
-            const auto* failure = mjpeg_encoder_.Encode(raw.data.get(),raw.size,raw.width,raw.height,
+            const auto* failure = mjpeg_encoder_.Encode(raw.Pixels(),raw.size,raw.width,raw.height,
                 raw.format,context.quality,compressed,jpeg_timing);
             const auto encode_ms = static_cast<unsigned long>((esp_timer_get_time()-encode_start)/1000);
             stats_.Jpeg(context.quality,compressed.size,encode_ms,jpeg_timing.process_us,
                         jpeg_timing.copy_us,jpeg_timing.reuse,!failure,jpeg_timing.mode,jpeg_timing.fallback);
             if(failure) ESP_LOGW(kTag,"[TRACK_JPEG] n=%lu q=%d enc=%lu result=%s",
                 context.frame,context.quality,encode_ms,failure);
-            if (failure || !eligible(context) || !fresh(context)) {
+            const bool returned = raw.ReleaseBorrowed();
+            if (failure || !returned || !eligible(context) || !fresh(context)) {
                 ClearPrepared();
                 context.camera.result = diag.stop = failure ? failure :
-                    (!eligible(context) ? "policy_change" : "stale_jpeg");
+                    (!returned ? "camera_qbuf" : (!eligible(context) ? "policy_change" : "stale_jpeg"));
                 return SendResult::CaptureFailed;
             }
             context.bytes = compressed.size+128;
@@ -260,8 +268,8 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
             const auto previous_us = same_policy && recent_queue
                 ? previous.camera.capture_started_us : -1;
-            if (!camera.CaptureRaw(raw,&context.camera,previous_us)) {
-                diag.stop = "capture"; return SendResult::CaptureFailed;
+            if (!camera.CaptureRaw(raw,&context.camera,previous_us,false,!prefetch_.Active())) {
+                diag.stop = context.camera.result; return SendResult::CaptureFailed;
             }
         }
         if (context.camera.image_started_us >= 0 &&
@@ -282,9 +290,10 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         if (!eligible(context)) {
             context.camera.result=diag.stop="policy_change"; return SendResult::CaptureFailed;
         }
-        // One bounded QVGA look-ahead slot; VGA retains its reply gate and
-        // original serial capture path. Never hold the DVP buffer in JPEG.
-        if(raw.width==320 && raw.height==240 && mjpeg_encoder_.Ready() &&
+        // With a loan the second DVP buffer captures concurrently in hardware.
+        // Only the copied fallback needs the existing software producer.
+        // VGA retains its reply gate and original serial capture path.
+        if(!raw.HasBorrowed() && raw.width==320 && raw.height==240 && mjpeg_encoder_.Ready() &&
             prefetch_.Schedule(camera,raw,context.generation,context.camera.requeued_us,
                 context.camera.capture_started_us,last_capture_us_+stackchan::perception_rate::IntervalUs(
                     stackchan::stage1::SettingsManager::PerceptionFps()),stop_requested))

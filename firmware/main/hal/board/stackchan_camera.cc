@@ -52,7 +52,7 @@ bool StackChanCamera::StreamCaptures()
 // frame and camera service ownership already held. Mode tables can reset
 // orientation/CFA, so verify after STREAMON and before exposing any frame.
 bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTiming* timing,
-                                         int64_t previous_capture_us, bool reuse_aligned_frame) {
+                                         int64_t previous_capture_us, bool reuse_aligned_frame, BorrowedFrame* loan) {
     if (VideoFd() < 0 || CaptureRecoveryPending()) return false;
     const bool flush = image_mode_check_pending_;
     if (flush) {
@@ -68,7 +68,11 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
     }
     const auto now = esp_timer_get_time();
     int64_t image_started_us = now;
-    if (discard < 0) {
+    if (loan) {
+        // The driver's per-buffer QBUF bound, not the previous request, is
+        // the freshness authority for a loan from a two-buffer queue.
+        discard = 0;
+    } else if (discard < 0) {
         const auto plan = stackchan::perception_capture::Choose(now,
             (flush || CaptureBufferCount() > 1) ? -1 : previous_capture_us,
             stackchan::perception_transport::AgeMs(frame_.width, frame_.height));
@@ -86,7 +90,9 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
         timing->discarded_frames = static_cast<unsigned>(discard);
     }
     CaptureWindow window;
-    const bool captured = CaptureFrame(preview, discard, reuse_aligned_frame, timing ? &window : nullptr);
+    const bool captured = loan
+        ? BorrowCaptureFrame(discard, stackchan::perception_capture::kMaxPoseWindowUs, *loan, window)
+        : CaptureFrame(preview, discard, reuse_aligned_frame, timing ? &window : nullptr);
     if (captured) {
         image_mode_check_pending_ = false;
         if (timing) {
@@ -95,6 +101,11 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
             timing->requeued_us = window.requeued_us;
             timing->wait_us = window.wait_us;
             timing->buffer_us = window.buffer_us;
+            if (loan) {
+                timing->zero_copy = true;
+                timing->discarded_frames = window.extra_discarded;
+                timing->image_started_us = std::min(now, window.queued_us);
+            }
             // Retain the established conservative image age. QBUF/DQBUF
             // measure driver transfer bounds, not sensor exposure.
         }
@@ -103,7 +114,7 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
 }
 
 bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
-                                           RawFrame* reuse_frame, int64_t previous_capture_us, bool try_only)
+                                           RawFrame* reuse_frame, int64_t previous_capture_us, bool try_only, bool allow_borrow)
 {
     if (timing) *timing = {};
     auto stage_started = esp_timer_get_time();
@@ -145,6 +156,8 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
         if (timing) timing->result = try_only ? "prefetch_busy" : "camera_lease";
         return false;
     }
+    const bool borrow = allow_borrow && !try_only && reuse_frame && CanBorrowCapture();
+    if (borrow) *reuse_frame = RawFrame{};
     // Lend the streaming owner's spare allocation only while holding all
     // existing locks. The public camera/Explain frame is never overwritten.
     // CaptureFrame validates length/alignment before overwriting the spare.
@@ -171,9 +184,10 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
                 current = saved;
             }
         }
-    } restore(frame_, reuse_frame);
+    } restore(frame_, borrow ? nullptr : reuse_frame);
     const bool captured = CaptureModeChecked(false, -1, timing,
-        reuse_frame ? previous_capture_us : -1, reuse_frame != nullptr);
+        reuse_frame ? previous_capture_us : -1, reuse_frame && !borrow,
+        borrow ? &reuse_frame->dma : nullptr);
     if (timing) timing->capture_ms = lap();
     if (!captured) {
         if (timing && std::strcmp(timing->result, "image_mode") != 0) timing->result = "capture";
@@ -204,9 +218,22 @@ bool StackChanCamera::CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t qua
     return encoded;
 }
 
-bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t previous_capture_us, bool try_only)
+bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t previous_capture_us,
+                                 bool try_only, bool allow_borrow)
 {
+    if (!raw.ReleaseBorrowed()) {
+        raw = RawFrame{};
+        if (timing) { *timing = {}; timing->result = "camera_qbuf"; }
+        return false;
+    }
     const bool ok = CaptureForPerception([&] {
+        if (raw.HasBorrowed()) {
+            raw.size = raw.dma.Size();
+            raw.width = frame_.width;
+            raw.height = frame_.height;
+            raw.format = raw.dma.Format();
+            return true;
+        }
         if (!frame_.data || !frame_.len || frame_.len > 1024 * 1024) return false;
         raw.size = frame_.len;
         raw.width = frame_.width;
@@ -217,7 +244,7 @@ bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t p
         raw.data.reset(frame_.data);
         frame_.data = nullptr;
         return true;
-    }, "raw_transfer", timing, &raw, previous_capture_us, try_only);
+    }, "raw_transfer", timing, &raw, previous_capture_us, try_only, allow_borrow);
     if (!ok && !(try_only && timing && std::strcmp(timing->result,"prefetch_busy")==0)) raw = RawFrame{};
     return ok;
 }
@@ -236,6 +263,7 @@ int StackChanCamera::RecoverIfIdle() {
     if (!AcquireCamera(lease)) return -EBUSY;
     if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
     if (!RecoveryPending()) return 0;
+    if (CaptureBufferBorrowed()) return -EBUSY;
     stackchan::stage1::InvalidatePerception();
     const int rc = RecoverCapture();
     if (!rc) image_mode_check_pending_ = true;
@@ -260,6 +288,7 @@ int StackChanCamera::WithSensorControl(const std::function<int(GC0308_Control&)>
 
 int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
     if (width != 320 && width != 640) return -EINVAL;
+    if (CaptureBufferBorrowed()) return -EBUSY;
     if (!hal_bridge::is_xiaozhi_idle() || stackchan::low_battery::Active()) return -EAGAIN;
     const int height = width == 640 ? 480 : 240;
     GC0308_Control::Format current{};

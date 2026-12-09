@@ -13,8 +13,8 @@
 #include <freertos/idf_additions.h>
 
 namespace stackchan::perception_capture {
-// A single optional producer slot. The camera still owns its one DVP MMAP
-// buffer; CaptureRaw returns a PSRAM copy and releases every camera/SD lock.
+// A single optional producer slot for the copied-frame fallback. Hardware
+// double buffering handles look-ahead directly on the DMA-loan path.
 // The consumer never accesses the producer's storage until Ready is published.
 class Prefetch {
 public:
@@ -22,6 +22,7 @@ public:
     ~Prefetch() { Close(); }
     Prefetch(const Prefetch&)=delete;
     Prefetch& operator=(const Prefetch&)=delete;
+    bool Active() const { return task_ != nullptr; }
     bool Busy() const { return state_.load(std::memory_order_acquire)!=Idle; }
     bool Ready() const { return state_.load(std::memory_order_acquire)==Done; }
     bool Schedule(StackChanCamera& camera,const StackChanCamera::RawFrame& current,

@@ -35,12 +35,16 @@ public:
         int64_t queued_us = -1, dequeued_us = -1, requeued_us = -1;
         unsigned discarded_frames = 0;
         unsigned long wait_us = 0, buffer_us = 0;
-        bool prefetched = false;
+        bool prefetched = false, zero_copy = false;
     };
     bool CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing = nullptr);
 
     struct RawFrame {
         std::unique_ptr<uint8_t, decltype(&heap_caps_free)> data{nullptr, &heap_caps_free};
+        BorrowedFrame dma;
+        bool HasBorrowed() const { return dma.Pixels() != nullptr; }
+        const uint8_t* Pixels() const { return HasBorrowed() ? dma.Pixels() : data.get(); }
+        bool ReleaseBorrowed() { return dma.Reset(); }
         size_t size = 0;
         int width = 0, height = 0;
         uint32_t format = 0;
@@ -49,7 +53,7 @@ public:
     // aligned storage reuse. Failure leaves raw empty except a skipped
     // try-only request (prefetch_busy), which preserves its spare.
     bool CaptureRaw(RawFrame& raw, CaptureTiming* timing = nullptr, int64_t previous_capture_us = -1,
-                    bool try_only = false);
+                    bool try_only = false, bool allow_borrow = false);
 
     auto TryLockFrame()
     {
@@ -78,8 +82,9 @@ public:
 private:
     // Negative discard selects the existing perception freshness policy.
     bool CaptureModeChecked(bool preview, int discard, CaptureTiming* timing = nullptr,
-                             int64_t previous_capture_us = -1, bool reuse_aligned_frame = false);
+                             int64_t previous_capture_us = -1, bool reuse_aligned_frame = false,
+                             BorrowedFrame* loan = nullptr);
     bool CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
                               RawFrame* reuse_frame = nullptr, int64_t previous_capture_us = -1,
-                              bool try_only = false);
+                              bool try_only = false, bool allow_borrow = false);
 };

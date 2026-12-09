@@ -71,6 +71,7 @@ private:
     stackchan::rtp_jpeg::Frame prepared_jpeg_{};
     stackchan::perception_transport::Stage stage_ = stackchan::perception_transport::Stage::Empty;
     void ClearPrepared() {
+        mjpeg_raw_.ReleaseBorrowed();
         prepared_ = {};
         prepared_jpeg_ = {};
         stage_ = stackchan::perception_transport::Stage::Empty;
@@ -80,8 +81,8 @@ private:
     stackchan::perception::RtpPacer pacer_;
     stackchan::perception::MjpegEncoder mjpeg_encoder_;
     stackchan::perception_diag::FrameStats stats_;
-    // Current aligned PSRAM input, plus an optional single producer slot.
-    // Encoding never owns a DMA buffer or a camera/SD lock.
+    // Either a scoped DVP loan or aligned copied PSRAM input. The loan
+    // lasts only through JPEG; no camera/SD lock spans the encode.
     StackChanCamera::RawFrame mjpeg_raw_;
     struct PaceWindow {
         int64_t started_us = -1;
