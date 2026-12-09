@@ -55,6 +55,9 @@ private:
     stackchan::perception::RetryWait retry_wait_;
     stackchan::perception::RtpPacer pacer_;
     stackchan::perception::MjpegEncoder mjpeg_encoder_;
+    // MJPEG retains one aligned PSRAM input across frames; RAW remains
+    // transient. No DMA buffer or camera lock is retained during encoding.
+    StackChanCamera::RawFrame mjpeg_raw_;
     struct PaceWindow {
         int64_t started_us = -1;
         uint32_t frames = 0, sent = 0, pressure = 0, waits = 0;

@@ -45,6 +45,7 @@ void PerceptionStream::Close()
     ReportPace(true);
     pacer_.Reset();
     mjpeg_encoder_.Reset();
+    mjpeg_raw_ = {};
     contexts_ = {};
     last_monitor_.clear();
     last_capture_us_ = -1;
@@ -119,9 +120,10 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
 {
     context.started_us=esp_timer_get_time();
     last_capture_us_=context.started_us;
-    StackChanCamera::RawFrame raw;
+    StackChanCamera::RawFrame transient;
     const auto video=stackchan::stage1::SettingsManager::PerceptionVideo();
-    if(!video.mjpeg) mjpeg_encoder_.Reset();
+    if(!video.mjpeg) { mjpeg_encoder_.Reset(); mjpeg_raw_ = {}; }
+    auto& raw = video.mjpeg ? mjpeg_raw_ : transient;
     // A buffered image may have been acquired just after the preceding
     // capture. Never reuse it across a conversation/policy transition.
     const bool same_policy = previous_capture_.frame &&
@@ -171,7 +173,8 @@ PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& c
                  jpeg_timing.alloc_us,jpeg_timing.copy_us,jpeg_timing.open_us,
                  jpeg_timing.process_us,jpeg_timing.parse_us,jpeg_timing.reuse);
         if(failure) { context.camera.result=diag.stop=failure; return SendResult::CaptureFailed; }
-        raw.data.reset(); // Free RAW allocation before Wi-Fi transmission.
+        // Retain only this aligned PSRAM input for the next capture.
+        // The encoder owns its separate output; neither is DMA memory.
         context.bytes=compressed.size+128; context.format=stackchan::rtp_jpeg::kFourcc;
         if(stop_requested.load(std::memory_order_acquire) ||
            context.generation!=stackchan::stage1::PerceptionGeneration()) {

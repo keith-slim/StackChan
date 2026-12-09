@@ -51,7 +51,7 @@ bool StackChanCamera::StreamCaptures()
 // frame and camera service ownership already held. Mode tables can reset
 // orientation/CFA, so verify after STREAMON and before exposing any frame.
 bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTiming* timing,
-                                         int64_t previous_capture_us) {
+                                         int64_t previous_capture_us, bool reuse_aligned_frame) {
     if (VideoFd() < 0 || CaptureRecoveryPending()) return false;
     const bool flush = image_mode_check_pending_;
     if (flush) {
@@ -81,13 +81,13 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
         timing->image_started_us = image_started_us;
         timing->discarded_frames = static_cast<unsigned>(discard);
     }
-    const bool captured = CaptureFrame(preview, discard);
+    const bool captured = CaptureFrame(preview, discard, reuse_aligned_frame);
     if (captured) image_mode_check_pending_ = false;
     return captured;
 }
 
 bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process, const char* failure, CaptureTiming* timing,
-                                           bool preserve_frame, int64_t previous_capture_us)
+                                           RawFrame* reuse_frame, int64_t previous_capture_us)
 {
     if (timing) *timing = {};
     auto stage_started = esp_timer_get_time();
@@ -110,22 +110,23 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
         if (timing) timing->result = "camera_lease";
         return false;
     }
-    // RAW tracking takes ownership of its captured buffer. Preserve the
-    // previous camera frame for ordinary Capture/Explain and LAN users.
-    // This guard is destroyed before the camera/storage locks are released,
-    // including on a failed capture that allocated a partial frame.
+    // Lend the streaming owner's spare allocation only while holding all
+    // existing locks. The public camera/Explain frame is never overwritten.
+    // CaptureFrame validates length/alignment before overwriting the spare.
     struct FrameRestore {
         FrameBuffer& current;
         const bool enabled;
         FrameBuffer saved;
-        FrameRestore(FrameBuffer& frame, bool preserve)
-            : current(frame), enabled(preserve), saved(preserve ? frame : FrameBuffer{})
+        FrameRestore(FrameBuffer& frame, RawFrame* spare)
+            : current(frame), enabled(spare != nullptr), saved(enabled ? frame : FrameBuffer{})
         {
-            if (enabled) {
-                current.data = nullptr;
-                current.len = 0;
+            if (spare) {
+                const bool compatible = spare->width == frame.width && spare->height == frame.height;
+                current.data = compatible ? spare->data.release() : nullptr;
+                current.len = current.data ? spare->size : 0;
                 current.format = 0;
-                // Keep width/height: CaptureFrame uses the configured size.
+                *spare = RawFrame{};
+                // Keep the configured width/height.
             }
         }
         ~FrameRestore()
@@ -135,9 +136,9 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
                 current = saved;
             }
         }
-    } restore(frame_, preserve_frame);
+    } restore(frame_, reuse_frame);
     const bool captured = CaptureModeChecked(false, -1, timing,
-        preserve_frame ? previous_capture_us : -1);
+        reuse_frame ? previous_capture_us : -1, reuse_frame != nullptr);
     if (timing) timing->capture_ms = lap();
     if (!captured) {
         if (timing && std::strcmp(timing->result, "image_mode") != 0) timing->result = "capture";
@@ -170,8 +171,7 @@ bool StackChanCamera::CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t qua
 
 bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t previous_capture_us)
 {
-    raw = RawFrame{};
-    return CaptureForPerception([&] {
+    const bool ok = CaptureForPerception([&] {
         if (!frame_.data || !frame_.len || frame_.len > 1024 * 1024) return false;
         raw.size = frame_.len;
         raw.width = frame_.width;
@@ -182,7 +182,9 @@ bool StackChanCamera::CaptureRaw(RawFrame& raw, CaptureTiming* timing, int64_t p
         raw.data.reset(frame_.data);
         frame_.data = nullptr;
         return true;
-    }, "raw_transfer", timing, true, previous_capture_us);
+    }, "raw_transfer", timing, &raw, previous_capture_us);
+    if (!ok) raw = RawFrame{};
+    return ok;
 }
 
 int StackChanCamera::RecoverIfIdle() {
