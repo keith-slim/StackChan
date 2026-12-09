@@ -9,6 +9,7 @@ No second SCCB/I2C handle and no automatic light-based camera correction.
 - Exposure in line units (03 low four bits: high, 04: low). Manual writes require AEC off.
 - Read/restore the exposed settings. Restore is sequential and reports the first failure; after an error settings may be partially applied. Not a full sensor snapshot. Exposure is not manually restored with AEC on.
 - Get/enumerate sensor formats and select QVGA (320x240) or VGA (640x480), retaining pixel format, interface and XCLK.
+- Read-only page-0 color diagnostics (ISP 20/21, AWB 22 and 5A–5C, output 24, interpolation 68, edge 73/77, metering F7/F8, orientation 14). Only the existing page-select operation is written. When sensor log collection is enabled, diagnostics are sampled at its configured interval under the existing camera lease and logged as a separate [SENSOR] color line. Failure does not affect mode switching, camera initialization or normal measurements.
 - All methods return zero or negative errno; read outputs are updated only on success.
 
 ## Integration contract

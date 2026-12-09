@@ -32,6 +32,14 @@ public:
 
     int VerifySensor();
     int ReadRegister(uint8_t reg, uint8_t& value); // Page 0 only
+    // Page-0 diagnostics only; never change ISP, AWB, output or timing.
+    struct ColorDiagnostics {
+        uint8_t isp1=0, isp2=0, awb=0, output=0;
+        uint8_t red=0, green=0, blue=0;
+        uint8_t interpolation=0, edge=0, edge_gain=0;
+        uint8_t meter_x=0, meter_y=0, orientation=0;
+    };
+    int ReadColorDiagnostics(ColorDiagnostics& value);
     int GetAverageLuma(uint8_t& value);
     int GetTargetLuma(uint8_t& value);
     int SetTargetLuma(uint8_t value);

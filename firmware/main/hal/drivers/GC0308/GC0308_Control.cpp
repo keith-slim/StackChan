@@ -82,6 +82,30 @@ int GC0308_Control::ReadRegister(uint8_t reg, uint8_t& value) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return ReadPageZero(reg, value);
 }
+int GC0308_Control::ReadColorDiagnostics(ColorDiagnostics& value) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    int rc = PageZero();
+    if (rc) return rc;
+    ColorDiagnostics result{};
+    struct Register {
+        uint8_t address;
+        uint8_t ColorDiagnostics::* field;
+    };
+    static constexpr Register registers[] = {
+        {0x20, &ColorDiagnostics::isp1}, {0x21, &ColorDiagnostics::isp2},
+        {0x22, &ColorDiagnostics::awb}, {0x24, &ColorDiagnostics::output},
+        {0x5a, &ColorDiagnostics::red}, {0x5b, &ColorDiagnostics::green},
+        {0x5c, &ColorDiagnostics::blue}, {0x68, &ColorDiagnostics::interpolation},
+        {0x73, &ColorDiagnostics::edge}, {0x77, &ColorDiagnostics::edge_gain},
+        {0xf7, &ColorDiagnostics::meter_x}, {0xf8, &ColorDiagnostics::meter_y},
+        {0x14, &ColorDiagnostics::orientation},
+    };
+    for (const auto& reg : registers) {
+        if ((rc=ReadRaw(reg.address,result.*reg.field))) return rc;
+    }
+    value=result;
+    return 0;
+}
 int GC0308_Control::GetAverageLuma(uint8_t& value) {
     return ReadRegister(kAverage, value);
 }
