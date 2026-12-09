@@ -16,7 +16,7 @@ public:
     struct Timing {
         unsigned long alloc_us=0, copy_us=0, open_us=0, process_us=0, parse_us=0;
         unsigned reuse=0; // bit 0: encoder, bit 1: output, bit 2: alignment buffer
-        unsigned mode=0; // 0 mono, 1 dual task, 2 internal block
+        unsigned mode=0; // 0 mono, 1 reserved (legacy dual task), 2 internal block
         bool fallback=false;
     };
     MjpegEncoder()=default;
@@ -110,7 +110,7 @@ public:
     }
 
 private:
-    enum Mode : unsigned { Mono, Dual, Block };
+    enum Mode : unsigned { Mono=0, Block=2 };
     static constexpr uint32_t kInternal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     static bool HasReserve() {
         constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
@@ -127,29 +127,16 @@ private:
         cfg.subsampling=JPEG_SUBSAMPLE_420;
         cfg.quality=static_cast<uint8_t>(quality);
         cfg.task_enable=false;
-        // Only QVGA is experimental; keep existing VGA behavior. The
-        // published API does not specify an exact dual-task heap footprint.
+        // The dual-task codec is disabled: its entropy worker can panic
+        // during initialization or teardown. Keep the single-task block
+        // alternative and its existing memory guard.
         const bool qvga=width==320 && height==240;
-        if(allow_fast && qvga && HasReserve() &&
-           heap_caps_get_free_size(kInternal)>=48*1024 &&
-           heap_caps_get_largest_free_block(kInternal)>=24*1024) {
-            cfg.task_enable=true;
-            cfg.hfm_task_priority=2; // never raise audio/network priorities
-            cfg.hfm_task_core=1;     // main perception is pinned to Core0
-            jpeg_enc_handle_t opened=nullptr;
-            if(jpeg_enc_open(&cfg,&opened)==JPEG_ERR_OK && opened) {
-                encoder_=opened; mode_=Dual;
-                if(!HasReserve()) CloseEncoder();
-            }
-            if(!encoder_) cfg.task_enable=false;
-        }
         if(!encoder_) {
             jpeg_enc_handle_t opened=nullptr;
             cfg.task_enable=false;
             if(jpeg_enc_open(&cfg,&opened)!=JPEG_ERR_OK || !opened) return false;
             encoder_=opened; mode_=Mono;
-            // Block mode is a guarded alternative, not combined with the
-            // entropy task. Stage exactly one aligned block in internal RAM.
+            // Block mode stages exactly one aligned block in internal RAM.
             if(allow_fast && qvga && HasReserve()) {
                 const int block=jpeg_enc_get_block_size(encoder_);
                 if(block>0 && block%16==0 && bytes%static_cast<size_t>(block)==0 &&
