@@ -203,3 +203,8 @@ add_executable(person_search_policy_test person_search_policy_test.cpp)
 target_include_directories(person_search_policy_test PRIVATE ../main/stackchan/port_stage1)
 target_compile_features(person_search_policy_test PRIVATE cxx_std_17)
 add_test(NAME person_search_policy_test COMMAND person_search_policy_test)
+
+add_executable(perception_transport_policy_test perception_transport_policy_test.cpp)
+target_include_directories(perception_transport_policy_test PRIVATE ../main)
+target_compile_features(perception_transport_policy_test PRIVATE cxx_std_17)
+add_test(NAME perception_transport_policy_test COMMAND perception_transport_policy_test)

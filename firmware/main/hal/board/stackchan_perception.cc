@@ -447,7 +447,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         if (!stream.Take(result)) {
             if (stream.Due(esp_timer_get_time())) {
                 PerceptionStream::Context context;
-                context.frame = ++frame_number;
+                context.frame = stream.Pending() ? frame_number : ++frame_number;
                 context.state = loop_state;
                 context.generation = stackchan::stage1::PerceptionGeneration();
                 context.observe_only = loop_mode == ConversationPerceptionMode::ObserveOnly;
@@ -460,7 +460,14 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                               monitor_device.c_str(), monitor_session, context.frame, monitor_frame,
                               monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
                 stackchan::perception_diag::SendTiming send_diag;
-                const auto sent = stream.CaptureAndSend(*camera_, context, monitor_header, send_diag, stop_requested_);
+                const auto sent = stream.Advance(*camera_, context, monitor_header, send_diag, stop_requested_);
+                // Drain received results between stages before starting more
+                // expensive work. A pending image never grows into a queue.
+                if (sent == PerceptionStream::SendResult::Prepared) continue;
+                if (sent == PerceptionStream::SendResult::Waiting) {
+                    YieldWakeDoa();
+                    continue;
+                }
                 ESP_LOGI(kTag, "[TRACK_SEND] n=%lu state=%d result=%s sd=%lu lock=%lu lease=%lu cap=%lu copy=%lu send=%lu bytes=%lu width=%d height=%d fmt=%08lx discard=%u api_us=%lu api_max_us=%lu calls=%u wait_us=%lu pressure=%u stop=%s",
                          context.frame, static_cast<int>(context.state),
                          sent == PerceptionStream::SendResult::Sent ? "ok" :

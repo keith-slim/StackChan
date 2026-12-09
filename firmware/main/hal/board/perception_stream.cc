@@ -1,4 +1,5 @@
 #include "perception_stream.h"
+#include "perception_capture_policy.h"
 #include "perception_contention.h"
 #include "audio/contention_trace.h"
 #include "rtp_raw_packetizer.h"
@@ -44,6 +45,7 @@ void PerceptionStream::Close()
     }
     ReportPace(true);
     pacer_.Reset();
+    ClearPrepared();
     mjpeg_encoder_.Reset();
     mjpeg_raw_ = {};
     contexts_ = {};
@@ -111,80 +113,117 @@ void PerceptionStream::ReportPace(bool final)
 }
 
 bool PerceptionStream::Due(int64_t now) const {
-    if (large_gate_.until_us && large_gate_.Blocks(now, stackchan::stage1::PerceptionGeneration())) return false;
+    if (Pending()) return true;
+    const bool blocked = large_gate_.Blocks(now, stackchan::stage1::PerceptionGeneration());
+    const bool mjpeg = stackchan::stage1::SettingsManager::PerceptionVideo().mjpeg;
+    if (!transport::CaptureAllowed(blocked, mjpeg, large_gate_.frame != 0)) return false;
     return stackchan::perception_rate::Due(now, last_capture_us_,
         stackchan::stage1::SettingsManager::PerceptionFps());
 }
 
-PerceptionStream::SendResult PerceptionStream::CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested)
+PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested)
 {
-    context.started_us=esp_timer_get_time();
-    last_capture_us_=context.started_us;
+    using Stage = transport::Stage;
+    using Action = transport::Action;
     StackChanCamera::RawFrame transient;
-    const auto video=stackchan::stage1::SettingsManager::PerceptionVideo();
-    if(!video.mjpeg) { mjpeg_encoder_.Reset(); mjpeg_raw_ = {}; }
+    const auto video = stackchan::stage1::SettingsManager::PerceptionVideo();
+    context.mjpeg = video.mjpeg;
+    context.quality = video.mjpeg ? video.quality : 0;
     auto& raw = video.mjpeg ? mjpeg_raw_ : transient;
-    // A buffered image may have been acquired just after the preceding
-    // capture. Never reuse it across a conversation/policy transition.
-    const bool same_policy = previous_capture_.frame &&
-        previous_capture_.generation == context.generation &&
-        previous_capture_.state == context.state &&
-        previous_capture_.observe_only == context.observe_only &&
-        previous_capture_.was_searching == context.was_searching &&
-        previous_capture_.request_gaze == context.request_gaze;
-    // A large RAW frame needs the full freshness budget; do not reuse an
-    // older queued image after transmitting one.
-    const auto previous_us = same_policy && !transport::Large(previous_capture_.width, previous_capture_.height)
-        ? previous_capture_.camera.capture_started_us : -1;
-    previous_capture_ = {};
-    if(!camera.CaptureRaw(raw,&context.camera,previous_us)) { diag.stop="capture"; return SendResult::CaptureFailed; }
-    // Keep the original request start for a fresh capture. If the buffer
-    // was reused, include its conservative age in the 750ms result limit.
-    if (context.camera.image_started_us >= 0 &&
-        context.camera.image_started_us < context.started_us) {
-        context.started_us = context.camera.image_started_us;
-    }
-    context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
-    previous_capture_=context;
-    const bool large=transport::Large(raw.width,raw.height);
-    const uint32_t max_age_ms=transport::AgeMs(raw.width,raw.height);
-    if(!Connected()) return SendResult::Disconnected;
-    if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
-                                              static_cast<uint32_t>(context.started_us/1000), max_age_ms)) {
-        context.camera.result="stale_capture"; diag.stop="stale_capture"; return SendResult::CaptureFailed;
-    }
-    if(!stackchan::rtp_raw::Supported(raw.width,raw.height,raw.format,raw.size)) {
-        context.camera.result="unsupported_rtp_format"; return SendResult::CaptureFailed;
-    }
     stackchan::rtp_jpeg::Frame compressed;
-    if(video.mjpeg) {
-        if(stop_requested.load(std::memory_order_acquire) ||
-           context.generation!=stackchan::stage1::PerceptionGeneration()) {
-            context.camera.result=diag.stop="policy_change"; return SendResult::CaptureFailed;
+    const auto eligible = [&](const Context& frame) {
+        return !stop_requested.load(std::memory_order_acquire) &&
+            frame.generation == stackchan::stage1::PerceptionGeneration();
+    };
+    const auto fresh = [](const Context& frame) {
+        return stackchan::stage1::IsPerceptionFresh(
+            static_cast<uint32_t>(esp_timer_get_time()/1000),
+            static_cast<uint32_t>(frame.started_us/1000),
+            transport::AgeMs(frame.width,frame.height));
+    };
+    if (Pending()) {
+        const bool compatible = prepared_.SamePolicy(context) && eligible(prepared_);
+        context = prepared_;
+        const bool age_ok = fresh(context);
+        const bool waiting = transport::Large(context.width,context.height) &&
+            large_gate_.Blocks(esp_timer_get_time(),context.generation);
+        const auto action = transport::Next(stage_,compatible,age_ok,waiting);
+        if (action == Action::Discard) {
+            ClearPrepared();
+            context.camera.result = diag.stop = compatible ? "stale_prepared" : "policy_change";
+            if (!video.mjpeg) { mjpeg_encoder_.Reset(); mjpeg_raw_ = {}; }
+            return SendResult::CaptureFailed;
         }
-        stackchan::perception::MjpegEncoder::Timing jpeg_timing;
-        const auto encode_start=esp_timer_get_time();
-        const auto* failure=mjpeg_encoder_.Encode(raw.data.get(),raw.size,raw.width,raw.height,
-                                                 raw.format,video.quality,compressed,jpeg_timing);
-        const auto encode_ms=static_cast<unsigned long>((esp_timer_get_time()-encode_start)/1000);
-        ESP_LOGI(kTag,"[TRACK_JPEG] n=%lu q=%d raw=%lu scan=%lu enc=%lu result=%s alloc_us=%lu copy_us=%lu open_us=%lu proc_us=%lu parse_us=%lu reuse=%u",
-                 context.frame,video.quality,static_cast<unsigned long>(raw.size),
-                 static_cast<unsigned long>(compressed.size),encode_ms,failure?failure:"ok",
-                 jpeg_timing.alloc_us,jpeg_timing.copy_us,jpeg_timing.open_us,
-                 jpeg_timing.process_us,jpeg_timing.parse_us,jpeg_timing.reuse);
-        if(failure) { context.camera.result=diag.stop=failure; return SendResult::CaptureFailed; }
-        // Retain only this aligned PSRAM input for the next capture.
-        // The encoder owns its separate output; neither is DMA memory.
-        context.bytes=compressed.size+128; context.format=stackchan::rtp_jpeg::kFourcc;
-        if(stop_requested.load(std::memory_order_acquire) ||
-           context.generation!=stackchan::stage1::PerceptionGeneration()) {
-            context.camera.result=diag.stop="policy_change"; return SendResult::CaptureFailed;
+        if (action == Action::Wait) return SendResult::Waiting;
+        if (action == Action::Encode) {
+            stackchan::perception::MjpegEncoder::Timing jpeg_timing;
+            const auto encode_start = esp_timer_get_time();
+            const auto* failure = mjpeg_encoder_.Encode(raw.data.get(),raw.size,raw.width,raw.height,
+                raw.format,context.quality,compressed,jpeg_timing);
+            const auto encode_ms = static_cast<unsigned long>((esp_timer_get_time()-encode_start)/1000);
+            ESP_LOGI(kTag,"[TRACK_JPEG] n=%lu q=%d raw=%lu scan=%lu enc=%lu result=%s alloc_us=%lu copy_us=%lu open_us=%lu proc_us=%lu parse_us=%lu reuse=%u",
+                context.frame,context.quality,static_cast<unsigned long>(raw.size),
+                static_cast<unsigned long>(compressed.size),encode_ms,failure?failure:"ok",
+                jpeg_timing.alloc_us,jpeg_timing.copy_us,jpeg_timing.open_us,
+                jpeg_timing.process_us,jpeg_timing.parse_us,jpeg_timing.reuse);
+            if (failure || !eligible(context) || !fresh(context)) {
+                ClearPrepared();
+                context.camera.result = diag.stop = failure ? failure :
+                    (!eligible(context) ? "policy_change" : "stale_jpeg");
+                return SendResult::CaptureFailed;
+            }
+            context.bytes = compressed.size+128;
+            context.format = stackchan::rtp_jpeg::kFourcc;
+            prepared_ = context;
+            prepared_jpeg_ = compressed;
+            stage_ = Stage::Encoded;
+            return SendResult::Prepared;
         }
-        if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time()/1000),
-                                                static_cast<uint32_t>(context.started_us/1000),max_age_ms)) {
-            context.camera.result=diag.stop="stale_jpeg"; return SendResult::CaptureFailed;
+        // The encoder output remains owned by this stream until the next
+        // encode. Clear only the staged descriptor, not its storage.
+        compressed = prepared_jpeg_;
+        ClearPrepared();
+    } else {
+        context.started_us = esp_timer_get_time();
+        last_capture_us_ = context.started_us;
+        if (!video.mjpeg) { mjpeg_encoder_.Reset(); mjpeg_raw_ = {}; }
+        const auto previous = previous_capture_;
+        const bool same_policy = previous.frame && previous.SamePolicy(context);
+        // RAW VGA retains the proven discard policy. MJPEG can reuse one
+        // queued image within half its existing freshness budget.
+        const auto previous_us = same_policy &&
+            (video.mjpeg || !transport::Large(previous.width,previous.height))
+            ? previous.camera.capture_started_us : -1;
+        previous_capture_ = {};
+        if (!camera.CaptureRaw(raw,&context.camera,previous_us)) {
+            diag.stop = "capture"; return SendResult::CaptureFailed;
+        }
+        if (context.camera.image_started_us >= 0 &&
+            context.camera.image_started_us < context.started_us)
+            context.started_us = context.camera.image_started_us;
+        context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
+        const auto queued = context.camera.queued_us >= 0 ? context.camera.queued_us :
+            (same_policy && context.camera.discarded_frames == 0 ? previous.camera.requeued_us : -1);
+        context.pose_us = stackchan::perception_capture::PoseTime(queued,context.camera.dequeued_us);
+        previous_capture_ = context;
+        if (!Connected()) return SendResult::Disconnected;
+        if (!fresh(context)) {
+            context.camera.result=diag.stop="stale_capture"; return SendResult::CaptureFailed;
+        }
+        if (!stackchan::rtp_raw::Supported(raw.width,raw.height,raw.format,raw.size)) {
+            context.camera.result="unsupported_rtp_format"; return SendResult::CaptureFailed;
+        }
+        if (video.mjpeg) {
+            if (!eligible(context)) {
+                context.camera.result=diag.stop="policy_change"; return SendResult::CaptureFailed;
+            }
+            prepared_ = context;
+            stage_ = Stage::Captured;
+            return SendResult::Prepared;
         }
     }
+    const bool large = transport::Large(raw.width,raw.height);
+    const uint32_t max_age_ms = transport::AgeMs(raw.width,raw.height);
     char metadata[192];
     const int length=std::snprintf(metadata,sizeof(metadata),"%s,%d,%d,%lu,%d",monitor,
         raw.width,raw.height,static_cast<unsigned long>(video.mjpeg?stackchan::rtp_jpeg::kFourcc:stackchan::rtp_raw::WireFormat(raw.format)),context.request_gaze?1:0);

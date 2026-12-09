@@ -22,6 +22,19 @@ constexpr int64_t SendDeadline(int64_t started, int64_t image_deadline, int widt
     return std::min(started + BudgetUs(width,height),
         image_deadline - (Large(width,height) ? kReplyReserveUs : 0));
 }
+// One staged MJPEG image may be captured while a prior image is being
+// inferred. A RAW transfer and a congestion backoff keep the old gate.
+constexpr bool CaptureAllowed(bool blocked, bool mjpeg, bool in_flight) {
+    return !blocked || (mjpeg && in_flight);
+}
+enum class Stage { Empty, Captured, Encoded };
+enum class Action { Capture, Encode, Send, Wait, Discard };
+constexpr Action Next(Stage stage, bool compatible, bool fresh, bool reply_blocked) {
+    if (stage == Stage::Empty) return Action::Capture;
+    if (!compatible || !fresh) return Action::Discard;
+    if (reply_blocked) return Action::Wait;
+    return stage == Stage::Captured ? Action::Encode : Action::Send;
+}
 struct ReplyGate {
     int64_t until_us = 0;
     unsigned long frame = 0;

@@ -23,6 +23,14 @@ public:
         uint32_t generation = 0;
         DeviceState state{};
         bool observe_only = false, was_searching = false, request_gaze = false;
+        bool mjpeg = false;
+        int quality = 0;
+        int64_t pose_us = -1;
+        bool SamePolicy(const Context& other) const {
+            return generation == other.generation && state == other.state &&
+                observe_only == other.observe_only && was_searching == other.was_searching &&
+                request_gaze == other.request_gaze && mjpeg == other.mjpeg && quality == other.quality;
+        }
         StackChanCamera::CaptureTiming camera;
         unsigned long send_ms = 0;
         size_t bytes = 0;
@@ -30,14 +38,17 @@ public:
         uint32_t format = 0;
     };
     struct Result { Context context; std::string json; };
-    enum class SendResult { Sent, Dropped, CaptureFailed, Disconnected };
+    enum class SendResult { Prepared, Waiting, Sent, Dropped, CaptureFailed, Disconnected };
     ~PerceptionStream();
     bool Connected() const;
     bool Connect(const std::string& endpoint);
     void Close();
     uint32_t Session() const { return session_; }
     bool Due(int64_t now) const;
-    SendResult CaptureAndSend(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested);
+    bool Pending() const { return stage_ != stackchan::perception_transport::Stage::Empty; }
+    // MJPEG stages return to the existing worker between capture/encode/send.
+    // RAW continues through the same send path without staging.
+    SendResult Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested);
     bool Take(Result& result);
     bool ReportDecision(const char* monitor);
 private:
@@ -50,7 +61,14 @@ private:
     std::string last_monitor_;
     bool SendControl(const char* prefix, const char* monitor);
     int64_t last_capture_us_ = -1, next_connect_us_ = 0;
-    Context previous_capture_{};
+    Context previous_capture_{}, prepared_{};
+    stackchan::rtp_jpeg::Frame prepared_jpeg_{};
+    stackchan::perception_transport::Stage stage_ = stackchan::perception_transport::Stage::Empty;
+    void ClearPrepared() {
+        prepared_ = {};
+        prepared_jpeg_ = {};
+        stage_ = stackchan::perception_transport::Stage::Empty;
+    }
     stackchan::perception_transport::ReplyGate large_gate_{};
     stackchan::perception::RetryWait retry_wait_;
     stackchan::perception::RtpPacer pacer_;
