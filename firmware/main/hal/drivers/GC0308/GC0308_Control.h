@@ -40,6 +40,10 @@ public:
         uint8_t meter_x=0, meter_y=0, orientation=0;
     };
     int ReadColorDiagnostics(ColorDiagnostics& value);
+    // Restore only the VGA CFA sequence to the official mode-table value.
+    // Call before streaming, under the existing camera ownership.
+    // Diagnostic failure must not prevent normal capture initialization.
+    int RestoreVgaCfaBeforeBuffers();
     int GetAverageLuma(uint8_t& value);
     int GetTargetLuma(uint8_t& value);
     int SetTargetLuma(uint8_t value);

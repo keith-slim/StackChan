@@ -201,6 +201,10 @@ int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
             const int result = control.RestoreSettings(saved);
             if (result) return result;
             if (!SetHMirror((orientation & 1) != 0) || !SetVFlip((orientation & 2) != 0)) return -EIO;
+            // Apply after capture format and orientation restore. The helper
+            // checks the actual mode, including the rollback path.
+            // A CFA diagnostic error is not a reason to disable capture.
+            (void)control.RestoreVgaCfaBeforeBuffers();
             return 0;
         });
 }

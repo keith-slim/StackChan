@@ -1,5 +1,6 @@
 #include "GC0308_Control.h"
 #include "esp_video_ioctl.h"
+#include <esp_log.h>
 #include <cerrno>
 #include <sys/ioctl.h>
 
@@ -105,6 +106,36 @@ int GC0308_Control::ReadColorDiagnostics(ColorDiagnostics& value) {
     }
     value=result;
     return 0;
+}
+int GC0308_Control::RestoreVgaCfaBeforeBuffers() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    Format fmt{};
+    int rc=GetFormat(fmt);
+    if (rc) {
+        ESP_LOGW("GC0308","[SENSOR] cfa format rc=%d",rc);
+        return rc;
+    }
+    if (fmt.width!=640 || fmt.height!=480) return 0;
+    // CISCTL_Mode1[5:4] is the CFA sequence (datasheet p.11).
+    // The vendor VGA table ends with 0x14=0x10, as in normal QVGA.
+    constexpr uint8_t reg=0x14, mask=0x30, expected=0x10;
+    uint8_t before=0, actual=0;
+    rc=ReadPageZero(reg,before);
+    if (!rc) {
+        actual=before;
+        const auto wanted=static_cast<uint8_t>((before & ~mask) | expected);
+        if (wanted!=before) {
+            rc=WriteRaw(reg,wanted);
+            if (!rc) rc=ReadRaw(reg,actual);
+            if (!rc && actual!=wanted) rc=-EIO;
+        }
+    }
+    if (rc) {
+        ESP_LOGW("GC0308","[SENSOR] cfa VGA rc=%d",rc);
+    } else {
+        ESP_LOGI("GC0308","[SENSOR] cfa VGA orient14=%02x->%02x rc=0",unsigned(before),unsigned(actual));
+    }
+    return rc;
 }
 int GC0308_Control::GetAverageLuma(uint8_t& value) {
     return ReadRegister(kAverage, value);

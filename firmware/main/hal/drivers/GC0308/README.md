@@ -10,6 +10,7 @@ No second SCCB/I2C handle and no automatic light-based camera correction.
 - Read/restore the exposed settings. Restore is sequential and reports the first failure; after an error settings may be partially applied. Not a full sensor snapshot. Exposure is not manually restored with AEC on.
 - Get/enumerate sensor formats and select QVGA (320x240) or VGA (640x480), retaining pixel format, interface and XCLK.
 - Read-only page-0 color diagnostics (ISP 20/21, AWB 22 and 5A–5C, output 24, interpolation 68, edge 73/77, metering F7/F8, orientation 14). Only the existing page-select operation is written. When sensor log collection is enabled, diagnostics are sampled at its configured interval under the existing camera lease and logged as a separate [SENSOR] color line. Failure does not affect mode switching, camera initialization or normal measurements.
+- VGA CFA workaround: before streaming, restore only page-0 CISCTL_Mode1 (0x14) bits 5:4 to 0x10, the official VGA table value; preserve all other bits, including mirror/flip. Skip QVGA and skip writes if already correct. Log readback or failure without disabling capture. No soft reset or other color/ISP register writes are added.
 - All methods return zero or negative errno; read outputs are updated only on success.
 
 ## Integration contract
