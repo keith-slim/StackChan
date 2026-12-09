@@ -198,7 +198,11 @@ int StackChanCamera::SetResolutionLocked(GC0308_Control& control, int width) {
                 GC0308_Control::Resolution::VGA : GC0308_Control::Resolution::QVGA);
         },
         [&] {
-            const int result = control.RestoreSettings(saved);
+            // Recheck the sensor state after capture S_FMT, including the
+            // rollback path, before restoring the user's exposure settings.
+            int result = control.NormalizeColorModeBeforeBuffers();
+            if (result) return result;
+            result = control.RestoreSettings(saved);
             if (result) return result;
             if (!SetHMirror((orientation & 1) != 0) || !SetVFlip((orientation & 2) != 0)) return -EIO;
             return 0;

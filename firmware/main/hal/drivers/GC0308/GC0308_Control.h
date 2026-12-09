@@ -53,6 +53,9 @@ public:
     // Only before REQBUFS/STREAMON, with exclusive ownership. Never tears down
     // a running stream. Retains the current pixel format and DVP interface.
     int SelectResolutionBeforeBuffers(Resolution resolution);
+    // Only with capture stopped: verify native byte order and restore VGA
+    // subsampling defaults. Also used after the owner's format rollback.
+    int NormalizeColorModeBeforeBuffers();
 
 private:
     int fd_;
