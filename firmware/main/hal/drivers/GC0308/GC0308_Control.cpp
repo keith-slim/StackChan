@@ -1,9 +1,6 @@
 #include "GC0308_Control.h"
 #include "esp_video_ioctl.h"
 #include <cerrno>
-#include <esp_log.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <sys/ioctl.h>
 
 namespace {
@@ -231,65 +228,6 @@ int GC0308_Control::EnumerateFormat(uint32_t index, Format& format) {
     if (!rc) format = DescribeFormat(value);
     return rc;
 }
-int GC0308_Control::NormalizeColorModeBeforeBuffers() {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    esp_cam_sensor_format_t fmt{};
-    int rc = GetNativeFormat(fd_, fmt);
-    if (rc) return rc;
-    // The sensor table programs UYVY=0xa0 or YUYV=0xa2 (page 0, 0x24).
-    // Do not guess from the capture FOURCC: the sensor and capture formats
-    // can differ when the driver performs conversion.
-    uint8_t expected = 0;
-    if (fmt.format == ESP_CAM_SENSOR_PIXFORMAT_YUV422_UYVY) expected = 0xa0;
-    else if (fmt.format == ESP_CAM_SENSOR_PIXFORMAT_YUV422_YUYV) expected = 0xa2;
-    else return 0;
-    uint8_t output=0, awb=0, r=0, g=0, b=0;
-    if ((rc=ReadPageZero(0x24,output))) return rc;
-    bool output_fixed = output != expected;
-    if (output_fixed) {
-        uint8_t actual=0;
-        if ((rc=WriteRaw(0x24,expected)) || (rc=ReadRaw(0x24,actual))) return rc;
-        if (actual != expected) return -EIO;
-    }
-
-    // The Espressif QVGA table writes the page-1 subsampling controls;
-    // the VGA table relies on their reset values. Restore only the documented
-    // OUT module defaults (GC0308 datasheet p.28), never copy QVGA Bayer state.
-    // Leave the QVGA table and all unrelated/reserved registers unchanged.
-    static constexpr uint8_t vga_defaults[] = {0x82,0x03,0x03,0,0,0,0};
-    uint8_t before[sizeof(vga_defaults)]{};
-    unsigned sub_fixed=0;
-    if ((rc=WriteRaw(kPage,1))) {
-        WriteRaw(kPage,0);
-        return rc;
-    }
-    for (unsigned i=0;i<sizeof(vga_defaults);++i) {
-        const auto reg=static_cast<uint8_t>(0x53+i);
-        if ((rc=ReadRaw(reg,before[i]))) break;
-        // Preserve reserved bits in the 2-bit sub_mode and 6-bit row/column
-        // controls. Only the documented writable bits participate in readback.
-        const uint8_t mask=i<2 ? 0xff : i==2 ? 0x03 : 0x3f;
-        if (fmt.width!=640 || fmt.height!=480 ||
-            (before[i]&mask)==(vga_defaults[i]&mask)) continue;
-        const auto wanted=static_cast<uint8_t>((before[i]&~mask)|(vga_defaults[i]&mask));
-        uint8_t actual=0;
-        if ((rc=WriteRaw(reg,wanted)) || (rc=ReadRaw(reg,actual))) break;
-        if ((actual&mask)!=(wanted&mask)) { rc=-EIO; break; }
-        ++sub_fixed;
-    }
-    const int page_rc=WriteRaw(kPage,0);
-    if (rc || page_rc) return rc ? rc : page_rc;
-
-    // Diagnostics only; do not force a manual WB or alter exposure/gain.
-    const int wb_rc = ReadRaw(0x22,awb) || ReadRaw(0x5a,r) ||
-                      ReadRaw(0x5b,g) || ReadRaw(0x5c,b) ? -EIO : 0;
-    ESP_LOGI("GC0308", "[SENSOR] mode=%dx%d fmt=%02x>%02x sub=%02x/%02x/%02x fix=%u/%u awb=%02x rgb=%02x/%02x/%02x wb_rc=%d",
-             fmt.width,fmt.height,unsigned(output),unsigned(expected),
-             unsigned(before[0]),unsigned(before[1]),unsigned(before[2]),
-             unsigned(output_fixed),sub_fixed,unsigned(awb),unsigned(r),unsigned(g),unsigned(b),wb_rc);
-    return 0;
-}
-
 int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
     if (resolution != Resolution::QVGA && resolution != Resolution::VGA) return -EINVAL;
     std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -299,7 +237,7 @@ int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
     if ((rc = GetNativeFormat(fd_, current))) return rc;
     const int width = resolution == Resolution::VGA ? 640 : 320;
     const int height = resolution == Resolution::VGA ? 480 : 240;
-    if (current.width == width && current.height == height) return NormalizeColorModeBeforeBuffers();
+    if (current.width == width && current.height == height) return 0;
     for (uint32_t index = 0; index < 32; ++index) {
         esp_cam_sensor_format_t candidate{};
         rc = EnumerateNativeFormat(fd_, index, candidate);
@@ -309,35 +247,19 @@ int GC0308_Control::SelectResolutionBeforeBuffers(Resolution resolution) {
             candidate.xclk != current.xclk) continue;
         // The official API refuses allocated buffers. This entry point is
         // only called before buffer setup; never free another owner's buffers.
-        // The vendor table begins FE=80, FE=00 with no explicit delay.
-        // Let the sensor complete a soft reset before programming that table
-        // (the vendor's own soft-reset helper waits 5ms).
-        const auto reset = [&]() -> int {
-            int err=PageZero();
-            if (!err) err=WriteRaw(kPage,0x80);
-            if (!err) {
-                vTaskDelay(pdMS_TO_TICKS(5)+1);
-                err=PageZero();
-            }
-            return err;
-        };
-        rc=reset();
-        if (!rc) rc=Ioctl(fd_, VIDIOC_S_SENSOR_FMT, &candidate);
+        rc=Ioctl(fd_, VIDIOC_S_SENSOR_FMT, &candidate);
         esp_cam_sensor_format_t actual{};
         if (!rc) {
             rc=GetNativeFormat(fd_, actual);
             if (!rc && actual.width==width && actual.height==height &&
-                actual.format==candidate.format && actual.port==candidate.port) {
-                rc=NormalizeColorModeBeforeBuffers();
-                if (!rc) return 0;
-            } else if (!rc) rc=-EIO;
+                actual.format==candidate.format && actual.port==candidate.port) return 0;
+            if (!rc) rc=-EIO;
         }
         // A failed sensor write can leave some registers programmed.
         // Restore the complete original mode, not just the metadata.
-        if (reset() || Ioctl(fd_,VIDIOC_S_SENSOR_FMT,&current) || GetNativeFormat(fd_, actual) ||
+        if (Ioctl(fd_,VIDIOC_S_SENSOR_FMT,&current) || GetNativeFormat(fd_, actual) ||
             actual.width!=current.width || actual.height!=current.height ||
-            actual.format!=current.format || actual.port!=current.port ||
-            NormalizeColorModeBeforeBuffers()) return kUnsafeFormat;
+            actual.format!=current.format || actual.port!=current.port) return kUnsafeFormat;
         return rc;
     }
     return -ENOTSUP;
