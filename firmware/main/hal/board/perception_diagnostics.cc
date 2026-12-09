@@ -46,7 +46,7 @@ void FrameStats::Receive(unsigned elapsed_us) {
 void FrameStats::Report(bool final) {
     if(start_us_<0) return;
     const auto now=esp_timer_get_time();
-    if(!final && now-start_us_<1000000) return;
+    if(!final && now-start_us_<5000000) return;
     const auto span=static_cast<unsigned long>((now-start_us_)/1000);
     if(jpeg_.count || jpeg_fail_)
         ESP_LOGI(kTag,"[TRACK_JPEG_SUM] span=%lu n=%u fail=%u q=%u enc_avg=%u enc_max=%u proc_us=%u copy_us=%u scan_avg=%u scan_max=%u reuse=%u final=%d dual=%u block=%u fb=%u",

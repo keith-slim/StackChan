@@ -54,10 +54,11 @@ public:
     bool ReportDecision(const char* monitor);
     void RecordSend(const Context& context, SendResult result, const stackchan::perception_diag::SendTiming& diag);
     void RecordResult(bool usable,bool face,bool body,unsigned age) { stats_.Result(usable,face,body,age); }
-    void ReportStats() { stats_.Report(false); }
+    void ReportStats() { stats_.Report(false); ReportFlow(false); }
 private:
     void Fail();
     void ReportPace(bool final);
+    void ReportFlow(bool final);
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
     std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
     unsigned immediate_turns_ = 0;
@@ -66,7 +67,7 @@ private:
     uint32_t session_ = 0, sequence_ = 0, timestamp_offset_ = 0;
     std::string last_monitor_;
     bool SendControl(const char* prefix, const char* monitor);
-    int64_t last_capture_us_ = -1, next_connect_us_ = 0;
+    int64_t last_capture_us_ = -1, next_connect_us_ = 0, tx_resume_us_ = 0;
     Context previous_capture_{}, prepared_{}, prefetch_policy_{};
     stackchan::perception_capture::Prefetch prefetch_;
     stackchan::rtp_jpeg::Frame prepared_jpeg_{};
@@ -91,4 +92,9 @@ private:
         uint32_t wait_us = 0, retry_us = 0, skipped = 0, timeouts = 0, credit_us = 0;
         int64_t min_gap_us = 0, max_gap_us = 0;
     } pace_;
+    struct FlowWindow {
+        int64_t started_us=-1;
+        unsigned long tx_first=0, tx_last=0, rx_first=0, rx_last=0;
+        unsigned sent=0, dropped=0, stalled=0, replies=0, matched=0, unmatched=0, superseded=0, invalid=0;
+    } flow_;
 };

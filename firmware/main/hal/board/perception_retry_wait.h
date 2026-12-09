@@ -53,8 +53,8 @@ public:
         probe_ = true;
     }
 
-    Result WaitUntil(int64_t deadline_us) {
-        return Wait(deadline_us, kRetryUs, true);
+    Result WaitUntil(int64_t deadline_us, int64_t requested_us=kRetryUs) {
+        return Wait(deadline_us, requested_us, true);
     }
     Result PaceUntil(int64_t deadline_us, int64_t requested_us) {
         return Wait(deadline_us, requested_us, false);

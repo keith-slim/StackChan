@@ -45,6 +45,7 @@ void PerceptionStream::Close()
     prefetch_.Close();
     prefetch_policy_={};
     ReportPace(true);
+    ReportFlow(true);
     stats_.Report(true);
     pacer_.Reset();
     ClearPrepared();
@@ -54,6 +55,7 @@ void PerceptionStream::Close()
     contexts_ = {};
     last_monitor_.clear();
     last_capture_us_ = -1;
+    tx_resume_us_ = 0;
     immediate_turns_ = 0;
     previous_capture_ = {};
     large_gate_ = {};
@@ -101,7 +103,7 @@ void PerceptionStream::ReportPace(bool final)
 {
     if(!pace_.frames) return;
     const auto now=esp_timer_get_time();
-    if(!final && now-pace_.started_us<1000000) return;
+    if(!final && now-pace_.started_us<5000000) return;
     // Event log redacts everything after " session=" and stores 192 bytes.
     // Keep this fixed-format diagnostic compact and omit the session field.
     ESP_LOGI(kTag,"[TRACK_PACE] span_ms=%lu frames=%u sent=%u pressure=%u gaps=%u skip=%u timeout=%u pace_us=%u retry_us=%u min_us=%d max_us=%d next_us=%d final=%d credit_us=%u",
@@ -116,6 +118,16 @@ void PerceptionStream::ReportPace(bool final)
     pace_={};
 }
 
+void PerceptionStream::ReportFlow(bool final) {
+    if (flow_.started_us<0) return;
+    const auto now=esp_timer_get_time();
+    if (!final && now-flow_.started_us<5000000) return;
+    ESP_LOGI(kTag,"[TRACK_FLOW] sid=%lu span=%lu tx=%lu-%lu ok=%u drop=%u stall=%u rx=%lu-%lu n=%u match=%u miss=%u skip=%u bad=%u final=%d",
+        static_cast<unsigned long>(session_),static_cast<unsigned long>((now-flow_.started_us)/1000),
+        flow_.tx_first,flow_.tx_last,flow_.sent,flow_.dropped,flow_.stalled,
+        flow_.rx_first,flow_.rx_last,flow_.replies,flow_.matched,flow_.unmatched,flow_.superseded,flow_.invalid,int(final));
+    flow_={};
+}
 void PerceptionStream::RecordSend(const Context& context, SendResult result, const stackchan::perception_diag::SendTiming& diag) {
     const bool policy = std::strcmp(diag.stop,"policy_change")==0 ||
         (result==SendResult::CaptureFailed &&
@@ -131,6 +143,7 @@ void PerceptionStream::RecordSend(const Context& context, SendResult result, con
 
 bool PerceptionStream::Due(int64_t now) const {
     if (Pending()) return true;
+    if (now<tx_resume_us_) return false;
     if (prefetch_.Busy()) return prefetch_.Ready();
     const bool blocked = large_gate_.Blocks(now, stackchan::stage1::PerceptionGeneration());
     if (!transport::CaptureAllowed(blocked, large_gate_.frame != 0)) return false;
@@ -146,9 +159,9 @@ void PerceptionStream::WaitForWork()
     const bool waiting = blocked && (Pending()
         ? transport::Large(prepared_.width,prepared_.height) && prepared_.generation==generation
         : !transport::CaptureAllowed(blocked,large_gate_.frame!=0));
-    const int64_t next_capture = last_capture_us_ < 0 ? now :
+    const int64_t next_capture = std::max(tx_resume_us_,last_capture_us_ < 0 ? now :
         last_capture_us_ + stackchan::perception_rate::IntervalUs(
-            stackchan::stage1::SettingsManager::PerceptionFps());
+            stackchan::stage1::SettingsManager::PerceptionFps()));
     const auto wait_us = !Pending() && prefetch_.Busy() && !prefetch_.Ready()
         ? transport::kMaxActiveWaitUs
         : transport::WaitUs(now,next_capture,Pending(),waiting,large_gate_.until_us);
@@ -325,6 +338,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
     const uint32_t stamp=timestamp_offset_+static_cast<uint32_t>(last_capture_us_*9/100);
     unsigned packets=0, pressure=0;
     int error=0;
+    transport::LocalBackoff backoff;
     pacer_.BeginFrame();
     retry_wait_.BeginFrame();
     if(pace_.started_us<0) pace_.started_us=started;
@@ -351,6 +365,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
             while(true) {
                 const auto before=esp_timer_get_time();
                 if(before-started>=send_budget_us) { diag.stop="send_budget"; break; }
+                if(!large && backoff.Stalled(before)) { diag.stop="tx_stall"; break; }
                 if(large && before>=retry_deadline_us) { diag.stop="reply_reserve"; break; }
                 if(stop_requested.load(std::memory_order_acquire) ||
                     (packets%4==0 && context.generation!=stackchan::stage1::PerceptionGeneration())) {
@@ -367,15 +382,16 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 diag.Api(api_us);
                 pacer_.AccountApi(api_us);
                 const bool enqueued=n==static_cast<ssize_t>(size);
-                if(enqueued) { ++packets; pacer_.OnSent(); return true; }
+                if(enqueued) { ++packets; pacer_.OnSent(); backoff.Sent(); return true; }
                 error=send_error;
                 if(!LocalPressure(error)) { diag.stop="send_error"; return false; }
                 // EINTR alone is not evidence of congestion.
-                if(error!=EINTR) pacer_.OnPressure();
+                if(error!=EINTR) { pacer_.OnPressure(); backoff.Pressure(finished); }
                 ++pressure;
                 ++diag.pressure;
                 const auto wait_started=esp_timer_get_time();
-                retry_wait_.WaitUntil(retry_deadline_us);
+                retry_wait_.WaitUntil(large ? retry_deadline_us : backoff.Deadline(retry_deadline_us),
+                                      large ? 1000 : backoff.DelayUs());
                 const auto wait_finished=esp_timer_get_time();
                 const auto waited_us=static_cast<uint32_t>(wait_finished-wait_started);
                 diag.wait_us+=waited_us;
@@ -386,6 +402,17 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         };
     const bool sent=stackchan::rtp_jpeg::Packetize(compressed,metadata,session_,stamp,sequence_,send_packet);
     context.send_ms=static_cast<unsigned long>((esp_timer_get_time()-started)/1000);
+    if(flow_.started_us<0) flow_.started_us=started;
+    if(!flow_.tx_first) flow_.tx_first=context.frame;
+    flow_.tx_last=context.frame;
+    if(sent) ++flow_.sent;
+    else if(std::strcmp(diag.stop,"policy_change")!=0) {
+        ++flow_.dropped;
+        if(std::strcmp(diag.stop,"tx_stall")==0) {
+            ++flow_.stalled;
+            tx_resume_us_=esp_timer_get_time()+transport::LocalBackoff::kCooldownUs;
+        }
+    }
     ++pace_.frames;
     pace_.sent+=sent?1:0;
     pace_.pressure+=pressure;
@@ -425,7 +452,9 @@ bool PerceptionStream::Take(Result& result)
     for(int i=0;i<8;++i) {
         const auto size=recv(fd_,buffer,sizeof(buffer),MSG_DONTWAIT);
         if(size<=0) break;
-        if(static_cast<size_t>(size)>kResponseLimit) continue;
+        if(flow_.started_us<0) flow_.started_us=esp_timer_get_time();
+        ++flow_.replies;
+        if(static_cast<size_t>(size)>kResponseLimit) { ++flow_.invalid; continue; }
         const auto parse_started=esp_timer_get_time();
         cJSON* root=cJSON_ParseWithLength(buffer,static_cast<size_t>(size));
         const cJSON* frame=root?cJSON_GetObjectItemCaseSensitive(root,"frame"):nullptr;
@@ -435,14 +464,20 @@ bool PerceptionStream::Take(Result& result)
         const auto id=range?static_cast<unsigned long>(number):0UL;
         const bool valid=range && number==static_cast<double>(id) && cJSON_IsNumber(session) &&
                          session->valuedouble==static_cast<double>(session_);
-        if(valid && id>newest) {
+        if(valid) {
+            if(!flow_.rx_first) flow_.rx_first=id;
+            flow_.rx_last=id;
             const auto& context=contexts_[id%contexts_.size()];
             if(context.frame==id) {
-                result.context=context;
-                result.vision=stackchan::perception::ReadVision(root,context.request_gaze);
-                newest=id;
-            }
-        }
+                ++flow_.matched;
+                if(id>newest) {
+                    if(newest) ++flow_.superseded;
+                    result.context=context;
+                    result.vision=stackchan::perception::ReadVision(root,context.request_gaze);
+                    newest=id;
+                } else ++flow_.superseded;
+            } else ++flow_.unmatched;
+        } else ++flow_.invalid;
         cJSON_Delete(root);
         stats_.Receive(static_cast<unsigned>(esp_timer_get_time()-parse_started));
     }

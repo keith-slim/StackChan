@@ -9,6 +9,25 @@ namespace stackchan::perception_transport {
 inline constexpr int64_t kQvgaBudgetUs = 150000;
 inline constexpr int64_t kVgaBudgetUs = 600000;
 inline constexpr int64_t kReplyReserveUs = 80000;
+// Stop repeatedly filling the local TX pool when a QVGA datagram makes
+// no progress. Ordinary short transient pressure remains retryable.
+struct LocalBackoff {
+    static constexpr int64_t kStallUs = 24000;
+    static constexpr int64_t kCooldownUs = 50000;
+    unsigned failures = 0;
+    int64_t first_us = -1;
+    void Sent() { failures=0; first_us=-1; }
+    void Pressure(int64_t now) { if (!failures++) first_us=now; }
+    constexpr int64_t DelayUs() const {
+        return failures<=1 ? 1000 : failures==2 ? 2000 : 4000;
+    }
+    constexpr bool Stalled(int64_t now) const {
+        return first_us>=0 && now-first_us>=kStallUs;
+    }
+    constexpr int64_t Deadline(int64_t frame_deadline) const {
+        return first_us<0 ? frame_deadline : std::min(frame_deadline,first_us+kStallUs);
+    }
+};
 constexpr bool Large(int width, int height) {
     return width > 0 && height > 0 && int64_t(width)*height > 320*240;
 }
