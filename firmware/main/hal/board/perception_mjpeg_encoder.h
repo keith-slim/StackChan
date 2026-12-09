@@ -4,6 +4,7 @@
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <memory>
+#include <esp_log.h>
 
 namespace stackchan::perception {
 using JpegBuffer = std::unique_ptr<uint8_t,decltype(&heap_caps_free)>;
@@ -15,6 +16,8 @@ public:
     struct Timing {
         unsigned long alloc_us=0, copy_us=0, open_us=0, process_us=0, parse_us=0;
         unsigned reuse=0; // bit 0: encoder, bit 1: output, bit 2: alignment buffer
+        unsigned mode=0; // 0 mono, 1 dual task, 2 internal block
+        bool fallback=false;
     };
     MjpegEncoder()=default;
     ~MjpegEncoder() { Reset(); }
@@ -25,6 +28,7 @@ public:
         CloseEncoder();
         output_.reset(); aligned_.reset();
         output_capacity_=aligned_capacity_=0;
+        fast_disabled_=false;
     }
 
     const char* Encode(const uint8_t* input,size_t bytes,int width,int height,
@@ -58,43 +62,123 @@ public:
             timing.copy_us=Elapsed(copy_start);
         }
 
+        // Probe optional modes only with headroom; do not reserve internal
+        // image storage or create a high-priority codec task unconditionally.
+        if(mode_!=Mono && !HasReserve()) {
+            CloseEncoder();
+            fast_disabled_=true;
+            timing.fallback=true;
+        }
         const auto open_start=esp_timer_get_time();
         if(encoder_ && width_==width && height_==height &&
            format_==format && quality_==quality) {
             timing.reuse|=1;
         } else {
-            // Reopen on any format, resolution or quality change.
             CloseEncoder();
-            jpeg_enc_config_t cfg=DEFAULT_JPEG_ENC_CONFIG();
-            cfg.width=width; cfg.height=height;
-            cfg.src_type=format==rtp::kUyvy?JPEG_PIXEL_FORMAT_CbYCrY:
-                         format==rtp::kYuyv?JPEG_PIXEL_FORMAT_YCbYCr:JPEG_PIXEL_FORMAT_RGB888;
-            cfg.subsampling=JPEG_SUBSAMPLE_420;
-            cfg.quality=static_cast<uint8_t>(quality); cfg.task_enable=false;
-            jpeg_enc_handle_t opened=nullptr;
-            const auto rc=jpeg_enc_open(&cfg,&opened);
-            if(rc!=JPEG_ERR_OK || !opened) {
+            if(!Open(width,height,format,quality,bytes,!fast_disabled_)) {
                 timing.open_us=Elapsed(open_start); return Failure("jpeg_open");
             }
-            encoder_=opened; width_=width; height_=height;
-            format_=format; quality_=quality;
         }
         timing.open_us=Elapsed(open_start);
-
-        int size=0;
-        const auto process_start=esp_timer_get_time();
-        const auto rc=jpeg_enc_process(encoder_,input,static_cast<int>(bytes),output_.get(),
-                                       static_cast<int>(output_capacity_),&size);
-        timing.process_us=Elapsed(process_start);
-        if(rc!=JPEG_ERR_OK || size<=0 || static_cast<size_t>(size)>output_capacity_)
-            return Failure("jpeg_encode");
-        const auto parse_start=esp_timer_get_time();
-        const bool parsed=rtp_jpeg::Parse(output_.get(),size,width,height,frame);
-        timing.parse_us=Elapsed(parse_start);
-        if(!parsed) return Failure("jpeg_rfc2435");
-        return nullptr;
+        for(unsigned attempt=0;attempt<2;++attempt) {
+            int size=0;
+            const auto process_start=esp_timer_get_time();
+            const bool encoded=Process(input,bytes,size);
+            timing.process_us+=Elapsed(process_start);
+            const auto parse_start=esp_timer_get_time();
+            const bool parsed=encoded && size>0 && static_cast<size_t>(size)<=output_capacity_ &&
+                rtp_jpeg::Parse(output_.get(),size,width,height,frame);
+            timing.parse_us+=Elapsed(parse_start);
+            if(parsed) {
+                timing.mode=mode_;
+                return nullptr;
+            }
+            if(mode_==Mono) return Failure(encoded?"jpeg_rfc2435":"jpeg_encode");
+            // Retry once with the established mono codec, never reduce quality.
+            ESP_LOGW("PerceptionStream","[TRACK_JPEG_MODE] fallback=%u reason=encode",static_cast<unsigned>(mode_));
+            CloseEncoder();
+            fast_disabled_=true;
+            timing.fallback=true;
+            timing.reuse&=~1u;
+            const auto retry_open=esp_timer_get_time();
+            if(!Open(width,height,format,quality,bytes,false)) return Failure("jpeg_open");
+            timing.open_us+=Elapsed(retry_open);
+        }
+        return Failure("jpeg_encode");
     }
+
 private:
+    enum Mode : unsigned { Mono, Dual, Block };
+    static constexpr uint32_t kInternal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    static bool HasReserve() {
+        constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
+        return heap_caps_get_free_size(kInternal)>=16*1024 &&
+            heap_caps_get_largest_free_block(kInternal)>=4096 &&
+            heap_caps_get_free_size(dma)>=3072 &&
+            heap_caps_get_largest_free_block(dma)>=768;
+    }
+    bool Open(int width,int height,uint32_t format,int quality,size_t bytes,bool allow_fast) {
+        jpeg_enc_config_t cfg=DEFAULT_JPEG_ENC_CONFIG();
+        cfg.width=width; cfg.height=height;
+        cfg.src_type=format==rtp::kUyvy?JPEG_PIXEL_FORMAT_CbYCrY:
+                     format==rtp::kYuyv?JPEG_PIXEL_FORMAT_YCbYCr:JPEG_PIXEL_FORMAT_RGB888;
+        cfg.subsampling=JPEG_SUBSAMPLE_420;
+        cfg.quality=static_cast<uint8_t>(quality);
+        cfg.task_enable=false;
+        // Only QVGA is experimental; keep existing VGA behavior. The
+        // published API does not specify an exact dual-task heap footprint.
+        const bool qvga=width==320 && height==240;
+        if(allow_fast && qvga && HasReserve() &&
+           heap_caps_get_free_size(kInternal)>=48*1024 &&
+           heap_caps_get_largest_free_block(kInternal)>=24*1024) {
+            cfg.task_enable=true;
+            cfg.hfm_task_priority=2; // never raise audio/network priorities
+            cfg.hfm_task_core=1;     // main perception is pinned to Core0
+            jpeg_enc_handle_t opened=nullptr;
+            if(jpeg_enc_open(&cfg,&opened)==JPEG_ERR_OK && opened) {
+                encoder_=opened; mode_=Dual;
+                if(!HasReserve()) CloseEncoder();
+            }
+            if(!encoder_) cfg.task_enable=false;
+        }
+        if(!encoder_) {
+            jpeg_enc_handle_t opened=nullptr;
+            cfg.task_enable=false;
+            if(jpeg_enc_open(&cfg,&opened)!=JPEG_ERR_OK || !opened) return false;
+            encoder_=opened; mode_=Mono;
+            // Block mode is a guarded alternative, not combined with the
+            // entropy task. Stage exactly one aligned block in internal RAM.
+            if(allow_fast && qvga && HasReserve()) {
+                const int block=jpeg_enc_get_block_size(encoder_);
+                if(block>0 && block%16==0 && bytes%static_cast<size_t>(block)==0 &&
+                   heap_caps_get_free_size(kInternal)>=16*1024+static_cast<size_t>(block) &&
+                   heap_caps_get_largest_free_block(kInternal)>=static_cast<size_t>(block)+16) {
+                    block_.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(16,block,kInternal)));
+                    if(block_ && HasReserve()) { block_size_=block; mode_=Block; }
+                    else block_.reset();
+                }
+            }
+        }
+        width_=width; height_=height; format_=format; quality_=quality;
+        ESP_LOGI("PerceptionStream","[TRACK_JPEG_MODE] mode=%u width=%d height=%d internal=%u largest=%u",
+            static_cast<unsigned>(mode_),width,height,
+            static_cast<unsigned>(heap_caps_get_free_size(kInternal)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(kInternal)));
+        return true;
+    }
+    bool Process(const uint8_t* input,size_t bytes,int& size) {
+        if(mode_!=Block)
+            return jpeg_enc_process(encoder_,input,static_cast<int>(bytes),output_.get(),
+                static_cast<int>(output_capacity_),&size)==JPEG_ERR_OK;
+        for(size_t offset=0;offset<bytes;offset+=block_size_) {
+            std::memcpy(block_.get(),input+offset,block_size_);
+            const auto rc=jpeg_enc_process_with_block(encoder_,block_.get(),block_size_,
+                output_.get(),static_cast<int>(output_capacity_),&size);
+            if(offset+block_size_==bytes) return rc==JPEG_ERR_OK;
+            if(rc<=JPEG_ERR_OK) return false;
+        }
+        return false;
+    }
     static unsigned long Elapsed(int64_t start) {
         return static_cast<unsigned long>(esp_timer_get_time()-start);
     }
@@ -111,12 +195,17 @@ private:
     void CloseEncoder() {
         if(encoder_) jpeg_enc_close(encoder_);
         encoder_=nullptr;
+        block_.reset(); block_size_=0; mode_=Mono;
     }
     const char* Failure(const char* reason) {
         // Do not reuse partially written or failed encoder state.
-        Reset(); return reason;
+        Reset(); fast_disabled_=true; return reason;
     }
 
+    Mode mode_=Mono;
+    bool fast_disabled_=false;
+    int block_size_=0;
+    JpegBuffer block_{nullptr,&heap_caps_free};
     jpeg_enc_handle_t encoder_=nullptr;
     int width_=0,height_=0,quality_=0;
     uint32_t format_=0;

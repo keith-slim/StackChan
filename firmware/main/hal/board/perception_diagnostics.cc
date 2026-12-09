@@ -24,10 +24,12 @@ void FrameStats::Begin() {
     if(start_us_<0) start_us_=esp_timer_get_time();
 }
 void FrameStats::Jpeg(unsigned quality,unsigned bytes,unsigned elapsed,unsigned process,
-                      unsigned copy,unsigned reuse,bool ok) {
+                      unsigned copy,unsigned reuse,bool ok,unsigned mode,bool fallback) {
     Begin();
     quality_=quality;
+    fallback_+=fallback;
     if(ok) {
+        dual_+=mode==1; block_+=mode==2;
         jpeg_.Add(elapsed); process_.Add(process); jpeg_copy_.Add(copy); scan_.Add(bytes);
         if((reuse&3)==3) ++reused_;
     } else ++jpeg_fail_;
@@ -61,8 +63,8 @@ void FrameStats::Report(bool final) {
     if(!final && now-start_us_<1000000) return;
     const auto span=static_cast<unsigned long>((now-start_us_)/1000);
     if(jpeg_.count || jpeg_fail_)
-        ESP_LOGI(kTag,"[TRACK_JPEG_SUM] span=%lu n=%u fail=%u q=%u enc_avg=%u enc_max=%u proc_us=%u copy_us=%u scan_avg=%u scan_max=%u reuse=%u final=%d",
-            span,jpeg_.count,jpeg_fail_,quality_,jpeg_.Mean(),jpeg_.max,process_.Mean(),jpeg_copy_.Mean(),scan_.Mean(),scan_.max,reused_,final);
+        ESP_LOGI(kTag,"[TRACK_JPEG_SUM] span=%lu n=%u fail=%u q=%u enc_avg=%u enc_max=%u proc_us=%u copy_us=%u scan_avg=%u scan_max=%u reuse=%u final=%d dual=%u block=%u fb=%u",
+            span,jpeg_.count,jpeg_fail_,quality_,jpeg_.Mean(),jpeg_.max,process_.Mean(),jpeg_copy_.Mean(),scan_.Mean(),scan_.max,reused_,final,dual_,block_,fallback_);
     if(sent_ || dropped_ || policy_)
         ESP_LOGI(kTag,"[TRACK_SEND_SUM] span=%lu ok=%u drop=%u policy=%u cap_avg=%u cap_max=%u copy_avg=%u send_avg=%u send_max=%u discard=%u final=%d dq_us=%u buf_us=%u pre=%u",
             span,sent_,dropped_,policy_,capture_.Mean(),capture_.max,capture_copy_.Mean(),send_.Mean(),send_.max,discarded_,final,dq_.Mean(),buffer_.Mean(),prefetched_);

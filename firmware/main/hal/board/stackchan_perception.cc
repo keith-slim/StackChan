@@ -226,8 +226,10 @@ void StackChanPerception::OnWakeWordDetected()
     stop_requested_.store(false, std::memory_order_release);
     worker_running_ = true;
     TaskHandle_t task = nullptr;
-    if (xTaskCreateWithCaps(WorkerEntry, "perception", 12288, this, 2, &task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) !=
-        pdPASS) {
+    // Recent runtime statistics show Core1 saturated by tracking/audio.
+    // Move this low-priority worker, not the audio/servo/network tasks.
+    if (xTaskCreatePinnedToCoreWithCaps(WorkerEntry, "perception", 12288, this, 2, &task, 0,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         worker_running_ = false;
         ESP_LOGW(kTag, "Could not start PSRAM perception worker");
     }

@@ -25,7 +25,7 @@ struct Metric {
 };
 struct FrameStats {
     void Jpeg(unsigned quality, unsigned bytes, unsigned elapsed, unsigned process,
-              unsigned copy, unsigned reuse, bool ok);
+              unsigned copy, unsigned reuse, bool ok, unsigned mode, bool fallback);
     void Send(bool ok, bool policy, unsigned capture, unsigned send, unsigned copy, unsigned discard,
               unsigned wait_us, unsigned buffer_us, bool prefetched);
     void Result(bool usable, bool face, bool body, unsigned age);
@@ -34,6 +34,7 @@ struct FrameStats {
 private:
     int64_t start_us_=-1;
     unsigned quality_=0, jpeg_fail_=0, reused_=0, sent_=0, dropped_=0, policy_=0;
+    unsigned dual_=0, block_=0, fallback_=0;
     unsigned discarded_=0, usable_=0, face_=0, body_=0, none_=0, rejected_=0, prefetched_=0;
     Metric jpeg_, process_, jpeg_copy_, scan_, capture_, send_, capture_copy_, age_, rx_, dq_, buffer_;
     void Begin();
