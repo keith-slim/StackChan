@@ -714,7 +714,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                      yaw_delta, pitch_delta, face_height, face_pitch.ResumeBand());
             monitor_phase = "face";
             monitor_band = face_pitch.ResumeBand();
-            if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, true, captured, generation, max_age_ms)) {
+            if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, true, captured, generation, max_age_ms, context.pose_us)) {
                 monitor_yaw = yaw_delta;
                 monitor_pitch = pitch_delta;
             }
@@ -747,7 +747,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 ESP_LOGI(kTag, "Track body head_hint=(%.3f,%.3f) score=%.3f correction=(%d,%d)",
                          body_target_x, body_target_y, body_score, yaw_delta, pitch_delta);
                 monitor_phase = "body";
-                if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, false, captured, generation, max_age_ms)) {
+                if (stackchan::stage1::RequestPerceptionLook(yaw_delta, pitch_delta, false, captured, generation, max_age_ms, context.pose_us)) {
                     monitor_yaw = yaw_delta;
                     monitor_pitch = pitch_delta;
                 }

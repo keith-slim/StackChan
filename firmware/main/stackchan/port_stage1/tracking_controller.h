@@ -1,6 +1,7 @@
 #pragma once
 #include <cstring>
 #include "perception_mailbox.h"
+#include "../motion/measured_pose_history.h"
 #include "conversation_perception_policy.h"
 #include "port_stage1.h"
 #include "../events/core/controller_events.h"
@@ -208,10 +209,12 @@ public:
         search_active.store(false);
     }
     bool Publish(int yaw_delta, int pitch_delta, bool face_tracking, uint32_t captured, uint32_t generation,
-                 uint32_t max_age_ms = kPerceptionMaxAgeMs) {
+                 uint32_t max_age_ms = kPerceptionMaxAgeMs, int64_t pose_us = -1) {
         if (speech_tracking_paused.load() || search_active.load() || search_cancel.load()) return false;
+        const uint32_t now = GetHAL().millis();
+        if (pose_us >= 0 && static_cast<uint32_t>(pose_us/1000)-captured > now-captured) pose_us = -1;
         return perception_looks.Publish({std::clamp(yaw_delta, -900, 900),
-            std::clamp(pitch_delta, -450, 450), face_tracking, captured, generation, max_age_ms}, GetHAL().millis());
+            std::clamp(pitch_delta, -450, 450), face_tracking, captured, generation, max_age_ms, pose_us}, now);
     }
     void ServiceFaceEvent(StackChan& sc, uint32_t now) {
         if (!face_event_) return;
@@ -724,6 +727,16 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                     return;
                 }
                 if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured, look.max_age_ms)) return;
+                const int requested = delta;
+                int image_angle = 0;
+                const bool pose_ok = look.pose_us >= 0 &&
+                    servo.tryGetAngleAt(static_cast<uint32_t>(look.pose_us/1000), image_angle);
+                if (pose_ok) delta = motion::RemainingCorrection(delta, image_angle, actual);
+                if (delta == 0) {
+                    owned.Stop(servo, &actual);
+                    ESP_LOGI("STAGE1", "[TRACK_POSE] axis=%s actual=%d image=%d requested=%d applied=0", axis, actual, image_angle, requested);
+                    return;
+                }
                 if (!AcquireFaceAxis(sc, now, &servo == &yaw ? kYaw : kPitch)) return;
                 if (look.generation != Generation() || !IsPerceptionFresh(GetHAL().millis(), look.captured, look.max_age_ms)) return;
                 const auto limits = servo.getAngleLimit();
@@ -732,8 +745,8 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                     last_yaw_direction.store(target < actual ? -1 : 1);
                 const int rate = face ? kFaceTrackingRate : kPerceptionRate;
                 owned.Issue(servo, target, now, rate, &actual);
-                ESP_LOGI("STAGE1", "[TRACK_CORRECTION] kind=%s axis=%s actual=%d target=%d rate=%d",
-                         face ? "face" : "body", axis, actual, target, rate);
+                ESP_LOGI("STAGE1", "[TRACK_CORRECTION] kind=%s axis=%s actual=%d target=%d rate=%d pose=%d requested=%d applied=%d",
+                         face ? "face" : "body", axis, actual, target, rate, pose_ok, requested, delta);
             };
             correct(yaw, perception_yaw, yaw_delta, "yaw");
             correct(pitch, perception_pitch, pitch_delta, "pitch");

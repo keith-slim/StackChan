@@ -68,7 +68,8 @@ void NoteEyeContact(bool contact, uint32_t captured);
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
                            uint32_t captured, uint32_t generation);
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
-                           uint32_t captured, uint32_t generation, uint32_t max_age_ms);
+                           uint32_t captured, uint32_t generation, uint32_t max_age_ms,
+                           int64_t pose_us = -1);
 void Update(StackChan& stackchan);
 } // namespace stage1
 } // namespace stackchan

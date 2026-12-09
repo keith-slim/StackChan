@@ -15,6 +15,7 @@ struct PerceptionLook {
     bool face = false;
     uint32_t captured = 0, generation = 0;
     uint32_t max_age_ms = kPerceptionMaxAgeMs;
+    int64_t pose_us = -1; // optional DVP dequeue time, same monotonic clock
 };
 // Latest-wins mailbox: one coherent payload, no heap queue, and no lock is
 // held across UART, HTTP, LVGL, or any other blocking operation.
