@@ -343,13 +343,15 @@ bool PerceptionStream::Take(Result& result)
         const auto id=range?static_cast<unsigned long>(number):0UL;
         const bool valid=range && number==static_cast<double>(id) && cJSON_IsNumber(session) &&
                          session->valuedouble==static_cast<double>(session_);
+        if(valid && id>newest) {
+            const auto& context=contexts_[id%contexts_.size()];
+            if(context.frame==id) {
+                result.context=context;
+                result.vision=stackchan::perception::ReadVision(root,context.request_gaze);
+                newest=id;
+            }
+        }
         cJSON_Delete(root);
-        if(!valid || id<=newest) continue;
-        auto& context=contexts_[id%contexts_.size()];
-        if(context.frame!=id) continue;
-        result.context=context;
-        result.json.assign(buffer,static_cast<size_t>(size));
-        newest=id;
     }
     if(!newest) return false;
     large_gate_.Received(newest);

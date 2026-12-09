@@ -10,7 +10,7 @@ class StackChanCamera;
 class StackChanAvatarDisplay;
 
 // Keeps the real-time audio path limited to a bounded PSRAM copy. Xavier I/O,
-// RAW frame transport and servo requests run in the PSRAM-backed conversation worker.
+// MJPEG transport and servo requests run in the PSRAM-backed conversation worker.
 // A single short-lived PSRAM task overlaps the initial DOA request with vision.
 class StackChanPerception {
 public:
@@ -23,17 +23,12 @@ public:
     static std::string MonitorUrl();
 
 private:
-    enum class Gaze { Unknown, Contact, Away };
-
     static constexpr size_t kSampleRate     = 16000;
     static constexpr size_t kRingFrames     = kSampleRate * 2;
     static constexpr size_t kSnapshotFrames = kSampleRate;
 
     static void WorkerEntry(void* context);
     void RunWorker(uint64_t snapshot_end);
-    bool ParseVision(const std::string& response, bool request_gaze, float& center_x, float& center_y, float& score,
-                     float& face_height, float& body_target_x, float& body_target_y, float& body_score,
-                     bool& valid_frame, Gaze& gaze);
 
     StackChanCamera* camera_ = nullptr;
     StackChanAvatarDisplay* display_ = nullptr;

@@ -5,6 +5,7 @@
 #include "perception_retry_wait.h"
 #include "rtp_pacer.h"
 #include "perception_transport_policy.h"
+#include "perception_vision.h"
 #include <atomic>
 #include <device_state.h>
 #include <stackchan/config/perception_rate.h>
@@ -36,7 +37,7 @@ public:
         int width = 0, height = 0;
         uint32_t format = 0;
     };
-    struct Result { Context context; std::string json; };
+    struct Result { Context context; stackchan::perception::VisionObservation vision; };
     enum class SendResult { Prepared, Waiting, Sent, Dropped, CaptureFailed, Disconnected };
     ~PerceptionStream();
     bool Connected() const;
