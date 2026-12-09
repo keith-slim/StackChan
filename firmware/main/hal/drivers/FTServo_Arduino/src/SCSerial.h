@@ -33,6 +33,7 @@ private:
 	uint32_t _event_full = 0, _rx_calls = 0, _rx_short = 0, _rx_max_us = 0, _ack_max_us = 0;
 	uint32_t _tx_max_us = 0, _tx_fail = 0;
 	int64_t _report_us = 0;
+	uint32_t _reported_uart_errors[7]{};
 	int64_t _reply_deadline_us = 0;
 	bool _tx_ok = true;
 	// Exact TX frame for stripping local echoes; no heap allocation.

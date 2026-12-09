@@ -47,9 +47,7 @@ void Motion::UpdateWorker(void* arg)
     executor::owner.store(xTaskGetCurrentTaskHandle(), std::memory_order_release);
     const TickType_t period = pdMS_TO_TICKS(20) ? pdMS_TO_TICKS(20) : 1;
     TickType_t last = xTaskGetTickCount() - period;
-    int64_t report_at = esp_timer_get_time();
-    uint32_t cycles = 0, overruns = 0, max_us = 0, max_gap_ms = 0;
-    TickType_t previous_update = last;
+
     while (!self->_worker_stop.load()) {
         self->_yaw_servo->servicePriorityStop();
         self->_pitch_servo->servicePriorityStop();
@@ -57,27 +55,8 @@ void Motion::UpdateWorker(void* arg)
         const TickType_t now = xTaskGetTickCount();
         const TickType_t elapsed = now - last;
         if (elapsed >= period) {
-            const uint32_t gap_ms = (now - previous_update) * portTICK_PERIOD_MS;
-            previous_update = now;
-            if (gap_ms > max_gap_ms) max_gap_ms = gap_ms;
             last += (elapsed / period) * period;
-            const int64_t started = esp_timer_get_time();
             self->updateServos();
-            const uint32_t us = esp_timer_get_time() - started;
-            ++cycles;
-            if (us > 20000) ++overruns;
-            if (us > max_us) max_us = us;
-            if (started - report_at >= 10000000) {
-                ESP_LOGI("Motion", "[SERVO_CYCLE] cycles=%lu overruns=%lu max_us=%lu max_gap_ms=%lu",
-                         (unsigned long)cycles, (unsigned long)overruns,
-                         (unsigned long)max_us, (unsigned long)max_gap_ms);
-                ESP_LOGI("Motion", "[SERVO_DISPATCH] requests=%lu wait_max_us=%lu run_max_us=%lu",
-                         (unsigned long)executor::request_count, (unsigned long)executor::wait_max_us,
-                         (unsigned long)executor::run_max_us);
-                executor::request_count = executor::wait_max_us = executor::run_max_us = 0;
-                cycles = overruns = max_us = max_gap_ms = 0;
-                report_at = started;
-            }
         }
         const TickType_t spent = xTaskGetTickCount() - last;
         if (spent < period) ulTaskNotifyTake(pdTRUE, period - spent);

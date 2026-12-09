@@ -538,6 +538,9 @@ private:
     uint32_t _stall_retry_ok = 0, _stall_retry_fail = 0;
     uint32_t _stall_last_valid_tick = 0;
     uint32_t _stall_errors[5] = {}; // 0: invalid range/other, 1..4: SCS_ERR_LIST
+    uint32_t _reported_read_fail=0, _reported_stall_fail=0, _reported_ack_invalid=0;
+    uint32_t _reported_header_id[2]{}, _reported_header_length[2]{};
+    uint32_t _reported_stall_errors[5]{};
 
     static constexpr uint32_t kStallFeedbackIntervalMs = 50;
     static constexpr int kStallMinTargetDeltaRaw       = 8;
@@ -601,31 +604,38 @@ private:
         if (now - _diag_tick < 10000) return;
         _diag_tick = now;
         _scs_bus.reportDiagnostics();
-        mclog::tagInfo(_tag, "[SERVO_BUS] id={} pos_ok={} retry_ok={} pos_fail={} shared={} stall_ok={} stall_fail={}",
-                       _config.id, _read_ok, _read_retry_ok, _read_fail, _read_shared, _stall_ok, _stall_fail);
-        mclog::tagInfo(_tag, "[SERVO_WRITE_RATE] id={} normal_sent={} normal_skipped={} tracking_sent={} tracking_skipped={}",
-                       _config.id, _normal_write_sent, _normal_write_skipped,
-                       _tracking_write_sent, _tracking_write_skipped);
+        // Only new faults; optional write ACK absence is not a fault.
+        // Never reset protocol counters used by command acceptance checks.
+        const uint32_t read_fail = _read_fail - _reported_read_fail;
+        const uint32_t stall_fail = _stall_fail - _reported_stall_fail;
+        _reported_read_fail = _read_fail;
+        _reported_stall_fail = _stall_fail;
         const auto& ack = _scs_bus.getWriteAckDiagnostic(_config.id);
-        mclog::tagInfo(_tag, "[SERVO_WRITE_ACK] id={} received={} absent={} invalid={}",
-                       _config.id, ack.received, ack.absent, ack.invalid);
+        const uint32_t invalid = ack.invalid - _reported_ack_invalid;
+        _reported_ack_invalid = ack.invalid;
+        if (read_fail || stall_fail || invalid)
+            ESP_LOGW("ScsServo", "[SERVO_BUS_ERROR] id=%d pos_fail=%lu stall_fail=%lu ack_invalid=%lu",
+                     _config.id, (unsigned long)read_fail, (unsigned long)stall_fail, (unsigned long)invalid);
         for (int kind = 0; kind < 2; ++kind) {
             const auto& d = _scs_bus.getReadHeaderDiagnostic(_config.id, kind != 0);
-            if (!d.wrong_id && !d.wrong_length) continue;
-            mclog::tagInfo(_tag, "[SERVO_RX_HEADER] id={} long_read={} wrong_id={} wrong_length={} rx_ff={} rx_other_servo={} rx_zero={} rx_other={} ack_length={} read_echo_prefix={} ack_skipped={}",
-                           _config.id, kind, d.wrong_id, d.wrong_length, d.rx_ff, d.rx_other_servo,
-                           d.rx_zero, d.rx_other, d.ack_length, d.read_echo_prefix, d.ack_skipped);
-            mclog::tagInfo(_tag, "[SERVO_RX_LAST] id={} long_read={} addr={} bytes={} rx_id={} rx_len={} rx_status={} prev_id={} prev_cmd={} prev_addr={}",
-                           _config.id, kind, static_cast<unsigned>(d.address), static_cast<unsigned>(d.requested_bytes),
-                           static_cast<unsigned>(d.rx_id), static_cast<unsigned>(d.rx_length), static_cast<unsigned>(d.rx_status),
-                           static_cast<unsigned>(d.previous_id), static_cast<unsigned>(d.previous_command), static_cast<unsigned>(d.previous_address));
+            const uint32_t wrong_id = d.wrong_id - _reported_header_id[kind];
+            const uint32_t wrong_length = d.wrong_length - _reported_header_length[kind];
+            _reported_header_id[kind] = d.wrong_id;
+            _reported_header_length[kind] = d.wrong_length;
+            if (!wrong_id && !wrong_length) continue;
+            ESP_LOGW("ScsServo", "[SERVO_RX_ERROR] id=%d long_read=%d wrong_id=%lu wrong_length=%lu addr=%u rx_id=%u rx_len=%u",
+                     _config.id, kind, (unsigned long)wrong_id, (unsigned long)wrong_length,
+                     (unsigned)d.address, (unsigned)d.rx_id, (unsigned)d.rx_length);
         }
-        if (_config.enableStallProtection) {
-            mclog::tagInfo(_tag, "[SERVO_STALL_BUS] id={} no_reply={} checksum={} wrong_id={} wrong_length={} invalid_other={} retry_ok={} retry_fail={}",
-                           _config.id, _stall_errors[ERR_NO_REPLY], _stall_errors[ERR_CRC_CMP],
-                           _stall_errors[ERR_SLAVE_ID], _stall_errors[ERR_BUFF_LEN], _stall_errors[0],
-                           _stall_retry_ok, _stall_retry_fail);
+        uint32_t errors[5]{};
+        for (unsigned i=0;i<5;++i) {
+            errors[i]=_stall_errors[i]-_reported_stall_errors[i];
+            _reported_stall_errors[i]=_stall_errors[i];
         }
+        if (stall_fail)
+            ESP_LOGW("ScsServo", "[SERVO_STALL_READ_ERROR] id=%d no_reply=%lu checksum=%lu wrong_id=%lu wrong_length=%lu invalid_other=%lu",
+                     _config.id, (unsigned long)errors[ERR_NO_REPLY], (unsigned long)errors[ERR_CRC_CMP],
+                     (unsigned long)errors[ERR_SLAVE_ID], (unsigned long)errors[ERR_BUFF_LEN], (unsigned long)errors[0]);
     }
 
     static int abs_int(int value)

@@ -284,14 +284,17 @@ void SCSerial::reportDiagnostics()
 	if (now - _report_us < 10000000) return;
 	_report_us = now;
 	drainEvents();
-	ESP_LOGI(TAG, "[SERVO_UART] events=%d fifo_ovf=%lu buffer_full=%lu frame=%lu parity=%lu break=%lu queue_full=%lu",
-	         _events != nullptr, (unsigned long)_fifo_overflow, (unsigned long)_buffer_full,
-	         (unsigned long)_frame_error, (unsigned long)_parity_error, (unsigned long)_breaks, (unsigned long)_event_full);
-	ESP_LOGI(TAG, "[SERVO_IO] rx_calls=%lu rx_short=%lu rx_max_us=%lu ack_max_us=%lu tx_max_us=%lu tx_fail=%lu",
-	         (unsigned long)_rx_calls, (unsigned long)_rx_short, (unsigned long)_rx_max_us,
-	         (unsigned long)_ack_max_us, (unsigned long)_tx_max_us, (unsigned long)_tx_fail);
-	ESP_LOGI(TAG, "[SERVO_RX_RESYNC] ack_echo=%lu ack_resync=%lu ack_echo_only=%lu ack_after_1ms=%lu",
-	         (unsigned long)_ack_echo, (unsigned long)_ack_resync,
-	         (unsigned long)_ack_echo_only, (unsigned long)_ack_after_1ms);
+	const uint32_t current[] = {_fifo_overflow,_buffer_full,_frame_error,_parity_error,_breaks,_event_full,_tx_fail};
+	uint32_t delta[7]{};
+	bool fault=false;
+	for (unsigned i=0;i<7;++i) {
+		delta[i]=current[i]-_reported_uart_errors[i];
+		_reported_uart_errors[i]=current[i];
+		fault=fault || delta[i]!=0;
+	}
+	if (fault)
+		ESP_LOGW(TAG, "[SERVO_UART_ERROR] fifo_ovf=%lu buffer_full=%lu frame=%lu parity=%lu break=%lu queue_full=%lu tx_fail=%lu",
+		         (unsigned long)delta[0],(unsigned long)delta[1],(unsigned long)delta[2],
+		         (unsigned long)delta[3],(unsigned long)delta[4],(unsigned long)delta[5],(unsigned long)delta[6]);
 	_rx_max_us = _ack_max_us = _tx_max_us = 0;
 }
