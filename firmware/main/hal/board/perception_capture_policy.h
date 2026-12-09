@@ -3,8 +3,8 @@
 #include <stackchan/port_stage1/perception_mailbox.h>
 
 namespace stackchan::perception_capture {
-// CoreS3 DVP requests one MMAP buffer. Following a successful capture,
-// its next queued image cannot precede the previous capture's start.
+// Single-buffer copy fallback: following a successful capture its next
+// queued image cannot precede the previous capture's start.
 // Reserve half of the existing freshness budget for processing/transport.
 inline constexpr int64_t kReuseWindowUs =
     int64_t(stage1::kPerceptionMaxAgeMs) * 1000 / 2;

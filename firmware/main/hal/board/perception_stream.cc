@@ -125,7 +125,7 @@ void PerceptionStream::RecordSend(const Context& context, SendResult result, con
           std::strcmp(context.camera.result,"stale_jpeg")==0));
     stats_.Send(result==SendResult::Sent,policy,context.camera.capture_ms,
                 context.send_ms,context.camera.copy_ms,context.camera.discarded_frames,
-                context.camera.wait_us,context.camera.buffer_us,context.camera.prefetched);
+                context.camera.wait_us,context.camera.buffer_us,context.camera.prefetched,context.camera.zero_copy);
     if(!policy && result==SendResult::CaptureFailed)
         ESP_LOGW(kTag,"[TRACK_SEND] n=%lu result=%s cap=%lu",context.frame,context.camera.result,context.camera.capture_ms);
 }
