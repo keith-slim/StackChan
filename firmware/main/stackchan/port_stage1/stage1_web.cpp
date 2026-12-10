@@ -312,7 +312,7 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <label><input id="dtBody" type="checkbox" checked> 身体検知</label>
 <label><input id="dtFace" type="checkbox" checked> 顔検知</label>
 <label><input id="dtGaze" type="checkbox" checked> 目線検知</label>
-<div class="buttons"><button id="dtStart" type="button" disabled>開始</button><button id="dtStop" type="button" disabled>停止</button></div>
+<div class="buttons"><button id="dtStart" type="button">開始</button><button id="dtStop" type="button">停止</button></div>
 <span id="dtStatus" class="status" role="status">読み込み中…</span>
 <small>AI待機中のみ開始。会話・自動動作・探索旋回・DOAを停止。複数選択可。目線には内部顔検出が必要。顔・身体ともOFFの場合は追従しません。</small>
 </section>
@@ -534,6 +534,11 @@ for(const [key,name,def,min,max,unit,desc] of dtSpecs){
 document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);};
 const dtClient=(Math.floor(Math.random()*2147483646)+1);
 let dtSelected=false,dtTimer=null,dtBusy=false,dtOwned=false,dtState=0,dtAvailable=false,dtApplied=null;
+let dtPending=null,dtKnown=false,dtOwner=0,dtLeaving=false;
+function dtReservationStatus(){
+ if(!dtPending)return;
+ dtStatus.textContent=dtPending.action==='start'?'開始予約中：AI待機・操作可能になると自動開始します':'停止予約中：処理可能になり次第停止します';
+}
 function dtValues(){
  const mask=dtChecks.reduce((n,c,i)=>n|(c.checked?1<<i:0),0);
  if(!mask)throw Error('検知対象を1つ以上選択してください');
@@ -547,13 +552,13 @@ function dtValues(){
  return values;
 }
 function dtControls(){
- dtStart.disabled=dtBusy||!dtAvailable||dtState!==0;
- dtStop.disabled=dtBusy||!dtOwned||dtState===0||dtState===3;
+ dtStart.disabled=false;
+ dtStop.disabled=false;
  dtApply.disabled=dtBusy||!dtOwned||dtState!==2;
  dtStatsReset.disabled=dtApply.disabled;
 }
 function dtRender(d){
- dtState=d.state;dtAvailable=Boolean(d.available);dtOwned=d.owner===dtClient&&dtState!==0;
+ dtKnown=true;dtOwner=d.owner;dtState=d.state;dtAvailable=Boolean(d.available);dtOwned=d.owner===dtClient&&dtState!==0;
  dtApplied=d.config;
  const labels=['停止中','起動要求中','検知テスト中','停止処理中'];
  dtStatus.textContent=labels[dtState]||'不明';
@@ -561,10 +566,11 @@ function dtRender(d){
  else if(!dtOwned)dtStatus.textContent+='（別の画面で操作中）';
  else if(dtState===2)dtStatus.textContent+='：'+['身体','顔','目線'].filter((_,i)=>d.config.mask&(1<<i)).join('・');
  for(const [key,,,,,unit] of dtSpecs)document.getElementById('dtCurrent_'+key).textContent='適用中：'+(dtState===2?d.config[key]+unit:'—');
+ dtReservationStatus();
  dtControls();
 }
 async function dtRequest(action,values){
- if(dtBusy)return;
+ if(dtBusy)return false;
  dtBusy=true;dtControls();
  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),3500);
  try{
@@ -577,24 +583,54 @@ async function dtRequest(action,values){
   const d=await res.json();
   if(!Number.isInteger(d.state)||!d.config)throw Error('invalid test status');
   dtRender(d);
- }catch(e){dtStatus.textContent='検知テスト要求失敗・未確認：'+e.message;dtAvailable=false;}
- finally{clearTimeout(timeout);dtBusy=false;dtControls();}
+  return true;
+ }catch(e){dtStatus.textContent='検知テスト要求失敗・未確認：'+e.message;dtAvailable=false;dtKnown=false;return false;}
+ finally{
+  clearTimeout(timeout);dtBusy=false;dtControls();
+  if(dtLeaving){
+   if(dtOwned||action==='start')dtSendStopBeacon();
+   dtLeaving=false;
+  }
+ }
+}
+function dtSendStopBeacon(){
+ const body=new Blob([JSON.stringify({action:'stop',client:dtClient})],{type:'application/json'});
+ navigator.sendBeacon('/api/stage1/perception/test',body);
 }
 async function dtPoll(){
  clearTimeout(dtTimer);
  if(!dtSelected||document.hidden)return;
- await dtRequest(dtOwned?'heartbeat':null);
+ if(dtBusy){dtWakePoll();return;}
+ const pending=dtPending;
+ if(pending&&dtKnown){
+  if(pending.action==='start'&&dtOwned&&dtState!==3){
+   dtPending=null;
+  }else if(pending.action==='stop'&&(dtState===0||(!dtOwned&&dtOwner!==dtClient))){
+   dtPending=null;
+  }else if((pending.action==='start'&&dtState===0&&dtAvailable)||(pending.action==='stop'&&dtOwned&&dtState!==3)){
+   const ok=await dtRequest(pending.action,pending.values);
+   if(ok&&dtPending===pending)dtPending=null;
+  }
+ }
+ if(dtSelected&&!document.hidden&&!dtBusy)await dtRequest(dtOwned?'heartbeat':null);
+ dtReservationStatus();
  if(dtSelected&&!document.hidden)dtTimer=setTimeout(dtPoll,1000);
 }
-function dtLeave(){
+function dtWakePoll(){
  clearTimeout(dtTimer);
- if(dtOwned||dtBusy){
-  const body=new Blob([JSON.stringify({action:'stop',client:dtClient})],{type:'application/json'});
-  navigator.sendBeacon('/api/stage1/perception/test',body);
- }
+ if(dtSelected&&!document.hidden)dtTimer=setTimeout(function retry(){
+  if(!dtSelected||document.hidden)return;
+  if(dtBusy){dtTimer=setTimeout(retry,100);return;}
+  dtPoll();
+ },0);
 }
-dtStart.onclick=()=>{try{dtRequest('start',dtValues());}catch(e){dtStatus.textContent=e.message;}};
-dtStop.onclick=()=>dtRequest('stop');
+function dtLeave(){
+ clearTimeout(dtTimer);dtPending=null;dtKnown=false;
+ if(dtBusy)dtLeaving=true;
+ if(dtOwned||dtBusy)dtSendStopBeacon();
+}
+dtStart.onclick=()=>{try{dtPending={action:'start',values:dtValues()};dtReservationStatus();dtWakePoll();}catch(e){dtStatus.textContent=e.message;}};
+dtStop.onclick=()=>{dtPending={action:'stop'};dtReservationStatus();dtWakePoll();};
 dtApply.onclick=()=>{try{dtRequest('apply',dtValues());}catch(e){dtStatus.textContent=e.message;}};
 dtStatsReset.onclick=()=>{if(dtApplied)dtRequest('apply',dtApplied);};
 document.addEventListener('visibilitychange',()=>{if(document.hidden)dtLeave();else if(dtSelected)dtPoll();});
