@@ -196,7 +196,7 @@ uint32_t Servo::trackWithSpeed(int angle, int speed, const int* measured_start, 
     _tracking_velocity = velocity;
     _goal = uitk::clamp(angle, _angle_limit.x, _angle_limit.y);
     _angle_anim.teleport(static_cast<int>(std::lround(position)));
-    if (!_torque_commanded_enabled) setTorqueEnabled(true);
+    if (!_torque_commanded_enabled) enable_torque_for_command();
     if (!preserve_trajectory && measured_start) reanchor_tracking_impl(static_cast<int>(std::lround(position)));
     _tracking_replan_pending = pending_replan;
     if (!preserve_trajectory) _tracking_tick = GetHAL().millis();
@@ -224,7 +224,7 @@ bool Servo::startHardwareSweep(int angle, int rate, uint32_t& revision, bool ret
     identify_command(event);
     _goal = uitk::clamp(angle, _angle_limit.x, _angle_limit.y);
     _angle_anim.teleport(measured);
-    if (!_torque_commanded_enabled) setTorqueEnabled(true);
+    if (!_torque_commanded_enabled) enable_torque_for_command();
     _profile = Profile::HardwareSweep;
     revision = getCommandRevision();
     // Even a missing ACK may mean the command took effect. Keep ownership
@@ -316,7 +316,7 @@ void Servo::moveWithDuration(int angle, uint32_t duration_ms, uint32_t now, even
     _goal = angle;
     _timed_move.Start(current, _goal, duration_ms, now);
     _profile = _timed_move.Active() ? Profile::Timed : Profile::Idle;
-    if (_timed_move.Active() && !_torque_commanded_enabled) setTorqueEnabled(true);
+    if (_timed_move.Active() && !_torque_commanded_enabled) enable_torque_for_command();
     // Replace any in-flight spring target with the sampled starting pose.
     if (was_moving && _torque_commanded_enabled) set_angle_impl(current);
 }
@@ -388,7 +388,7 @@ void Servo::update_angle_anim_target(int angle, events::Token event)
     }
     // Initialization and auto-release leave the actuator torque OFF.
     // A position register write alone does not re-enable it.
-    if (!_torque_commanded_enabled) setTorqueEnabled(true);
+    if (!_torque_commanded_enabled) enable_torque_for_command();
     _goal = angle;
     _angle_anim = _goal;
     _profile = Profile::Spring;

@@ -211,6 +211,13 @@ protected:
     std::atomic<uint32_t> _command_revision{0};
     CommandIdentity _command_identity{}; // under _state_mutex
     void identify_command(events::Token event) { _command_identity = {event, getCommandRevision()}; }
+    // Only enable requests issued as part of a motion carry its identity.
+    bool _enabling_for_command = false;
+    void enable_torque_for_command() {
+        _enabling_for_command = true;
+        setTorqueEnabled(true);
+        _enabling_for_command = false;
+    }
 
     uint32_t _last_tick               = 0;
     uint32_t _last_torque_check_tick  = 0;

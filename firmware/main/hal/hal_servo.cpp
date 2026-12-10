@@ -427,7 +427,7 @@ public:
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
-        const auto receipt = enabled ? _command_identity : feedback_identity();
+        const auto receipt = enabled ? (_enabling_for_command ? _command_identity : CommandIdentity{}) : feedback_identity();
         if (_scs_bus.EnableTorque(_config.id, enabled ? 1 : 0) != 1)
             fault(FaultOp::Write, receipt, -1, kTxFailed);
         observe_protocol(receipt, -1);
@@ -547,7 +547,7 @@ private:
     // The last transmitted position may still belong to the previous revision.
     CommandIdentity _physical_identity{};
     enum class FaultOp : unsigned { Position, Feedback, Write, State, Ack, HeaderId, HeaderLength, Count };
-    static constexpr uint8_t kTxFailed = 0xff, kAckInvalid = 0xfe;
+    static constexpr uint8_t kTxFailed = 0xff, kAckInvalid = 0xfe, kModeFailed = 0xfd;
     std::array<ServoFaultLog, static_cast<unsigned>(FaultOp::Count)> _faults{};
     uint32_t _reported_ack_invalid=0;
     uint32_t _reported_header_id[2]{}, _reported_header_length[2]{};
@@ -579,6 +579,7 @@ private:
             case ERR_BUFF_LEN: return "wrong_length";
             case kTxFailed: return "tx_failed";
             case kAckInvalid: return "ack_invalid";
+            case kModeFailed: return "mode_failed";
             default: return "unknown";
         }
     }
@@ -624,17 +625,28 @@ private:
     void emit_fault(FaultOp op, const ServoFaultSample& sample, uint32_t first, uint32_t count)
     {
         static constexpr const char* names[] = {"pos", "feedback", "write", "state", "ack", "header_id", "header_len"};
+        if (op == FaultOp::HeaderId || op == FaultOp::HeaderLength) {
+            ESP_LOGW("ScsServo", "[SERVO_FAULT] event_id=%lu type=%u rev=%lu id=%d op=%s err=%s n=%lu at=%lu-%lu long=%u addr=%u rx_id=%u rx_len=%u",
+                (unsigned long)sample.command.event.generation, (unsigned)sample.command.event.type,
+                (unsigned long)sample.command.revision, _config.id, names[static_cast<unsigned>(op)],
+                communication_error_name(sample.error), (unsigned long)count, (unsigned long)first,
+                (unsigned long)sample.at, (unsigned)sample.long_read, (unsigned)sample.address,
+                (unsigned)sample.rx_id, (unsigned)sample.rx_length);
+            return;
+        }
         ESP_LOGW("ScsServo", "[SERVO_FAULT] event_id=%lu type=%u rev=%lu id=%d op=%s err=%s n=%lu at=%lu-%lu target=%d actual=%d age=%lu",
             (unsigned long)sample.command.event.generation, (unsigned)sample.command.event.type,
             (unsigned long)sample.command.revision, _config.id, names[static_cast<unsigned>(op)],
             communication_error_name(sample.error), (unsigned long)count, (unsigned long)first,
             (unsigned long)sample.at, sample.target, sample.actual, (unsigned long)sample.actual_age);
     }
-    void fault(FaultOp op, CommandIdentity receipt, int target, uint8_t error, uint32_t count = 1)
+    void fault(FaultOp op, CommandIdentity receipt, int target, uint8_t error, uint32_t count = 1,
+               uint8_t addr = 0, uint8_t rx_id = 0, uint8_t rx_len = 0, uint8_t long_read = 0)
     {
         const uint32_t now = GetHAL().millis();
         ServoFaultSample sample{receipt, now, target, _last_valid_position,
-                                _last_valid_position < 0 ? 0 : now - _last_valid_tick, error};
+                                _last_valid_position < 0 ? 0 : now - _last_valid_tick, error,
+                                addr, rx_id, rx_len, long_read};
         _faults[static_cast<unsigned>(op)].Record(sample, count,
             [&](const auto& value, uint32_t first, uint32_t n) { emit_fault(op, value, first, n); });
     }
@@ -649,9 +661,11 @@ private:
         for (int kind = 0; kind < 2; ++kind) {
             const auto& d = _scs_bus.getReadHeaderDiagnostic(_config.id, kind != 0);
             if (d.wrong_id != _reported_header_id[kind])
-                fault(FaultOp::HeaderId, receipt, target, ERR_SLAVE_ID, d.wrong_id - _reported_header_id[kind]);
+                fault(FaultOp::HeaderId, receipt, target, ERR_SLAVE_ID, d.wrong_id - _reported_header_id[kind],
+                      d.address, d.rx_id, d.rx_length, static_cast<uint8_t>(kind));
             if (d.wrong_length != _reported_header_length[kind])
-                fault(FaultOp::HeaderLength, receipt, target, ERR_BUFF_LEN, d.wrong_length - _reported_header_length[kind]);
+                fault(FaultOp::HeaderLength, receipt, target, ERR_BUFF_LEN, d.wrong_length - _reported_header_length[kind],
+                      d.address, d.rx_id, d.rx_length, static_cast<uint8_t>(kind));
             _reported_header_id[kind] = d.wrong_id;
             _reported_header_length[kind] = d.wrong_length;
         }
@@ -847,7 +861,7 @@ private:
         _last_ack_raw = -1;
         const auto receipt = targetMode == Mode::Position ? _command_identity : CommandIdentity{};
         if (_scs_bus.SwitchMode(_config.id, static_cast<uint8_t>(targetMode)) < 0)
-            fault(FaultOp::Write, receipt, -1, kTxFailed);
+            fault(FaultOp::Write, receipt, -1, kModeFailed);
         observe_protocol(receipt, -1);
         _current_mode = targetMode;
     }

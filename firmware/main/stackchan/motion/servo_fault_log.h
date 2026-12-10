@@ -17,6 +17,7 @@ struct ServoFaultSample {
     int target = -1, actual = -1;
     uint32_t actual_age = 0;
     uint8_t error = 0;
+    uint8_t address = 0, rx_id = 0, rx_length = 0, long_read = 0;
 };
 // A fixed-size per-operation accumulator. First failure is immediate;
 // repeats are batched only when their actual command and error match.
@@ -26,7 +27,7 @@ public:
     void Record(ServoFaultSample sample, uint32_t count, Emit emit) {
         if (!count) return;
         if (!valid_ || !(last_.command == sample.command) ||
-            last_.error != sample.error || sample.at - last_.at >= kPeriodMs) {
+            last_.error != sample.error || last_.long_read != sample.long_read || sample.at - last_.at >= kPeriodMs) {
             Flush(emit);
             valid_ = true;
             last_ = sample;
