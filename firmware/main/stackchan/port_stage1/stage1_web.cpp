@@ -85,28 +85,28 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 .save{margin:0 0 16px}.save button{font-weight:600}
 .app:has(#faceMonitor:not([hidden])){max-width:none}
 .app:has(#faceMonitor:not([hidden])) main{padding:8px}
-.face-monitor{container-type:inline-size;line-height:1.35}
-.face-monitor .card{padding:6px 8px;margin:0;border-radius:4px}
-.face-monitor h2{font-size:13px;margin:0 0 4px}
-.face-monitor small{font-size:10px;line-height:1.25}
-.face-monitor button,.face-monitor input[type=number],.face-monitor select{font-size:12px;min-height:24px;padding:2px 5px;border-radius:4px}
+.face-monitor{container-type:inline-size;font-size:11px;line-height:1.25}
+.face-monitor .card{padding:4px 5px;margin:0;border-radius:3px}
+.face-monitor h2{font-size:12px;margin:0 0 3px}
+.face-monitor small{font-size:10px;line-height:1.2}
+.face-monitor button,.face-monitor input[type=number],.face-monitor select{font-size:11px;min-height:20px;padding:1px 4px;border-radius:3px}
 .face-monitor .buttons{gap:4px}
 .face-monitor .status{margin:3px 0;min-height:0}
-.dt-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,390px);gap:6px;align-items:start}
+.dt-layout{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:4px;align-items:start}
 .dt-side{display:grid;gap:5px;min-width:0}
-.dt-top{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-bottom:5px!important}
+.dt-top{display:flex;flex-wrap:wrap;align-items:center;gap:2px 7px;margin-bottom:5px!important}
 .dt-top h2,.dt-top label{margin:0}
 .dt-top label{display:inline-flex;align-items:center;gap:4px}
 .dt-top small{flex-basis:100%}
-.dt-field{display:grid;grid-template-columns:minmax(0,1fr) 56px auto;gap:1px 5px;align-items:center;padding:3px 0;border-bottom:1px solid #e6eaf0}
-.dt-field label{margin:0;font-size:12px}
+.dt-field{display:grid;grid-template-columns:max-content 44px max-content;gap:1px 4px;align-items:center;justify-content:start;padding:2px 0;border-bottom:1px solid #e6eaf0}
+.dt-field label{margin:0;font-size:11px}
 .dt-field input[type=number]{width:100%;min-width:0}
-.dt-field small{grid-column:1/-1}
-.dt-field .dt-current{grid-column:1/-1;color:#465976}
-.dt-side .monitor-fps{gap:3px 6px}
+.dt-field .dt-info{grid-column:1/-1;max-width:248px;overflow-wrap:anywhere}
+.dt-field .dt-current{display:inline;color:#465976}
+.dt-side .monitor-fps{gap:2px 4px}
 .dt-side .monitor-fps input[type=number]{width:65px}
 .dt-side .monitor-fps small{flex-basis:100%}
-@container(max-width:760px){.dt-layout{grid-template-columns:minmax(0,1fr)}.face-monitor iframe{height:max(340px,75cqw)}}
+@container(max-width:600px){.dt-layout{grid-template-columns:minmax(0,1fr)}.face-monitor iframe{height:max(340px,calc(100dvh - 120px))}}
 
 .monitor-fps{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px}
 .monitor-fps label{margin:0}
@@ -524,11 +524,11 @@ const dtInputs={};
 for(const [key,name,def,min,max,unit,desc] of dtSpecs){
  const row=document.createElement('div');row.className='dt-field';
  const label=document.createElement('label');label.textContent=name+'（'+unit+'）';
- const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;field.style.maxWidth='7rem';dtInputs[key]=field;
+ const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;dtInputs[key]=field;
  field.id='dtInput_'+key;label.htmlFor=field.id;row.append(label,field);
  const reset=document.createElement('button');reset.type='button';reset.textContent='初期値';reset.onclick=()=>{field.value=def;};row.append(reset);
- const info=document.createElement('small');info.textContent=desc+' 初期値 '+def+unit+' / 範囲 '+min+'〜'+max+unit;row.append(info);
- const current=document.createElement('small');current.className='dt-current';current.id='dtCurrent_'+key;row.append(current);
+ const info=document.createElement('small');info.className='dt-info';info.title=desc;info.textContent='初期 '+def+unit+' / 範囲 '+min+'〜'+max+unit;label.title=desc;row.append(info);
+ const current=document.createElement('small');current.className='dt-current';current.id='dtCurrent_'+key;info.append('　',current);
  document.getElementById('dtFields').append(row);
 }
 document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);};
