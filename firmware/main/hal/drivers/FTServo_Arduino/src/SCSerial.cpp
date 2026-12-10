@@ -123,10 +123,6 @@ int SCSerial::readBytes(unsigned char *nDat, int nLen, unsigned long timeout, bo
 		if (esp_timer_get_time() >= deadline) break;
 		size += len;
 	}
-	const uint32_t elapsed = esp_timer_get_time() - call_started;
-	++_rx_calls;
-	if (size != nLen) ++_rx_short;
-	if (elapsed > _rx_max_us) _rx_max_us = elapsed;
 	return size;
 }
 
@@ -196,10 +192,7 @@ void SCSerial::wFlushSCS()
 		return;
 	}
 
-	const int64_t started = esp_timer_get_time();
 	const esp_err_t result = _tx_ok ? uart_wait_tx_done(uart_num, pdMS_TO_TICKS(20)) : ESP_FAIL;
-	const uint32_t elapsed = esp_timer_get_time() - started;
-	if (elapsed > _tx_max_us) _tx_max_us = elapsed;
 	_tx_ok = result == ESP_OK;
 	_reply_deadline_us = _tx_ok ? esp_timer_get_time() + static_cast<int64_t>(IOTimeOut) * 1000 : 0;
 	if (result != ESP_OK) {
@@ -241,21 +234,13 @@ int SCSerial::readOptionalAck(u8 id, u8* data, int count, u16 timeoutUs)
 			const auto event = parser.Feed(bytes[i]);
 			if (event == ftservo::ReplyParser::Event::Match) {
 				parser.CopyFrame(data);
-				if (seen != count) ++_ack_resync;
-				if (received_at - started >= kDefaultAckTimeoutUs) ++_ack_after_1ms;
-				const uint32_t elapsed = esp_timer_get_time() - started;
-				if (elapsed > _ack_max_us) _ack_max_us = elapsed;
 				return count;
 			}
 			if (event == ftservo::ReplyParser::Event::Echo) {
-				++_ack_echo;
 				echo_bytes += _tx_frame_size;
 			}
 		}
 	}
-	const uint32_t elapsed = esp_timer_get_time() - started;
-	if (elapsed > _ack_max_us) _ack_max_us = elapsed;
-	if (echo_bytes > 0 && seen == echo_bytes) ++_ack_echo_only;
 	// A verified copy of our own TX is still an absent reply.
 	return seen > echo_bytes ? 1 : 0;
 }
@@ -296,5 +281,4 @@ void SCSerial::reportDiagnostics()
 		ESP_LOGW(TAG, "[SERVO_UART_ERROR] fifo_ovf=%lu buffer_full=%lu frame=%lu parity=%lu break=%lu queue_full=%lu tx_fail=%lu",
 		         (unsigned long)delta[0],(unsigned long)delta[1],(unsigned long)delta[2],
 		         (unsigned long)delta[3],(unsigned long)delta[4],(unsigned long)delta[5],(unsigned long)delta[6]);
-	_rx_max_us = _ack_max_us = _tx_max_us = 0;
 }

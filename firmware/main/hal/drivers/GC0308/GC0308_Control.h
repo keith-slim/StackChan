@@ -32,14 +32,6 @@ public:
 
     int VerifySensor();
     int ReadRegister(uint8_t reg, uint8_t& value); // Page 0 only
-    // Page-0 diagnostics only; never change ISP, AWB, output or timing.
-    struct ColorDiagnostics {
-        uint8_t isp1=0, isp2=0, awb=0, output=0;
-        uint8_t red=0, green=0, blue=0;
-        uint8_t interpolation=0, edge=0, edge_gain=0;
-        uint8_t meter_x=0, meter_y=0, orientation=0;
-    };
-    int ReadColorDiagnostics(ColorDiagnostics& value);
     // Verify horizontal orientation for both modes and the VGA CFA
     // sequence after STREAMON. Preserve vertical flip and other bits.
     // A failed check is retried on the next capture.

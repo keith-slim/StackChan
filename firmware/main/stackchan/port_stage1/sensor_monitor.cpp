@@ -150,13 +150,7 @@ void SampleLtr(const Settings& s, Snapshot& out) {
     }
     out.ltr_rc = !ok ? -EIO : (out.ch0 < 0 && out.proximity < 0 ? -EAGAIN : 0);
 }
-// Optional log-only measurement; never changes the outcome of camera sampling.
-struct ColorSample {
-    GC0308_Control::ColorDiagnostics value{};
-    int rc=-ENODATA;
-    bool attempted=false;
-};
-void SampleCamera(const Settings& s, Snapshot& out, bool idle, ColorSample* color) {
+void SampleCamera(const Settings& s, Snapshot& out, bool idle) {
     // AEC is independent of the optional target/gain override.
     const bool custom = s.camera_override || !s.auto_exposure;
     const bool need_apply = custom ?
@@ -242,10 +236,6 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle, ColorSample* colo
         out.pre_gain=value;
         if ((rc=control.ReadRegister(0x52,value))) return rc;
         out.post_gain=value;
-        if (color) {
-            color->attempted=true;
-            color->rc=control.ReadColorDiagnostics(color->value);
-        }
         return 0;
     });
     if (out.camera_rc && need_apply && out.apply_rc != 0) out.apply_rc=out.camera_rc;
@@ -269,12 +259,11 @@ void Worker(void*) {
     const bool idle=hal_bridge::is_xiaozhi_idle();
     const bool log_due=s.log_enabled && (s.ltr_enabled || s.camera_monitor) && (last_log_ms==0 ||
         out.sampled_ms-last_log_ms>=int64_t(s.log_seconds)*1000);
-    ColorSample color;
     if (!stackchan::low_battery::Active()) {
         SampleLtr(s,out);
         auto* camera=hal_bridge::board_get_camera();
         const int recovery_rc=idle && camera && camera->RecoveryPending() ? camera->RecoverIfIdle() : 0;
-        SampleCamera(s,out,idle,log_due && s.camera_monitor ? &color : nullptr);
+        SampleCamera(s,out,idle);
         if (recovery_rc==-ENOTRECOVERABLE || recovery_rc==-ENODEV) {
             out.camera_rc=recovery_rc;
             out.resolution_width=0;
@@ -302,20 +291,6 @@ void Worker(void*) {
         ESP_LOGI(kTag,"[SENSOR] ms=%lld LTR rc=%d ch=%d/%d lux=%.2f g=%d it=%d st=%d ps=%d sat=%d near=%d GC rc=%d %dx%d y=%d/%d ae=%d exp=%d gain=%d/%d/%d lim=%d/%d apply=%d",
             (long long)out.sampled_ms,out.ltr_rc,out.ch0,out.ch1,out.lux,out.als_gain,out.als_ms,out.als_status,out.proximity,out.saturated,out.near,
             out.camera_rc,out.width,out.height,out.luma,out.target,out.aec,out.exposure,out.gain,out.pre_gain,out.post_gain,out.pre_limit,out.post_limit,out.apply_rc);
-        if (color.attempted) {
-            const auto& v=color.value;
-            if (color.rc==0) {
-                ESP_LOGI(kTag,"[SENSOR] color ms=%lld %dx%d rc=0 isp20=%02x isp21=%02x awb22=%02x fmt24=%02x rgb5a5b5c=%02x/%02x/%02x int68=%02x edge73=%02x edge77=%02x meterf7f8=%02x/%02x orient14=%02x",
-                    (long long)out.sampled_ms,out.width,out.height,
-                    unsigned(v.isp1),unsigned(v.isp2),unsigned(v.awb),unsigned(v.output),
-                    unsigned(v.red),unsigned(v.green),unsigned(v.blue),unsigned(v.interpolation),
-                    unsigned(v.edge),unsigned(v.edge_gain),unsigned(v.meter_x),unsigned(v.meter_y),
-                    unsigned(v.orientation));
-            } else {
-                ESP_LOGI(kTag,"[SENSOR] color ms=%lld %dx%d rc=%d",
-                    (long long)out.sampled_ms,out.width,out.height,color.rc);
-            }
-        }
         if (out.vision_ms) {
             ESP_LOGI(kTag,"[SENSOR_VISION] sample_ms=%lld frame=%lu capture_ms=%lld result_ms=%lld valid=%d face=%d body=%d",
                 (long long)out.sampled_ms,(unsigned long)out.frame,(long long)out.vision_capture_ms,

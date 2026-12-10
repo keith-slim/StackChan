@@ -30,8 +30,7 @@ private:
 	static constexpr int kEventDepth = 16;
 	QueueHandle_t _events = nullptr;
 	uint32_t _fifo_overflow = 0, _buffer_full = 0, _frame_error = 0, _parity_error = 0, _breaks = 0;
-	uint32_t _event_full = 0, _rx_calls = 0, _rx_short = 0, _rx_max_us = 0, _ack_max_us = 0;
-	uint32_t _tx_max_us = 0, _tx_fail = 0;
+	uint32_t _event_full = 0, _tx_fail = 0;
 	int64_t _report_us = 0;
 	uint32_t _reported_uart_errors[7]{};
 	int64_t _reply_deadline_us = 0;
@@ -40,7 +39,6 @@ private:
 	u8 _tx_frame[262]{};
 	int _tx_frame_size = 0;
 	bool _tx_frame_complete = true;
-	uint32_t _ack_echo = 0, _ack_resync = 0, _ack_echo_only = 0, _ack_after_1ms = 0;
 	void rememberTx(const u8* data, int count);
 	void drainEvents();
 	int readBytes(unsigned char *nDat, int nLen, unsigned long timeout, bool interByteTimeout);

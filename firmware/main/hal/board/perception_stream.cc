@@ -95,7 +95,7 @@ bool PerceptionStream::Connect(const std::string& endpoint)
     session_=esp_random();
     if (!session_) session_=1;
     sequence_=esp_random(); timestamp_offset_=esp_random();
-    ESP_LOGI(kTag,"[TRACK_STREAM] RTP/UDP ready session=%lu (no handshake)",static_cast<unsigned long>(session_));
+    ESP_LOGI(kTag,"[TRACK_STREAM] RTP/UDP ready sid=%lu (no handshake)",static_cast<unsigned long>(session_));
     return true;
 }
 
