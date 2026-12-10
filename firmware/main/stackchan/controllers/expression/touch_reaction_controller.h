@@ -95,7 +95,7 @@ private:
             // issue a restoration command in the first place.
             if (restore_neck_ && neck_owned_ && neck_completion_.OwnsCurrent(sc.motion()) &&
                 !sc.motion().isModifyLocked()) {
-                sc.motion().moveWithSpeed(_prev_yaw, _prev_pitch, 200);
+                sc.motion().moveWithSpeed(_prev_yaw, _prev_pitch, 200, context.token);
                 neck_completion_.Capture(sc.motion(), now);
             }
             visual_active_ = false;
@@ -142,7 +142,7 @@ private:
         target_pitch = uitk::clamp(target_pitch, 0, 540);
         target_yaw   = uitk::clamp(target_yaw, -512, 512);
 
-        motion.moveWithSpeed(target_yaw, target_pitch, speed);
+        motion.moveWithSpeed(target_yaw, target_pitch, speed, token_);
         neck_completion_.Capture(motion, now);
         neck_owned_ = true;
     }

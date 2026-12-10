@@ -178,6 +178,7 @@ uint32_t Servo::trackWithSpeed(int angle, int speed, const int* measured_start, 
         return result;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
+    if (!motion_admitted()) return 0;
     const bool continuing = _profile == Profile::Tracking && _torque_commanded_enabled;
     const bool replacing_sweep = _profile == Profile::HardwareSweep;
     const bool resume_from_feedback = continuing && _tracking_replan_pending && measured_start;
@@ -213,7 +214,7 @@ bool Servo::startHardwareSweep(int angle, int rate, uint32_t& revision, bool ret
         return ok;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
-    if (!supports_hardware_sweep() || sweep_cancelled()) return false;
+    if (!motion_admitted() || !supports_hardware_sweep() || sweep_cancelled()) return false;
     if (_profile == Profile::HardwareSweep && _hardware_stop_requested.load(std::memory_order_acquire)) return false;
     if (retarget && (_profile != Profile::HardwareSweep || revision != getCommandRevision())) return false;
     if (!retarget && _profile == Profile::HardwareSweep) return false;
@@ -307,7 +308,9 @@ void Servo::moveWithDuration(int angle, uint32_t duration_ms, uint32_t now, even
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
+    if (!motion_admitted()) return;
     const bool was_moving = isMoving();
+    if (!motion_admitted()) return;
     const int current = uitk::clamp(getCurrentAngle(), _angle_limit.x, _angle_limit.y);
     cancel_profile();
     identify_command(event);
@@ -363,6 +366,7 @@ bool Servo::isMoving()
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
     // Avoid a servo status read while idle or after torque has been released.
     // Interpolation and its pending final write are tracked locally.
+    if (!motion_admitted()) return true; // unavailable is not physically stopped
     if (_profile != Profile::Idle) return true;
     return _torque_commanded_enabled && is_moving_impl();
 }
@@ -377,6 +381,7 @@ void Servo::apply_default_spring_options()
 
 void Servo::update_angle_anim_target(int angle, events::Token event)
 {
+    if (!motion_admitted()) return;
     const bool replacing_sweep = _profile == Profile::HardwareSweep;
     const int sweep_position = replacing_sweep ? getCurrentAngle() : 0;
     cancel_profile(true);

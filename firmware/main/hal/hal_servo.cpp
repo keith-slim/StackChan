@@ -93,6 +93,13 @@ public:
             executor::invoke([&] { update(); });
             return;
         }
+        {
+            std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
+            if (_communication_quarantined) {
+                std::lock_guard<std::mutex> bus_lock(_scs_bus_mutex);
+                recover_communication_locked(GetHAL().millis());
+            }
+        }
         Servo::update();
         // Continue monitoring the last physical setpoint even when the
         // interpolation has finished or its quantized position is unchanged.
@@ -143,6 +150,7 @@ public:
         std::unique_lock<std::mutex> bus_lock(_scs_bus_mutex);
         _sweep_hold_raw = -1;
         _sweep_hold_accepted = false;
+        _sweep_stop_waiting = false;
         _sweep_target_raw = angle_to_raw(angle);
         _sweep_rate = uitk::clamp(rate, 1, 1000);
         _sweep_retries = 0;
@@ -189,6 +197,13 @@ public:
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
         std::unique_lock<std::mutex> bus_lock(_scs_bus_mutex);
         const uint32_t started = GetHAL().millis();
+        if (!_sweep_stop_waiting) {
+            _sweep_stop_waiting = true;
+            _sweep_stop_since = started;
+        } else if (started - _sweep_stop_since >= 3000) {
+            quarantine_locked("sweep_stop_unconfirmed");
+            return false; // revision retired; never pretend that the hold was verified
+        }
         bool ack = false;
         uint8_t error = 0;
         if (_sweep_hold_raw < 0) {
@@ -274,6 +289,7 @@ public:
         }
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
         std::lock_guard<std::mutex> bus_lock(_scs_bus_mutex);
+        if (_communication_quarantined) return;
         const int mapped_angle = angle_to_raw(angle);
 
         // mclog::tagInfo(_tag, "id: {} mapped angle: {}", _id, mapped_angle);
@@ -350,6 +366,7 @@ public:
         }
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
         std::unique_lock<std::mutex> bus_lock(_scs_bus_mutex);
+        if (_communication_quarantined) return false;
         uint8_t communication_error = 0;
         int current_pos = -1;
         // Both short reads and bulk feedback populate the same measured cache.
@@ -393,8 +410,14 @@ public:
         std::lock_guard<std::mutex> bus_lock(_scs_bus_mutex);
         int moving = _scs_bus.ReadMove(_config.id);
         observe_protocol(feedback_identity(), _monitor_target);
-        if (moving < 0) fault(FaultOp::State, feedback_identity(), _monitor_target, _scs_bus.getLastError());
-        // Preserve existing movement status semantics in this integration.
+        if (moving < 0) {
+            fault(FaultOp::State, feedback_identity(), _monitor_target, _scs_bus.getLastError());
+            const uint32_t now = GetHAL().millis();
+            if (!_move_read_failed) { _move_read_failed = true; _move_read_since = now; }
+            else if (now - _move_read_since >= 1000) quarantine_locked("movement_status_timeout");
+            return true;
+        }
+        _move_read_failed = false;
         return moving != 0;
     }
 
@@ -407,6 +430,7 @@ public:
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
         std::unique_lock<std::mutex> bus_lock(_scs_bus_mutex);
         // Write ACK is optional and collected by the bus with a short timeout.
+        if (_communication_quarantined) return; // recovery owns torque-off retries
         if (_torque_command_known && _torque_commanded_enabled == enabled) return;
         if (!enabled && _profile == Profile::HardwareSweep) {
             // The hardware sweep owns a long target: retire it on torque release.
@@ -498,6 +522,7 @@ public:
         }
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
         std::unique_lock<std::mutex> bus_lock(_scs_bus_mutex);
+        if (_communication_quarantined) return;
         velocity = uitk::clamp(velocity, -1000, 1000);
 
         if (!_config.enablePwmMode) {
@@ -531,6 +556,50 @@ private:
     int _zero_pos      = 0;
     Mode _current_mode = Mode::Position;
     bool _torque_command_known = false;
+    bool _communication_quarantined = false, _move_read_failed = false, _sweep_stop_waiting = false;
+    uint32_t _move_read_since = 0, _sweep_stop_since = 0, _recovery_at = 0;
+    CommandIdentity _quarantine_identity{};
+    bool motion_admitted() const override { return !_communication_quarantined; }
+    // Both state and bus locks are held. Revoke the old revision separately
+    // from physical recovery; no new target can be sent in this state.
+    void quarantine_locked(const char* reason) {
+        if (_communication_quarantined) return;
+        _quarantine_identity = feedback_identity();
+        _communication_quarantined = true;
+        _recovery_at = GetHAL().millis() - 200;
+        ESP_LOGW("ScsServo", "[SERVO_FAULT] id=%d reason=%s quarantine=1", _config.id, reason);
+        stop_motion_at_angle(Servo::getCurrentAngle());
+        _sweep_hold_raw = -1;
+        _monitor_target = -1;
+        _feedback_position = -1;
+        _last_tracking_raw = _last_ack_raw = -1;
+        _torque_command_known = false;
+        reset_stall_detection();
+        Servo::setTorqueEnabled(false);
+        recover_communication_locked(GetHAL().millis());
+    }
+    void recover_communication_locked(uint32_t now) {
+        if (now - _recovery_at < 200) return;
+        _recovery_at = now;
+        if (_scs_bus.EnableTorque(_config.id, 0) != 1)
+            fault(FaultOp::Write, _quarantine_identity, -1, kTxFailed);
+        observe_protocol(_quarantine_identity, -1);
+        const int torque = _scs_bus.ReadToqueEnable(_config.id);
+        observe_protocol(_quarantine_identity, -1);
+        if (torque != 0) return;
+        uint8_t error = 0;
+        const int raw = read_position_with_retry(error, _quarantine_identity, -1);
+        if (!is_raw_pos_valid(raw)) return;
+        const int moving = _scs_bus.ReadMove(_config.id);
+        observe_protocol(_quarantine_identity, -1);
+        if (moving != 0) return;
+        stop_motion_at_angle(raw_pos_to_angle(raw));
+        _physical_identity = {};
+        _torque_command_known = true;
+        _move_read_failed = _sweep_stop_waiting = false;
+        _communication_quarantined = false;
+        ESP_LOGI("ScsServo", "[SERVO_RECOVERY] id=%d raw=%d torque_off=1", _config.id, raw);
+    }
     int _last_tracking_raw = -1;
     int _last_ack_raw = -1;
     int _last_ack_rate = -1;

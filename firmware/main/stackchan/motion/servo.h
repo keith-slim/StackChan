@@ -196,6 +196,8 @@ protected:
     virtual bool write_hardware_sweep(int angle, int rate, int measured) { return false; }
     virtual bool hold_hardware_sweep(int& measured) { return false; }
     virtual bool supports_hardware_sweep() const { return false; }
+    // Called under the servo state lock. A quarantined actuator rejects new targets.
+    virtual bool motion_admitted() const { return true; }
     virtual void service_hardware_sweep() {}
     virtual bool is_moving_impl()
     {
