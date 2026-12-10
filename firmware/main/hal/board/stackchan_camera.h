@@ -28,14 +28,12 @@ public:
     // Silent capture for the local perception worker. JPEG output is allocated
     // in PSRAM and must be released with heap_caps_free().
     struct CaptureTiming {
-        unsigned long sd_ms = 0, lock_ms = 0, lease_ms = 0, capture_ms = 0, jpeg_ms = 0, copy_ms = 0;
         const char* result = "not_started";
         int64_t capture_started_us = -1, image_started_us = -1;
         // DVP transfer bounds (not the sensor exposure timestamp).
         int64_t queued_us = -1, dequeued_us = -1, requeued_us = -1;
         unsigned discarded_frames = 0;
-        unsigned long wait_us = 0, buffer_us = 0;
-        bool prefetched = false, zero_copy = false;
+        bool zero_copy = false;
     };
     bool CaptureJpeg(uint8_t** jpeg, size_t* jpeg_size, uint8_t quality, CaptureTiming* timing = nullptr);
 

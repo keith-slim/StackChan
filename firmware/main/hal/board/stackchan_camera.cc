@@ -99,8 +99,6 @@ bool StackChanCamera::CaptureModeChecked(bool preview, int discard, CaptureTimin
             timing->queued_us = window.queued_us;
             timing->dequeued_us = window.dequeued_us;
             timing->requeued_us = window.requeued_us;
-            timing->wait_us = window.wait_us;
-            timing->buffer_us = window.buffer_us;
             if (loan) {
                 timing->zero_copy = true;
                 timing->discarded_frames = window.extra_discarded;
@@ -117,14 +115,6 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
                                            RawFrame* reuse_frame, int64_t previous_capture_us, bool try_only, bool allow_borrow)
 {
     if (timing) *timing = {};
-    auto stage_started = esp_timer_get_time();
-    // Only collect timestamps while locked; the caller logs after release.
-    const auto lap = [&] {
-        const auto now = esp_timer_get_time();
-        const auto ms = static_cast<unsigned long>((now - stage_started) / 1000);
-        stage_started = now;
-        return ms;
-    };
     std::unique_lock<std::mutex> exclusive;
     if (storage_mutex_) {
         exclusive = std::unique_lock<std::mutex>(*storage_mutex_, std::defer_lock);
@@ -135,7 +125,6 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
             }
         } else exclusive.lock();
     }
-    if (timing) timing->sd_ms = lap();
     std::unique_lock<std::recursive_mutex> frame_lock(capture_mutex_, std::defer_lock);
     if (try_only) {
         if (!frame_lock.try_lock()) {
@@ -143,7 +132,6 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
             return false;
         }
     } else frame_lock.lock();
-    if (timing) timing->lock_ms = lap();
     if (try_only && reuse_frame &&
         (reuse_frame->width != frame_.width || reuse_frame->height != frame_.height)) {
         if (timing) timing->result = "prefetch_busy";
@@ -151,7 +139,6 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
     }
     stackchan::events::ResourceLease lease;
     const bool acquired = AcquireCamera(lease);
-    if (timing) timing->lease_ms = lap();
     if (!acquired) {
         if (timing) timing->result = try_only ? "prefetch_busy" : "camera_lease";
         return false;
@@ -189,18 +176,12 @@ bool StackChanCamera::CaptureForPerception(const std::function<bool()>& process,
     const bool captured = CaptureModeChecked(false, -1, timing,
         reuse_frame ? previous_capture_us : -1, reuse_frame && !borrow,
         borrow ? &reuse_frame->dma : nullptr);
-    if (timing) timing->capture_ms = lap();
     if (!captured) {
         if (timing && std::strcmp(timing->result, "image_mode") != 0) timing->result = "capture";
         return false;
     }
     const bool ok = process();
-    if (timing) {
-        const auto elapsed = lap();
-        if (std::strcmp(failure, "jpeg") == 0) timing->jpeg_ms = elapsed;
-        else timing->copy_ms = elapsed;
-        timing->result = ok ? "ok" : failure;
-    }
+    if (timing) timing->result = ok ? "ok" : failure;
     return ok;
 }
 

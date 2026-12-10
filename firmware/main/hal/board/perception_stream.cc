@@ -116,7 +116,7 @@ void PerceptionStream::RecordSend(const Context& context, SendResult result, con
           std::strcmp(context.camera.result,"stale_capture")==0 ||
           std::strcmp(context.camera.result,"stale_jpeg")==0));
     if(!policy && result==SendResult::CaptureFailed)
-        ESP_LOGW(kTag,"[TRACK_SEND] n=%lu result=%s cap=%lu",context.frame,context.camera.result,context.camera.capture_ms);
+        ESP_LOGW(kTag,"[TRACK_SEND] n=%lu result=%s",context.frame,context.camera.result);
 }
 
 bool PerceptionStream::Due(int64_t now) const {
@@ -245,7 +245,6 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                     stop=context.camera.result;
                     return SendResult::CaptureFailed;
                 }
-                context.camera.prefetched=captured;
             } else {
                 // The producer may have advanced the DVP queue; its old
                 // policy cannot authorize reuse for a different generation.
