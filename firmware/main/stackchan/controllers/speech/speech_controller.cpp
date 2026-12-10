@@ -46,8 +46,6 @@ uint32_t MonologueDelay(const Settings& config) {
 void SpeechController::RearmMonologue(const Settings& config, uint32_t now) {
     const uint32_t delay = MonologueDelay(config);
     monologue_interval.Arm(now, delay);
-    ESP_LOGI(TAG, "[SPEECH] kind=monologue phase=scheduled delay_minutes=%u",
-             static_cast<unsigned>(delay / 60000U));
 }
 void SpeechController::Rearm(const Settings& config, Kind kind, uint32_t now) {
     if (kind == Kind::Snore)
@@ -268,7 +266,6 @@ void SpeechController::DiscardDueSleep(const Settings& config, uint32_t now) {
     for (const auto kind : {Kind::Snore, Kind::SleepTalk}) {
         if (!Due(kind, now)) continue;
         Rearm(config, kind, now);
-        ESP_LOGI(TAG, "[SPEECH] kind=%s phase=skipped_overlap", Tag(kind));
     }
 }
 bool SpeechController::RequestSleep(Kind kind, const Settings& config, const char* text, uint32_t now, events::Token parent) {
@@ -314,7 +311,6 @@ bool SpeechController::PollMonologue(const Settings& config, Phase phase, bool e
     }
     if (!monologue_interval.Due(now)) return false;
     if (!available) {
-        ESP_LOGI(TAG, "[SPEECH] kind=monologue phase=skipped_overlap");
         RearmMonologue(config, now);
         return false;
     }
