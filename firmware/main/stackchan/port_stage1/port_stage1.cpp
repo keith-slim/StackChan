@@ -1800,6 +1800,11 @@ void Update(StackChan& sc) {
         event_runtime.manager.ServiceCleanup(now);
         return;
     }
+    // Advance exact receipts and physical stop acknowledgements every normal
+    // owner tick, including while a cue, conversation or sleep scene returns
+    // early below. Test/low-battery paths never dispatch autonomous work.
+    if (test_busy || low_battery::Active()) event_runtime.manager.ServiceCleanup(now);
+    else event_runtime.manager.Service(now);
     if (wake_cleanup_active.load() &&
         event_runtime.manager.Status(events::Id(events::EventType::WakeUp)) == events::State::Idle)
         wake_cleanup_active.store(false);

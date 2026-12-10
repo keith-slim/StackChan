@@ -5,6 +5,8 @@ using namespace stackchan::stage1;
 struct FakeServo {
     uint32_t revision = 0;
     bool moving = false;
+    bool available = true;
+    bool isMotionAvailable() const { return available; }
     unsigned reads = 0;
     uint32_t getCommandRevision() const { return revision; }
     bool isMoving() { ++reads; return moving; }
@@ -45,6 +47,13 @@ static void motion_cases() {
     motion.yaw.moving=motion.pitch.moving=false;
     manager.Service(601);
     assert(manager.ResourcesAvailable(yaw|pitch));
+    // Quarantine retires the event's receipt without claiming physical stop.
+    assert(events.idle_motion.Run(manager,700,motion,start));
+    motion.yaw.available=false;
+    motion.pitch.moving=false;
+    manager.Service(701);
+    assert(manager.ResourcesAvailable(yaw|pitch));
+    assert(motion.yaw.moving); // still physically unknown; hardware gate owns recovery
 }
 int main() {
     motion_cases();

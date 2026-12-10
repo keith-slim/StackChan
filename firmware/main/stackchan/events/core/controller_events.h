@@ -39,8 +39,9 @@ public:
             return static_cast<IdleMotionEvent*>(owner)->Finished(context.now);
         }, {}, events::Dependency::AfterSuccess,
         [](void* owner, const events::Context& context) {
-            return static_cast<IdleMotionEvent*>(owner)->Finished(context.now)
-                ? events::Result::Completed : events::Result::Running;
+            auto* self = static_cast<IdleMotionEvent*>(owner);
+            if (!self->Finished(context.now)) return events::Result::Running;
+            return self->completion_.Failed() ? events::Result::Failed : events::Result::Completed;
         });
     }
 private:

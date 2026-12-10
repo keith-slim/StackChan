@@ -10,26 +10,30 @@ public:
     void Capture(Servo& servo, uint32_t now) {
         revision_ = servo.getCommandRevision();
         next_poll_ = now;
-        captured_ = active_ = true;
+        captured_ = active_ = servo.isMotionAvailable();
+        failed_ = !active_;
     }
     template<class Servo>
     bool OwnsCurrent(Servo& servo) const {
-        return captured_ && servo.getCommandRevision() == revision_;
+        return captured_ && servo.isMotionAvailable() && servo.getCommandRevision() == revision_;
     }
     template<class Servo>
     bool Poll(Servo& servo, uint32_t now) {
+        if (active_ && !servo.isMotionAvailable()) { active_ = false; failed_ = true; }
         if (active_ && !OwnsCurrent(servo)) active_ = false;
         if (!active_) return true;
         if (static_cast<int32_t>(now - next_poll_) < 0) return false;
         next_poll_ = now + 200; // existing tracking feedback cadence
         if (!servo.isMoving()) active_ = false;
+        if (!servo.isMotionAvailable()) { active_ = false; failed_ = true; }
         return !active_;
     }
     bool Active() const { return active_; }
-    void Reset() { captured_ = active_ = false; }
+    bool Failed() const { return failed_; }
+    void Reset() { captured_ = active_ = failed_ = false; }
 private:
     uint32_t revision_ = 0, next_poll_ = 0;
-    bool captured_ = false, active_ = false;
+    bool captured_ = false, active_ = false, failed_ = false;
 };
 
 class MotionCompletion {
@@ -55,6 +59,7 @@ public:
         return yaw_.OwnsCurrent(motion.yawServo()) && pitch_.OwnsCurrent(motion.pitchServo());
     }
     bool Active() const { return yaw_.Active() || pitch_.Active(); }
+    bool Failed() const { return yaw_.Failed() || pitch_.Failed(); }
     void Reset() { yaw_.Reset(); pitch_.Reset(); }
 private:
     ServoCompletion yaw_, pitch_;

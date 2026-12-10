@@ -113,6 +113,10 @@ public:
      * @return false
      */
     bool isMoving();
+    bool isMotionAvailable() const {
+        std::lock_guard<std::recursive_mutex> lock(_state_mutex);
+        return motion_admitted();
+    }
 
     /**
      * @brief
