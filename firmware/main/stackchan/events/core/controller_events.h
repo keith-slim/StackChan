@@ -28,8 +28,8 @@ public:
         poll_ = [](void* object, MotionCompletion& completion, uint32_t tick) {
             return completion.Poll(*static_cast<Motion*>(object), tick);
         };
-        return Offer(manager, now, [&](const events::Context&) {
-            start();
+        return Offer(manager, now, [&](const events::Context& context) {
+            start(context.token);
             completion_.Capture(motion, now);
             return events::Result::Running;
         }, nullptr, this,

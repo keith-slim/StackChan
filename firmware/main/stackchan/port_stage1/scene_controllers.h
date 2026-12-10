@@ -186,15 +186,15 @@ public:
         return {uitk::clamp(0, yaw.x, yaw.y), uitk::clamp(0, pitch.x, pitch.y)};
     }
     void MoveSleepHome(motion::Motion& motion, int numerator, int denominator,
-                       uint32_t duration, uint32_t now, Phase phase) {
+                       uint32_t duration, uint32_t now, Phase phase, events::Token event = {}) {
         const auto home = Home(motion);
         const int yaw = sleep_home_origin.x + (home.x - sleep_home_origin.x) * numerator / denominator;
         const int pitch = sleep_home_origin.y + (home.y - sleep_home_origin.y) * numerator / denominator;
-        motion.moveWithDuration(yaw, pitch, duration, now);
+        motion.moveWithDuration(yaw, pitch, duration, now, event);
         ESP_LOGI("STAGE1", "sleep prepare: phase=%d target=(%d,%d) duration=%u",
                  static_cast<int>(phase), yaw, pitch, static_cast<unsigned>(duration));
     }
-    void TickNapDoze(StackChan& sc, uint32_t elapsed, uint32_t now, bool motion_held, uint32_t drowsy_duration) {
+    void TickNapDoze(StackChan& sc, uint32_t elapsed, uint32_t now, bool motion_held, uint32_t drowsy_duration, events::Token event = {}) {
         if (motion_held || drowsy_duration != kNapDrowsyMs) return;
         auto& motion = sc.motion();
         if (motion.isModifyLocked() || sc.avatar().isModifyLocked()) return;
@@ -203,11 +203,11 @@ public:
         if ((nap_doze_step == 0 && elapsed >= 5800 && elapsed < 6500) ||
             (nap_doze_step == 2 && elapsed >= 10700 && elapsed < 11400)) {
             if (!pitch.tryGetCurrentAngle(nap_doze_pitch)) return;
-            pitch.moveWithDuration(std::clamp(nap_doze_pitch - 45, limit.x, limit.y), 380, now);
+            pitch.moveWithDuration(std::clamp(nap_doze_pitch - 45, limit.x, limit.y), 380, now, event);
             ++nap_doze_step;
         } else if (nap_doze_step == 1 && elapsed >= 6360) {
             nap_doze_step = 2;
-            pitch.moveWithDuration(nap_doze_pitch, 270, now);
+            pitch.moveWithDuration(nap_doze_pitch, 270, now, event);
             sc.avatar().setEmotion(avatar::Emotion::Surprise);
             constexpr unsigned kDrowsyReplyChancePercent = 20;
             if (const auto* config = voice::Current();
@@ -219,19 +219,19 @@ public:
             sc.avatar().setEmotion(avatar::Emotion::Sleepy);
             const int target = sleep_home_origin.y + (Home(motion).y - sleep_home_origin.y) * 2 / 3;
             const uint32_t remain = kNapDrowsyMs > elapsed + 300 ? kNapDrowsyMs - elapsed - 300 : 300;
-            pitch.moveWithDuration(target, remain, now);
+            pitch.moveWithDuration(target, remain, now, event);
         }
         if (nap_doze_step == 2 && elapsed >= 7200 && sc.avatar().getEmotion() == avatar::Emotion::Surprise)
             sc.avatar().setEmotion(avatar::Emotion::Sleepy);
     }
-    void TickSleepYawn(StackChan& sc, uint32_t elapsed, uint32_t now, bool motion_held) {
+    void TickSleepYawn(StackChan& sc, uint32_t elapsed, uint32_t now, bool motion_held, events::Token event = {}) {
         if (motion_held || sleep_yawn_return_started || elapsed < 1200) return;
         sleep_yawn_return_started = true;
         auto& motion = sc.motion();
         const auto home = Home(motion);
         // Leave 500ms for physical settling, not an additional sleep delay.
         const uint32_t finish = kSleepYawnMs - 500;
-        motion.pitchServo().moveWithDuration(home.y, elapsed < finish ? finish - elapsed : 500, now);
+        motion.pitchServo().moveWithDuration(home.y, elapsed < finish ? finish - elapsed : 500, now, event);
         ESP_LOGI("STAGE1", "sleep prepare: final yawn target=(%d,%d)", home.x, home.y);
     }
     bool SleepHomeReady(StackChan& sc, uint32_t now, Phase phase, uint32_t phase_at, bool motion_held) {
@@ -242,7 +242,7 @@ public:
         return !sc.motion().isMoving();
     }
     void TickWake(StackChan& sc, uint32_t elapsed, bool motion_held, Phase phase,
-                  SceneMotionController& scene_motion) {
+                  SceneMotionController& scene_motion, events::Token event = {}) {
         if (motion_held) return;
         // Staged wake movement, independent of render rate. The scheduler
         // releases ownership at 2800ms and retains the existing final restore.
@@ -250,11 +250,11 @@ public:
             wake_step = 1;
             if (phase == Phase::MorningWake)
                 sc.avatar().setEmotion(avatar::Emotion::Neutral);
-            sc.motion().moveRelativeFrom(scene_motion.Saved(), 0, 35, 190);
+            sc.motion().moveRelativeFrom(scene_motion.Saved(), 0, 35, 190, event);
         }
         if (elapsed >= 2050 && wake_step == 1) {
             wake_step = 2;
-            sc.motion().moveRelativeFrom(scene_motion.Saved(), 0, 0, 180);
+            sc.motion().moveRelativeFrom(scene_motion.Saved(), 0, 0, 180, event);
             // The final wake step already requests the saved position.
             // Avoid commanding that same pose again on scene release.
             scene_motion.SetRestore(false);

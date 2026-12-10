@@ -78,7 +78,7 @@ public:
      * @param angle
      * @param speed (0-1000)
      */
-    void movePitchWithSpeed(int angle, int speed);
+    void movePitchWithSpeed(int angle, int speed, events::Token event = {});
 
     /**
      * @brief
@@ -95,15 +95,15 @@ public:
      * @param pitchAngle
      * @param speed (0-1000)
      */
-    void moveWithSpeed(int yawAngle, int pitchAngle, int speed);
+    void moveWithSpeed(int yawAngle, int pitchAngle, int speed, events::Token event = {});
     void trackWithSpeed(int yawAngle, int pitchAngle, int speed);
 
-    void moveWithDuration(int yawAngle, int pitchAngle, uint32_t duration_ms, uint32_t now);
+    void moveWithDuration(int yawAngle, int pitchAngle, uint32_t duration_ms, uint32_t now, events::Token event = {});
     void cancelTimedMove();
 
     // Scene movements keep the captured origin across multiple steps.
     // Both axes use the same runtime-limit clamp as voice commands.
-    void moveRelativeFrom(const uitk::Vector2i& origin, int yawDelta, int pitchDelta, int speed);
+    void moveRelativeFrom(const uitk::Vector2i& origin, int yawDelta, int pitchDelta, int speed, events::Token event = {});
 
     /**
      * @brief Move head to home position (0,0)
@@ -136,7 +136,7 @@ public:
      * @note The actual angles are calculated based on the servo's `getAngleLimit()`.
      *       For example, if Pitch range is 0 to 900, y = -1.0 maps to 0 and y = 1.0 maps to 900.
      */
-    void lookAtNormalized(float x, float y, int speed = 500);
+    void lookAtNormalized(float x, float y, int speed = 500, events::Token event = {});
 
     /**
      * @brief Directs the head to look at a target point in 3D Cartesian space.

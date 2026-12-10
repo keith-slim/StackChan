@@ -298,20 +298,20 @@ struct Runtime {
     }
     static uitk::Vector2i Home(motion::Motion& motion) { return SleepController::Home(motion); }
     void MoveSleepHome(motion::Motion& motion, int numerator, int denominator,
-                       uint32_t duration, uint32_t now) {
-        sleep.MoveSleepHome(motion, numerator, denominator, duration, now, phase);
+                       uint32_t duration, uint32_t now, events::Token event) {
+        sleep.MoveSleepHome(motion, numerator, denominator, duration, now, phase, event);
     }
     void TickNapDoze(StackChan& sc, uint32_t elapsed, uint32_t now) {
-        sleep.TickNapDoze(sc, elapsed, now, scene_motion.Held(), schedule.DrowsyDurationMs());
+        sleep.TickNapDoze(sc, elapsed, now, scene_motion.Held(), schedule.DrowsyDurationMs(), scene_lease.token);
     }
     void TickSleepYawn(StackChan& sc, uint32_t elapsed, uint32_t now) {
-        sleep.TickSleepYawn(sc, elapsed, now, scene_motion.Held());
+        sleep.TickSleepYawn(sc, elapsed, now, scene_motion.Held(), scene_lease.token);
     }
     bool SleepHomeReady(StackChan& sc, uint32_t now) {
         return sleep.SleepHomeReady(sc, now, phase, phase_at, scene_motion.Held());
     }
     void TickWake(StackChan& sc, uint32_t elapsed) {
-        sleep.TickWake(sc, elapsed, scene_motion.Held(), phase, scene_motion);
+        sleep.TickWake(sc, elapsed, scene_motion.Held(), phase, scene_motion, scene_lease.token);
     }
     static bool Auto(Phase p) {
         return p == Phase::Theatre || p == Phase::NapDrowsy || p == Phase::NapYawn ||
@@ -397,7 +397,7 @@ struct Runtime {
         // Theatre and explicit gestures finish at their final servo position.
         // Restore only the existing sleep/wake sequence when not overridden.
         if (SleepPreparing(phase) || Sleeping(phase)) sc.motion().cancelTimedMove();
-        scene_motion.Release(sc.motion(), restore);
+        scene_motion.Release(sc.motion(), restore, scene_lease.token ? scene_lease.token : cue_event);
         own_face = own_led = false;
         sleep.ResetYawn();
         owns_auto.store(false);
@@ -461,13 +461,13 @@ struct Runtime {
         auto move = [&](int yaw, int pitch, int speed) {
             if (scene_motion.Held()) return;
             scene_motion.Acquire(motion);
-            motion.moveWithSpeed(yaw, pitch, speed);
+            motion.moveWithSpeed(yaw, pitch, speed, token);
         };
         auto move_relative = [&](int yaw_delta, int pitch_delta, int speed) {
             if (scene_motion.Held()) return;
             const auto origin = motion.getCurrentAngles();
             scene_motion.AcquireAt(origin);
-            motion.moveRelativeFrom(origin, yaw_delta, pitch_delta, speed);
+            motion.moveRelativeFrom(origin, yaw_delta, pitch_delta, speed, token);
         };
         auto say = [&](const char* words) {
             // Existing StackChan has a visual speech bubble. Keep its
@@ -503,13 +503,13 @@ struct Runtime {
                 scene_motion.AcquireAt(sleep.Origin());
                 sleep.ResetYawn();
                 // Identical movement for nap and night, scaled to this scene's time.
-                MoveSleepHome(motion, 2, 3, schedule.DrowsyDurationMs() - 300, now);
+                MoveSleepHome(motion, 2, 3, schedule.DrowsyDurationMs() - 300, now, token);
             }
             color(28,18,20);
             ESP_LOGI(LOG_TAG, "sleep action: drowsy");
         } else if (next == Phase::NightMessage) {
             av.setEmotion(avatar::Emotion::Sleepy);
-            if (!scene_motion.Held()) MoveSleepHome(motion, 5, 6, kNightMessageMinMs - 300, now);
+            if (!scene_motion.Held()) MoveSleepHome(motion, 5, 6, kNightMessageMinMs - 300, now, token);
             say(voice::Current() ? voice::Current()->bedtime : "そろそろ寝るね。おやすみなさい。");
             color(28,18,20);
             ESP_LOGI(LOG_TAG, "S3 bedtime message");
@@ -520,10 +520,10 @@ struct Runtime {
                 const auto home = Home(motion);
                 const auto limit = motion.pitchServo().getAngleLimit();
                 sleep.ResetYawn();
-                motion.yawServo().moveWithDuration(home.x, kSleepYawnMs - 500, now);
+                motion.yawServo().moveWithDuration(home.x, kSleepYawnMs - 500, now, token);
                 // Keep the downward yawn gesture on both sleep paths.
                 const int dip = uitk::clamp(motion.getCurrentPitchAngle() - 85, limit.x, limit.y);
-                motion.pitchServo().moveWithDuration(dip, 1000, now);
+                motion.pitchServo().moveWithDuration(dip, 1000, now, token);
             }
             ESP_LOGI(LOG_TAG, "sleep action: yawn");
         } else if (Sleeping(next)) {
@@ -566,7 +566,7 @@ struct Runtime {
                 say(voice::Current() ? voice::Current()->timer : "よく寝た。そろそろ起きるね。");
             if (!scene_motion.Held()) {
                 scene_motion.Acquire(motion);
-                motion.moveRelativeFrom(motion.getCurrentAngles(), 0, 150, 330);
+                motion.moveRelativeFrom(motion.getCurrentAngles(), 0, 150, 330, token);
             }
             color(90,80,65);
             ESP_LOGI(LOG_TAG, "S3 wake: reason=%d", static_cast<int>(last_wake_reason));
@@ -577,7 +577,7 @@ struct Runtime {
             say(voice::Current() ? voice::Current()->morning : "おはよう。今日もよろしくね。");
             if (!scene_motion.Held()) {
                 scene_motion.Acquire(motion);
-                motion.moveRelativeFrom(motion.getCurrentAngles(), 0, 90, 170);
+                motion.moveRelativeFrom(motion.getCurrentAngles(), 0, 90, 170, token);
             }
             color(65,48,28);
             ESP_LOGI(LOG_TAG, "S3 morning: sleepy face and greeting");
@@ -618,7 +618,7 @@ struct Runtime {
             else dream->RenderIdeaBulb(s.phase_elapsed_ms);
         } else dream.reset();
     }
-    void BeginCue(StackChan& sc, Cue request, uint32_t now) {
+    void BeginCue(StackChan& sc, Cue request, uint32_t now, events::Token event) {
         // The caller has released the previous visual owner before admission.
         cue = request;
         cue_at = now;
@@ -638,7 +638,7 @@ struct Runtime {
         auto preset = [&](int delta_yaw, int delta_pitch, int speed, avatar::Emotion face,
                           uint8_t r, uint8_t g, uint8_t b) {
             if (own_face) sc.avatar().setEmotion(face);
-            motion.moveRelativeFrom(scene_motion.Saved(), delta_yaw, delta_pitch, speed);
+            motion.moveRelativeFrom(scene_motion.Saved(), delta_yaw, delta_pitch, speed, event);
             event_runtime.controllers.gesture.Capture(motion, now);
             if (own_face && !led_held) {
                 own_led = true;
@@ -681,20 +681,20 @@ struct Runtime {
             if (cue_step < 4 && elapsed >= (cue_step + 1) * kTestShakeStepMs) {
                 ++cue_step;
                 const auto target = TestShakeTarget(cue_step);
-                motion.moveRelativeFrom(scene_motion.Saved(), target.yaw, target.pitch, target.speed);
+                motion.moveRelativeFrom(scene_motion.Saved(), target.yaw, target.pitch, target.speed, cue_event);
                 event_runtime.controllers.gesture.Capture(motion, now);
             }
         } else if (cue == Cue::Nod) {
             // A deeper nod than the previous -80 unit movement.
             if (cue_step == 0 && elapsed >= 650) {
-                motion.moveRelativeFrom(scene_motion.Saved(), 0, 0, 270);
+                motion.moveRelativeFrom(scene_motion.Saved(), 0, 0, 270, cue_event);
                 event_runtime.controllers.gesture.Capture(motion, now);
                 cue_step = 1;
             }
         } else if (cue_step == 0 && elapsed >= 400) {
             cue_step = 1;
             if (cue == Cue::Happy) {
-                motion.moveRelativeFrom(scene_motion.Saved(), kTestHappySecond.yaw, kTestHappySecond.pitch, kTestHappySecond.speed);
+                motion.moveRelativeFrom(scene_motion.Saved(), kTestHappySecond.yaw, kTestHappySecond.pitch, kTestHappySecond.speed, cue_event);
                 event_runtime.controllers.gesture.Capture(motion, now);
             }
         }
@@ -816,8 +816,8 @@ bool TryStartGesture(StackChan& sc, Cue cue, uint32_t now) {
     if (!manager.ResourcesAvailable(resources)) return false;
     r.Release(sc, true);
     if (face) sc.prepareFaceTakeover();
-    return gesture.Offer(manager, now, [&](const events::Context&) {
-        r.BeginCue(sc, cue, now);
+    return gesture.Offer(manager, now, [&](const events::Context& context) {
+        r.BeginCue(sc, cue, now, context.token);
         return events::Result::Running;
     }, &r.cue_event, &sc,
     [](void* owner, const events::Context& context, events::Result) {
@@ -893,7 +893,7 @@ struct SpeechEffectsRuntime {
     }
     void IssueTarget(StackChan& sc, int yaw, int pitch, int speed, uint32_t now) {
         auto& motion = sc.motion();
-        motion.moveRelativeFrom(origin, yaw, pitch, speed);
+        motion.moveRelativeFrom(origin, yaw, pitch, speed, neck_event);
         yaw_revision = motion.yawServo().getCommandRevision();
         pitch_revision = motion.pitchServo().getCommandRevision();
         at_origin = yaw == 0 && pitch == 0;
@@ -1547,8 +1547,8 @@ bool PowerController::Tick(StackChan& sc, uint32_t now) {
             sc.motion().yawServo().tryGetCurrentAngle(yaw) &&
             sc.motion().pitchServo().tryGetCurrentAngle(pitch)) {
             if (power_event_) event_runtime.manager.AcquireOptional(power_event_, SceneEvent::kNeck);
-            sc.motion().yawServo().trackWithSpeed(0, 100, &yaw);
-            sc.motion().pitchServo().trackWithSpeed(0, 100, &pitch);
+            sc.motion().yawServo().trackWithSpeed(0, 100, &yaw, power_event_);
+            sc.motion().pitchServo().trackWithSpeed(0, 100, &pitch, power_event_);
             motion_done = true;
             ESP_LOGI(LOG_TAG, "[LOW_BATTERY] phase=slow_home yaw=%d pitch=%d rate=100", yaw, pitch);
         } else if (now - entered_at >= 3000) {

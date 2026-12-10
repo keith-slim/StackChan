@@ -134,21 +134,21 @@ void Servo::update()
     }
 }
 
-void Servo::move(int angle)
+void Servo::move(int angle, events::Token event)
 {
     if (executor::external()) {
-        executor::invoke([&] { move(angle); });
+        executor::invoke([&] { move(angle, event); });
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
     apply_default_spring_options();
-    update_angle_anim_target(angle);
+    update_angle_anim_target(angle, event);
 }
 
-void Servo::moveWithSpringParams(int angle, float stiffness, float damping)
+void Servo::moveWithSpringParams(int angle, float stiffness, float damping, events::Token event)
 {
     if (executor::external()) {
-        executor::invoke([&] { moveWithSpringParams(angle, stiffness, damping); });
+        executor::invoke([&] { moveWithSpringParams(angle, stiffness, damping, event); });
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
@@ -156,25 +156,25 @@ void Servo::moveWithSpringParams(int angle, float stiffness, float damping)
     _angle_anim.springOptions().stiffness      = stiffness;
     _angle_anim.springOptions().damping        = damping;
 
-    update_angle_anim_target(angle);
+    update_angle_anim_target(angle, event);
 }
 
-void Servo::moveWithSpeed(int angle, int speed)
+void Servo::moveWithSpeed(int angle, int speed, events::Token event)
 {
     if (executor::external()) {
-        executor::invoke([&] { moveWithSpeed(angle, speed); });
+        executor::invoke([&] { moveWithSpeed(angle, speed, event); });
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
     auto spring_options = map_speed_to_spring_options(speed);
-    moveWithSpringParams(angle, spring_options.stiffness, spring_options.damping);
+    moveWithSpringParams(angle, spring_options.stiffness, spring_options.damping, event);
 }
 
-uint32_t Servo::trackWithSpeed(int angle, int speed, const int* measured_start)
+uint32_t Servo::trackWithSpeed(int angle, int speed, const int* measured_start, events::Token event)
 {
     if (executor::external()) {
         uint32_t result{};
-        executor::invoke([&] { result = trackWithSpeed(angle, speed, measured_start); });
+        executor::invoke([&] { result = trackWithSpeed(angle, speed, measured_start, event); });
         return result;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
@@ -187,6 +187,7 @@ uint32_t Servo::trackWithSpeed(int angle, int speed, const int* measured_start)
         uitk::clamp(measured_start ? *measured_start : getCurrentAngle(), _angle_limit.x, _angle_limit.y));
     const float velocity = preserve_trajectory ? _tracking_velocity : 0.0f;
     cancel_profile();
+    identify_command(event);
     _tracking_rate = uitk::clamp(speed, 1, 1000);
     const auto options = map_speed_to_spring_options(_tracking_rate);
     _tracking_stiffness = options.stiffness;
@@ -204,11 +205,11 @@ uint32_t Servo::trackWithSpeed(int angle, int speed, const int* measured_start)
     return getCommandRevision();
 }
 
-bool Servo::startHardwareSweep(int angle, int rate, uint32_t& revision, bool retarget)
+bool Servo::startHardwareSweep(int angle, int rate, uint32_t& revision, bool retarget, events::Token event)
 {
     if (executor::external()) {
         bool ok = false;
-        executor::invoke([&] { ok = startHardwareSweep(angle, rate, revision, retarget); });
+        executor::invoke([&] { ok = startHardwareSweep(angle, rate, revision, retarget, event); });
         return ok;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
@@ -220,6 +221,7 @@ bool Servo::startHardwareSweep(int angle, int rate, uint32_t& revision, bool ret
     if (!tryGetCurrentAngle(measured) || sweep_cancelled() ||
         (retarget && _hardware_stop_requested.load())) return false;
     cancel_profile();
+    identify_command(event);
     _goal = uitk::clamp(angle, _angle_limit.x, _angle_limit.y);
     _angle_anim.teleport(measured);
     if (!_torque_commanded_enabled) setTorqueEnabled(true);
@@ -292,20 +294,23 @@ void Servo::stopTrackingIfOwned(uint32_t revision, const int* measured_stop)
     if (getCommandRevision() != revision) return;
     if (_profile == Profile::HardwareSweep) { stopHardwareSweep(revision); return; }
     const int current = uitk::clamp(measured_stop ? *measured_stop : getCurrentAngle(), _angle_limit.x, _angle_limit.y);
+    const auto event = _command_identity.event;
     stop_motion_at_angle(current);
+    identify_command(event);
     if (_torque_commanded_enabled) set_angle_impl(current);
 }
 
-void Servo::moveWithDuration(int angle, uint32_t duration_ms, uint32_t now)
+void Servo::moveWithDuration(int angle, uint32_t duration_ms, uint32_t now, events::Token event)
 {
     if (executor::external()) {
-        executor::invoke([&] { moveWithDuration(angle, duration_ms, now); });
+        executor::invoke([&] { moveWithDuration(angle, duration_ms, now, event); });
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(_state_mutex);
     const bool was_moving = isMoving();
     const int current = uitk::clamp(getCurrentAngle(), _angle_limit.x, _angle_limit.y);
     cancel_profile();
+    identify_command(event);
     angle = uitk::clamp(angle, _angle_limit.x, _angle_limit.y);
     _angle_anim.teleport(current);
     _goal = angle;
@@ -336,6 +341,7 @@ void Servo::cancel_profile(bool preserve_spring)
     _timed_move.Cancel();
     _tracking_replan_pending = false;
     if (preserve_spring && _profile == Profile::Spring) return;
+    identify_command({});
     _profile = Profile::Idle;
     _goal = static_cast<int>(_angle_anim.directValue());
     _angle_anim.teleport(_goal);
@@ -369,11 +375,12 @@ void Servo::apply_default_spring_options()
     options.damping        = _default_spring_options.damping;
 }
 
-void Servo::update_angle_anim_target(int angle)
+void Servo::update_angle_anim_target(int angle, events::Token event)
 {
     const bool replacing_sweep = _profile == Profile::HardwareSweep;
     const int sweep_position = replacing_sweep ? getCurrentAngle() : 0;
     cancel_profile(true);
+    identify_command(event);
     angle = uitk::clamp(angle, _angle_limit.x, _angle_limit.y);
 
     if (_auto_angle_sync_enabled || replacing_sweep) {

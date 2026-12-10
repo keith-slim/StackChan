@@ -10,8 +10,15 @@
 #include <atomic>
 #include <mutex>
 #include "timed_servo_move.h"
+#include "../events/core/event_base.h"
 
 namespace stackchan::motion {
+
+// Command identity is copied by value across the existing servo executor.
+struct CommandIdentity {
+    events::Token event{};
+    uint32_t revision = 0;
+};
 
 /**
  * @brief
@@ -38,7 +45,7 @@ public:
      *
      * @param angle
      */
-    void move(int angle);
+    void move(int angle, events::Token event = {});
 
     /**
      * @brief Move to angle with custom spring params
@@ -47,7 +54,7 @@ public:
      * @param stiffness
      * @param damping
      */
-    void moveWithSpringParams(int angle, float stiffness = 170.0f, float damping = 26.0f);
+    void moveWithSpringParams(int angle, float stiffness = 170.0f, float damping = 26.0f, events::Token event = {});
 
     /**
      * @brief Move to angle with speed mapping
@@ -55,11 +62,11 @@ public:
      * @param angle
      * @param speed (0-1000)
      */
-    void moveWithSpeed(int angle, int speed);
+    void moveWithSpeed(int angle, int speed, events::Token event = {});
     // Rate-limited spring; speed is in tenths of a degree per second.
-    uint32_t trackWithSpeed(int angle, int speed, const int* measured_start = nullptr);
+    uint32_t trackWithSpeed(int angle, int speed, const int* measured_start = nullptr, events::Token event = {});
     bool isTrackingCommandActive() const;
-    bool startHardwareSweep(int angle, int rate, uint32_t& revision, bool retarget = false);
+    bool startHardwareSweep(int angle, int rate, uint32_t& revision, bool retarget = false, events::Token event = {});
     void requestHardwareStop(const char* reason);
     void setSweepCancelFlag(const std::atomic<bool>* flag) { _sweep_cancel_flag.store(flag); }
     void servicePriorityStop();
@@ -72,7 +79,7 @@ public:
     void stopTrackingIfOwned(uint32_t revision, const int* measured_stop = nullptr);
 
     // One physical position sync at entry, then direct timed setpoints.
-    void moveWithDuration(int angle, uint32_t duration_ms, uint32_t now);
+    void moveWithDuration(int angle, uint32_t duration_ms, uint32_t now, events::Token event = {});
     void cancelTimedMove();
     // An expression may restore only a target it still owns. This revision
     // changes on external commands, cancellation and stall protection.
@@ -208,6 +215,8 @@ protected:
     uitk::AnimateValue _angle_anim;
     TimedServoMove _timed_move;
     std::atomic<uint32_t> _command_revision{0};
+    CommandIdentity _command_identity{}; // under _state_mutex
+    void identify_command(events::Token event) { _command_identity = {event, getCommandRevision()}; }
 
     uint32_t _last_tick               = 0;
     uint32_t _last_torque_check_tick  = 0;
@@ -236,7 +245,7 @@ protected:
 
     void cancel_profile(bool preserve_spring = false);
     void apply_default_spring_options();
-    void update_angle_anim_target(int angle);
+    void update_angle_anim_target(int angle, events::Token event);
     void stop_motion_at_angle(int angle);
     uitk::SpringOptions_t map_speed_to_spring_options(int speed);
 };

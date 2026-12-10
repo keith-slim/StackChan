@@ -106,9 +106,9 @@ void Motion::movePitch(int angle)
     _pitch_servo->move(angle);
 }
 
-void Motion::movePitchWithSpeed(int angle, int speed)
+void Motion::movePitchWithSpeed(int angle, int speed, events::Token event)
 {
-    _pitch_servo->moveWithSpeed(angle, speed);
+    _pitch_servo->moveWithSpeed(angle, speed, event);
 }
 
 void Motion::move(int yawAngle, int pitchAngle)
@@ -120,12 +120,12 @@ void Motion::move(int yawAngle, int pitchAngle)
     });
 }
 
-void Motion::moveWithSpeed(int yawAngle, int pitchAngle, int speed)
+void Motion::moveWithSpeed(int yawAngle, int pitchAngle, int speed, events::Token event)
 {
     // Submit a paired operation as one owner request, not two independently interleaved calls.
     executor::invoke([&] {
-        _yaw_servo->moveWithSpeed(yawAngle, speed);
-        _pitch_servo->moveWithSpeed(pitchAngle, speed);
+        _yaw_servo->moveWithSpeed(yawAngle, speed, event);
+        _pitch_servo->moveWithSpeed(pitchAngle, speed, event);
     });
 }
 
@@ -138,12 +138,12 @@ void Motion::trackWithSpeed(int yawAngle, int pitchAngle, int speed)
     });
 }
 
-void Motion::moveWithDuration(int yawAngle, int pitchAngle, uint32_t duration_ms, uint32_t now)
+void Motion::moveWithDuration(int yawAngle, int pitchAngle, uint32_t duration_ms, uint32_t now, events::Token event)
 {
     // Submit a paired operation as one owner request, not two independently interleaved calls.
     executor::invoke([&] {
-        _yaw_servo->moveWithDuration(yawAngle, duration_ms, now);
-        _pitch_servo->moveWithDuration(pitchAngle, duration_ms, now);
+        _yaw_servo->moveWithDuration(yawAngle, duration_ms, now, event);
+        _pitch_servo->moveWithDuration(pitchAngle, duration_ms, now, event);
     });
 }
 
@@ -156,14 +156,14 @@ void Motion::cancelTimedMove()
     });
 }
 
-void Motion::moveRelativeFrom(const uitk::Vector2i& origin, int yawDelta, int pitchDelta, int speed)
+void Motion::moveRelativeFrom(const uitk::Vector2i& origin, int yawDelta, int pitchDelta, int speed, events::Token event)
 {
     const auto yaw_limit = _yaw_servo->getAngleLimit();
     const auto pitch_limit = _pitch_servo->getAngleLimit();
     moveWithSpeed(
         clampRelativeAngle(origin.x, yawDelta, yaw_limit.x, yaw_limit.y),
         clampRelativeAngle(origin.y, pitchDelta, pitch_limit.x, pitch_limit.y),
-        speed);
+        speed, event);
 }
 
 void Motion::goHome(int speed)
@@ -180,11 +180,11 @@ void Motion::stop()
     });
 }
 
-void Motion::lookAtNormalized(float x, float y, int speed)
+void Motion::lookAtNormalized(float x, float y, int speed, events::Token event)
 {
     auto angles = calculateNormalizedLookAngles(
         x, y, _yaw_servo->getAngleLimit().x, _yaw_servo->getAngleLimit().y, _pitch_servo->getAngleLimit().x, _pitch_servo->getAngleLimit().y);
-    moveWithSpeed(angles.yaw, angles.pitch, speed);
+    moveWithSpeed(angles.yaw, angles.pitch, speed, event);
 }
 
 void Motion::lookAtPoint(float x, float y, float z, int speed)

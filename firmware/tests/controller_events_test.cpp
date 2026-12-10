@@ -20,7 +20,7 @@ static void motion_cases() {
     assert(events.Initialize(manager));
     FakeMotion motion;
     int commands=0;
-    auto start=[&] { ++commands; ++motion.yaw.revision; ++motion.pitch.revision; motion.yaw.moving=motion.pitch.moving=true; };
+    auto start=[&](Token event) { assert(event && event.type == Id(EventType::IdleMotion)); ++commands; ++motion.yaw.revision; ++motion.pitch.revision; motion.yaw.moving=motion.pitch.moving=true; };
     constexpr auto yaw=Mask(Resource::ServoYaw), pitch=Mask(Resource::ServoPitch);
     assert(events.idle_motion.Run(manager,100,motion,start));
     assert(!manager.ResourcesAvailable(yaw|pitch));

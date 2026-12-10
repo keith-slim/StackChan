@@ -46,8 +46,8 @@ struct OwnedTracking {
     bool stationary = false;
     ServoCompletion completion;
     void Issue(motion::Servo& servo, int target, uint32_t now, int rate = kPerceptionRate,
-               const int* measured_start = nullptr) {
-        revision = servo.trackWithSpeed(target, rate, measured_start);
+               const int* measured_start = nullptr, events::Token event = {}) {
+        revision = servo.trackWithSpeed(target, rate, measured_start, event);
         completion.Capture(servo, now);
         commanded = true;
         last_poll = now;
@@ -346,7 +346,7 @@ public:
             const auto elapsed = now - gaze_phase_at;
             if (gaze_phase == GlancePhase::Holding) {
                 if (elapsed >= kGlanceHoldMs) {
-                    gaze_yaw.Issue(yaw, gaze_origin, now, kFaceTrackingRate);
+                    gaze_yaw.Issue(yaw, gaze_origin, now, kFaceTrackingRate, nullptr, gaze_event_);
                     gaze_phase = GlancePhase::Returning;
                     gaze_phase_at = now;
                     ESP_LOGI("STAGE1", "[SERVO_GAZE] phase=return axis=yaw target=%d rate=%d",
@@ -413,10 +413,10 @@ public:
         tracking.StopCorrections(sc, &gaze_origin);
         tracking.ServiceFaceEvent(sc, now);
         if (!ManagedControllers().gaze_aversion.Offer(ManagedEvents(), now,
-            [&](const events::Context&) {
+            [&](const events::Context& context) {
                 gaze_servo_ = &yaw;
                 gaze_tracking_ = &tracking;
-                gaze_yaw.Issue(yaw, gaze_target, now, kFaceTrackingRate, &gaze_origin);
+                gaze_yaw.Issue(yaw, gaze_target, now, kFaceTrackingRate, &gaze_origin, context.token);
                 return events::Result::Running;
             }, &gaze_event_, this,
             [](void* owner, const events::Context& context, events::Result) {
@@ -503,7 +503,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
         if (wake_pitch_pending.exchange(false)) {
             const auto pitch_limits = search_motion.pitchServo().getAngleLimit();
             const int target = std::clamp(100, pitch_limits.x, pitch_limits.y);
-            search_motion.movePitchWithSpeed(target, 150);
+            search_motion.movePitchWithSpeed(target, 150, face_event_);
             wake_pitch_completion_.Capture(search_motion.pitchServo(), now);
             ESP_LOGI("STAGE1", "[PERSON_SEARCH] wake pitch=%d", target);
         }
@@ -589,7 +589,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 // Never insert a hold command in between the two segments.
                 const int command_target = next_phase == PersonSearch::Return ? next_target
                     : search_endpoint_command(next_target, -ps.direction, kYawEndpointAllowance, search_limits.x, search_limits.y);
-                if (AcquirePersonYaw() && search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision, ps.commanded)) {
+                if (AcquirePersonYaw() && search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision, ps.commanded, person_event_)) {
                     ps.commanded = true;
                     ps.phase = next_phase;
                     ps.target = next_target;
@@ -616,7 +616,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 }
                 const int command_target = ps.phase == PersonSearch::Return ? ps.target
                     : search_endpoint_command(ps.target, direction, kYawEndpointAllowance, search_limits.x, search_limits.y);
-                if (AcquirePersonYaw() && search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision)) {
+                if (AcquirePersonYaw() && search_yaw.startHardwareSweep(command_target, kPersonSearchRate, ps.revision, false, person_event_)) {
                     ps.commanded = true;
                     ps.last_poll = now;
                     ps.sampled = false;
@@ -685,7 +685,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                     // At both existing search bounds there is no safe outward
                     // allowance. Start from measured feedback and use the bound
                     // itself rather than moving outside the permitted range.
-                    fps.Issue(search_pitch, target, now, kFacePitchSearchRate, &current);
+                    fps.Issue(search_pitch, target, now, kFacePitchSearchRate, &current, face_event_);
                     ESP_LOGI("STAGE1", "[FACE_PITCH_SEARCH] pitch=%d measured=%d target=%d tolerance=%d rate=%d", current, measured_ok, target, kPitchArrivalTolerance, kFacePitchSearchRate);
                 } else if (lower >= upper) {
                     face_pitch_requested.store(false);
@@ -739,7 +739,7 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool motion_in
                 if (&servo == &yaw && target != actual)
                     last_yaw_direction.store(target < actual ? -1 : 1);
                 const int rate = face ? kFaceTrackingRate : kPerceptionRate;
-                owned.Issue(servo, target, now, rate, &actual);
+                owned.Issue(servo, target, now, rate, &actual, face_event_);
             };
             correct(yaw, perception_yaw, yaw_delta, "yaw");
             correct(pitch, perception_pitch, pitch_delta, "pitch");

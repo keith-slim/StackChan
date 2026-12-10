@@ -53,11 +53,11 @@ public:
             stackchan.motion().isMoving()) return;
 
         stage1::ManagedControllers().idle_motion.Run(stage1::ManagedEvents(), now, stackchan.motion(),
-            [&] { perform_idle_motion(stackchan); });
+            [&](events::Token event) { perform_idle_motion(stackchan, event); });
     }
 
 private:
-    void perform_idle_motion(Modifiable& stackchan)
+    void perform_idle_motion(Modifiable& stackchan, events::Token event)
     {
         auto& motion = stackchan.motion();
         if (motion.isModifyLocked()) {
@@ -73,7 +73,7 @@ private:
             int speed      = Random::getInstance().getInt(150, 300);
 
             // mclog::info("action 1: look at normalized ({}, {}) in speed {}", target_x, target_y, speed);
-            motion.lookAtNormalized(target_x, target_y, speed);
+            motion.lookAtNormalized(target_x, target_y, speed, event);
         } else if (action < 80) {
             // 【动作 2：微小的观察动作】基于当前位置的小偏移
             auto current = motion.getCurrentAngles();  // Vector2i(yaw, pitch)
@@ -86,7 +86,7 @@ private:
             int speed        = Random::getInstance().getInt(100, 250);
 
             // mclog::info("action 2: small move to ({}, {}) in speed {}", target_yaw, target_pitch, speed);
-            motion.moveWithSpeed(target_yaw, target_pitch, speed);
+            motion.moveWithSpeed(target_yaw, target_pitch, speed, event);
         } else if (action < 90) {
             // 【动作 3：快速撇一眼】速度快，跨度中等
             int target_yaw   = Random::getInstance().getInt(-500, 500);
@@ -94,14 +94,14 @@ private:
             int speed        = Random::getInstance().getInt(250, 400);
 
             // mclog::info("action 3: quick glance to ({}, {}) in speed {}", target_yaw, target_pitch, speed);
-            motion.moveWithSpeed(target_yaw, target_pitch, speed);
+            motion.moveWithSpeed(target_yaw, target_pitch, speed, event);
         } else {
             // 【动作 4：yaw 回正】
             int target_pitch = Random::getInstance().getInt(50, 400);
             int speed        = Random::getInstance().getInt(100, 300);
 
             // mclog::info("action 4: go home to (0, {}) in speed {}", target_pitch, speed);
-            motion.moveWithSpeed(0, target_pitch, speed);
+            motion.moveWithSpeed(0, target_pitch, speed, event);
         }
     }
 

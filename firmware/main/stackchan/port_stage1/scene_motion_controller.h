@@ -19,9 +19,9 @@ public:
         saved_ = origin;
         owned_ = true;
     }
-    void Release(motion::Motion& motion, bool restore) {
+    void Release(motion::Motion& motion, bool restore, events::Token event = {}) {
         if (owned_ && restore && restore_ && !held_)
-            motion.moveWithSpeed(saved_.x, saved_.y, 120);
+            motion.moveWithSpeed(saved_.x, saved_.y, 120, event);
         owned_ = false;
         restore_ = false;
         held_ = false;
