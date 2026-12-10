@@ -16,6 +16,7 @@
 #include <settings.h>
 #include <mutex>
 #include <cstdlib>
+#include <array>
 
 using namespace smooth_ui_toolkit;
 using namespace stackchan::motion;
@@ -125,8 +126,9 @@ public:
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
-        if (transmitted) _monitor_target = raw;
-        else ESP_LOGW("ScsServo", "[SERVO_TX_FAIL] id=%d raw=%d sweep_or_hold=1", _config.id, raw);
+        observe_protocol(_command_identity, raw);
+        if (transmitted) remember_target(raw, _command_identity);
+        else fault(FaultOp::Write, _command_identity, raw, kTxFailed);
         return transmitted && _scs_bus.getWriteAckDiagnostic(_config.id).received != before && _scs_bus.getState() == 0;
     }
     bool issue_sweep(int raw, int rate, int start)
@@ -162,12 +164,14 @@ public:
         _sweep_check_tick = GetHAL().millis();
         std::unique_lock<std::mutex> bus_lock(_scs_bus_mutex);
         const int goal = _scs_bus.readWord(_config.id, SCSCL_GOAL_POSITION_L);
+        observe_protocol(feedback_identity(), _monitor_target);
+        if (goal < 0) fault(FaultOp::State, feedback_identity(), _monitor_target, _scs_bus.getLastError());
         if (goal == _sweep_target_raw) _sweep_accepted = true;
         // A missing read is not a rejected command. Retry only a confirmed
         // mismatch, using a new measured starting point and a bounded count.
         else if (goal >= 0 && _sweep_retries < 2) {
             uint8_t error = 0;
-            const int raw = read_position_with_retry(error);
+            const int raw = read_position_with_retry(error, feedback_identity(), _monitor_target);
             if (is_raw_pos_valid(raw) && !_hardware_stop_requested.load() && !sweep_cancelled()) {
                 ++_sweep_retries;
                 _sweep_accepted = issue_sweep(_sweep_target_raw, _sweep_rate, raw);
@@ -190,7 +194,7 @@ public:
         if (_sweep_hold_raw < 0) {
             // A sample from this instant is preferred. Do not stop at a stale
             // interpolated position or repeatedly move the hold target.
-            int raw = read_position_with_retry(error);
+            int raw = read_position_with_retry(error, feedback_identity(), _monitor_target);
             if (!is_raw_pos_valid(raw)) return false;
             _sweep_hold_raw = raw;
             ack = send_position(raw, 20);
@@ -204,14 +208,18 @@ public:
         }
         if (GetHAL().millis() - _sweep_check_tick < 40) return false;
         _sweep_check_tick = GetHAL().millis();
-        const int actual = read_position_with_retry(error);
+        const int actual = read_position_with_retry(error, feedback_identity(), _monitor_target);
         if (!is_raw_pos_valid(actual)) return false;
         const int moving = _scs_bus.ReadMove(_config.id);
+        observe_protocol(feedback_identity(), _monitor_target);
+        if (moving < 0) fault(FaultOp::State, feedback_identity(), _monitor_target, _scs_bus.getLastError());
         // Actual stopped feedback is sufficient if it matches the hold.
         // Never interpret a missing register read as a mismatched target.
         int goal = -1;
         if (!_sweep_hold_accepted || (moving == 0 && std::abs(actual - _sweep_hold_raw) > 2)) {
             goal = _scs_bus.readWord(_config.id, SCSCL_GOAL_POSITION_L);
+            observe_protocol(feedback_identity(), _monitor_target);
+            if (goal < 0) fault(FaultOp::State, feedback_identity(), _monitor_target, _scs_bus.getLastError());
             if (goal == _sweep_hold_raw) _sweep_hold_accepted = true;
         }
         const bool verified = _sweep_hold_accepted && moving == 0 && std::abs(actual - _sweep_hold_raw) <= 2;
@@ -286,8 +294,6 @@ public:
                                (rate > 0 || _last_ack_revision == revision) &&
                                now - _last_ack_tick < kNormalRefreshMs;
         if (duplicate) {
-            if (rate > 0) ++_tracking_write_skipped;
-            else ++_normal_write_skipped;
             return;
         }
         uint16_t duration = 20;
@@ -303,13 +309,14 @@ public:
         constexpr uint16_t kPositionAckTimeoutUs = 1500;
         const bool transmitted = _scs_bus.WritePos(_config.id, mapped_angle, duration, 0, kPositionAckTimeoutUs) == 1;
         if (!_feedback_bulk) _feedback_position = -1;
+        observe_protocol(_command_identity, mapped_angle);
         if (!transmitted) {
             // Do not advance the physical command baseline on a failed TX.
             _last_ack_raw = -1;
-            ESP_LOGW("ScsServo", "[SERVO_TX_FAIL] id=%d raw=%d sweep_or_hold=0", _config.id, mapped_angle);
+            fault(FaultOp::Write, _command_identity, mapped_angle, kTxFailed);
             return;
         }
-        _monitor_target = mapped_angle;
+        remember_target(mapped_angle, _command_identity);
         const bool acknowledged = _scs_bus.getWriteAckDiagnostic(_config.id).received != ack_before &&
                                   _scs_bus.getState() == 0;
         _last_tracking_raw = rate > 0 ? mapped_angle : -1;
@@ -317,8 +324,6 @@ public:
         _last_ack_rate = rate;
         _last_ack_revision = revision;
         _last_ack_tick = GetHAL().millis();
-        if (rate == 0) ++_normal_write_sent;
-        else ++_tracking_write_sent;
     }
 
     int getCurrentAngle() override
@@ -354,18 +359,12 @@ public:
         if (is_raw_pos_valid(_feedback_position) &&
             GetHAL().millis() - _feedback_tick <= max_feedback_age) {
             current_pos = _feedback_position;
-            ++_read_shared;
         } else {
-            current_pos = read_position_with_retry(communication_error);
+            current_pos = read_position_with_retry(communication_error, feedback_identity(), _monitor_target);
         }
         if (!is_raw_pos_valid(current_pos)) _feedback_position = -1;
         bus_lock.unlock();
         if (!is_raw_pos_valid(current_pos)) {
-            int fallback_angle = uitk::clamp(_profile == Profile::HardwareSweep && is_raw_pos_valid(_last_valid_position) ? raw_pos_to_angle(_last_valid_position) : Servo::getCurrentAngle(), getAngleLimit().x, getAngleLimit().y);
-            mclog::tagWarn(_tag,
-                           "id: {} ignore invalid current pos after retry: {}, error: {} ({}), fallback angle: {}, last_valid_age_ms: {}",
-                           _config.id, current_pos, communication_error_name(communication_error),
-                           static_cast<unsigned>(communication_error), fallback_angle, GetHAL().millis() - _last_valid_tick);
             return false;
         }
 
@@ -393,6 +392,8 @@ public:
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
         std::lock_guard<std::mutex> bus_lock(_scs_bus_mutex);
         int moving = _scs_bus.ReadMove(_config.id);
+        observe_protocol(feedback_identity(), _monitor_target);
+        if (moving < 0) fault(FaultOp::State, feedback_identity(), _monitor_target, _scs_bus.getLastError());
         // Preserve existing movement status semantics in this integration.
         return moving != 0;
     }
@@ -410,9 +411,12 @@ public:
         if (!enabled && _profile == Profile::HardwareSweep) {
             // The hardware sweep owns a long target: retire it on torque release.
             uint8_t error = 0;
-            const int raw = read_position_with_retry(error);
+            const int raw = read_position_with_retry(error, feedback_identity(), _monitor_target);
             if (is_raw_pos_valid(raw)) {
-                _scs_bus.WritePos(_config.id, raw, 20, 0);
+                const auto receipt = feedback_identity();
+                if (_scs_bus.WritePos(_config.id, raw, 20, 0) != 1)
+                    fault(FaultOp::Write, receipt, raw, kTxFailed);
+                observe_protocol(receipt, raw);
                 stop_motion_at_angle(raw_pos_to_angle(raw));
             } else {
                 stop_motion_at_angle(Servo::getCurrentAngle());
@@ -423,8 +427,11 @@ public:
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
-        _scs_bus.EnableTorque(_config.id, enabled ? 1 : 0);
-        if (!enabled) { _monitor_target = -1; reset_stall_detection(); }
+        const auto receipt = enabled ? _command_identity : feedback_identity();
+        if (_scs_bus.EnableTorque(_config.id, enabled ? 1 : 0) != 1)
+            fault(FaultOp::Write, receipt, -1, kTxFailed);
+        observe_protocol(receipt, -1);
+        if (!enabled) { _monitor_target = -1; _physical_identity = {}; reset_stall_detection(); }
         Servo::setTorqueEnabled(enabled);
         bus_lock.unlock();
     }
@@ -439,6 +446,8 @@ public:
         std::lock_guard<std::recursive_mutex> state_lock(_state_mutex);
         std::lock_guard<std::mutex> bus_lock(_scs_bus_mutex);
         int torque_enable = _scs_bus.ReadToqueEnable(_config.id);
+        observe_protocol({}, -1);
+        if (torque_enable < 0) fault(FaultOp::State, {}, -1, _scs_bus.getLastError());
         // mclog::tagInfo(_tag, "id: {} torque enable: {}", _id, torque_enable);
         return torque_enable > 0;
     }
@@ -506,7 +515,10 @@ public:
             _sweep_hold_raw = -1;
         }
         check_mode(Mode::PWM);
-        _scs_bus.WritePWM(_config.id, mapped_velocity);
+        _physical_identity = {}; // PWM is not a managed position command.
+        if (_scs_bus.WritePWM(_config.id, mapped_velocity) != 1)
+            fault(FaultOp::Write, {}, -1, kTxFailed);
+        observe_protocol({}, -1);
         bus_lock.unlock();
     }
 
@@ -523,8 +535,6 @@ private:
     int _last_ack_raw = -1;
     int _last_ack_rate = -1;
     uint32_t _last_ack_revision = 0, _last_ack_tick = 0;
-    uint32_t _normal_write_sent = 0, _normal_write_skipped = 0;
-    uint32_t _tracking_write_sent = 0, _tracking_write_skipped = 0;
     static constexpr uint32_t kNormalRefreshMs = 250;
     int _monitor_target = -1;
     int _feedback_position = -1;
@@ -533,14 +543,14 @@ private:
     uint32_t _last_valid_tick = 0;
     uint32_t _feedback_tick = 0;
     bool _feedback_bulk = false;
-    uint32_t _read_ok = 0, _read_retry_ok = 0, _read_fail = 0, _read_shared = 0;
-    uint32_t _stall_ok = 0, _stall_fail = 0, _diag_tick = 0;
-    uint32_t _stall_retry_ok = 0, _stall_retry_fail = 0;
-    uint32_t _stall_last_valid_tick = 0;
-    uint32_t _stall_errors[5] = {}; // 0: invalid range/other, 1..4: SCS_ERR_LIST
-    uint32_t _reported_read_fail=0, _reported_stall_fail=0, _reported_ack_invalid=0;
+    uint32_t _diag_tick = 0, _stall_last_valid_tick = 0;
+    // The last transmitted position may still belong to the previous revision.
+    CommandIdentity _physical_identity{};
+    enum class FaultOp : unsigned { Position, Feedback, Write, State, Ack, HeaderId, HeaderLength, Count };
+    static constexpr uint8_t kTxFailed = 0xff, kAckInvalid = 0xfe;
+    std::array<ServoFaultLog, static_cast<unsigned>(FaultOp::Count)> _faults{};
+    uint32_t _reported_ack_invalid=0;
     uint32_t _reported_header_id[2]{}, _reported_header_length[2]{};
-    uint32_t _reported_stall_errors[5]{};
 
     static constexpr uint32_t kStallFeedbackIntervalMs = 50;
     static constexpr int kStallMinTargetDeltaRaw       = 8;
@@ -567,24 +577,28 @@ private:
             case ERR_CRC_CMP: return "checksum";
             case ERR_SLAVE_ID: return "wrong_id";
             case ERR_BUFF_LEN: return "wrong_length";
+            case kTxFailed: return "tx_failed";
+            case kAckInvalid: return "ack_invalid";
             default: return "unknown";
         }
     }
 
     // Caller holds _scs_bus_mutex. A single retry filters an isolated UART
     // reply loss without hiding a persistent wiring, power or servo fault.
-    int read_position_with_retry(uint8_t& communication_error)
+    int read_position_with_retry(uint8_t& communication_error, CommandIdentity receipt = {}, int target = -1)
     {
         int current_pos = _scs_bus.ReadPos(_config.id);
         communication_error = _scs_bus.getLastError();
-        if (is_raw_pos_valid(current_pos)) { ++_read_ok; cache_position(current_pos, false); return current_pos; }
+        observe_protocol(receipt, target);
+        if (is_raw_pos_valid(current_pos)) { cache_position(current_pos, false); return current_pos; }
         if (current_pos < 0 && communication_error != 0) {
             vTaskDelay(pdMS_TO_TICKS(1));
             current_pos = _scs_bus.ReadPos(_config.id);
             communication_error = _scs_bus.getLastError();
-            if (is_raw_pos_valid(current_pos)) { ++_read_retry_ok; cache_position(current_pos, false); return current_pos; }
+            observe_protocol(receipt, target);
+            if (is_raw_pos_valid(current_pos)) { cache_position(current_pos, false); return current_pos; }
         }
-        ++_read_fail;
+        fault(FaultOp::Position, receipt, target, communication_error);
         return current_pos;
     }
 
@@ -598,44 +612,67 @@ private:
         if (pose_history_) pose_history_->Record(_feedback_tick,raw_pos_to_angle(raw));
     }
 
+    void remember_target(int raw, CommandIdentity receipt)
+    {
+        _monitor_target = raw;
+        _physical_identity = receipt;
+    }
+    CommandIdentity feedback_identity() const
+    {
+        return _torque_commanded_enabled && _monitor_target >= 0 ? _physical_identity : CommandIdentity{};
+    }
+    void emit_fault(FaultOp op, const ServoFaultSample& sample, uint32_t first, uint32_t count)
+    {
+        static constexpr const char* names[] = {"pos", "feedback", "write", "state", "ack", "header_id", "header_len"};
+        ESP_LOGW("ScsServo", "[SERVO_FAULT] event_id=%lu type=%u rev=%lu id=%d op=%s err=%s n=%lu at=%lu-%lu target=%d actual=%d age=%lu",
+            (unsigned long)sample.command.event.generation, (unsigned)sample.command.event.type,
+            (unsigned long)sample.command.revision, _config.id, names[static_cast<unsigned>(op)],
+            communication_error_name(sample.error), (unsigned long)count, (unsigned long)first,
+            (unsigned long)sample.at, sample.target, sample.actual, (unsigned long)sample.actual_age);
+    }
+    void fault(FaultOp op, CommandIdentity receipt, int target, uint8_t error, uint32_t count = 1)
+    {
+        const uint32_t now = GetHAL().millis();
+        ServoFaultSample sample{receipt, now, target, _last_valid_position,
+                                _last_valid_position < 0 ? 0 : now - _last_valid_tick, error};
+        _faults[static_cast<unsigned>(op)].Record(sample, count,
+            [&](const auto& value, uint32_t first, uint32_t n) { emit_fault(op, value, first, n); });
+    }
+    // Called with the bus lock immediately after a transaction, never with
+    // the UI's current event. Protocol counters used for ACK acceptance remain monotonic.
+    void observe_protocol(CommandIdentity receipt, int target)
+    {
+        const auto invalid = _scs_bus.getWriteAckDiagnostic(_config.id).invalid;
+        if (invalid != _reported_ack_invalid)
+            fault(FaultOp::Ack, receipt, target, kAckInvalid, invalid - _reported_ack_invalid);
+        _reported_ack_invalid = invalid;
+        for (int kind = 0; kind < 2; ++kind) {
+            const auto& d = _scs_bus.getReadHeaderDiagnostic(_config.id, kind != 0);
+            if (d.wrong_id != _reported_header_id[kind])
+                fault(FaultOp::HeaderId, receipt, target, ERR_SLAVE_ID, d.wrong_id - _reported_header_id[kind]);
+            if (d.wrong_length != _reported_header_length[kind])
+                fault(FaultOp::HeaderLength, receipt, target, ERR_BUFF_LEN, d.wrong_length - _reported_header_length[kind]);
+            _reported_header_id[kind] = d.wrong_id;
+            _reported_header_length[kind] = d.wrong_length;
+        }
+    }
     void report_bus_stats()
     {
         const uint32_t now = GetHAL().millis();
-        if (now - _diag_tick < 10000) return;
+        if (now - _diag_tick < 1000) return;
         _diag_tick = now;
-        _scs_bus.reportDiagnostics();
-        // Only new faults; optional write ACK absence is not a fault.
-        // Never reset protocol counters used by command acceptance checks.
-        const uint32_t read_fail = _read_fail - _reported_read_fail;
-        const uint32_t stall_fail = _stall_fail - _reported_stall_fail;
-        _reported_read_fail = _read_fail;
-        _reported_stall_fail = _stall_fail;
-        const auto& ack = _scs_bus.getWriteAckDiagnostic(_config.id);
-        const uint32_t invalid = ack.invalid - _reported_ack_invalid;
-        _reported_ack_invalid = ack.invalid;
-        if (read_fail || stall_fail || invalid)
-            ESP_LOGW("ScsServo", "[SERVO_BUS_ERROR] id=%d pos_fail=%lu stall_fail=%lu ack_invalid=%lu",
-                     _config.id, (unsigned long)read_fail, (unsigned long)stall_fail, (unsigned long)invalid);
-        for (int kind = 0; kind < 2; ++kind) {
-            const auto& d = _scs_bus.getReadHeaderDiagnostic(_config.id, kind != 0);
-            const uint32_t wrong_id = d.wrong_id - _reported_header_id[kind];
-            const uint32_t wrong_length = d.wrong_length - _reported_header_length[kind];
-            _reported_header_id[kind] = d.wrong_id;
-            _reported_header_length[kind] = d.wrong_length;
-            if (!wrong_id && !wrong_length) continue;
-            ESP_LOGW("ScsServo", "[SERVO_RX_ERROR] id=%d long_read=%d wrong_id=%lu wrong_length=%lu addr=%u rx_id=%u rx_len=%u",
-                     _config.id, kind, (unsigned long)wrong_id, (unsigned long)wrong_length,
-                     (unsigned)d.address, (unsigned)d.rx_id, (unsigned)d.rx_length);
+        {
+            std::lock_guard<std::mutex> bus_lock(_scs_bus_mutex);
+            // Unclassified residual protocol faults and shared UART errors
+            // deliberately carry no motion identity.
+            observe_protocol({}, -1);
+            _scs_bus.reportDiagnostics();
         }
-        uint32_t errors[5]{};
-        for (unsigned i=0;i<5;++i) {
-            errors[i]=_stall_errors[i]-_reported_stall_errors[i];
-            _reported_stall_errors[i]=_stall_errors[i];
-        }
-        if (stall_fail)
-            ESP_LOGW("ScsServo", "[SERVO_STALL_READ_ERROR] id=%d no_reply=%lu checksum=%lu wrong_id=%lu wrong_length=%lu invalid_other=%lu",
-                     _config.id, (unsigned long)errors[ERR_NO_REPLY], (unsigned long)errors[ERR_CRC_CMP],
-                     (unsigned long)errors[ERR_SLAVE_ID], (unsigned long)errors[ERR_BUFF_LEN], (unsigned long)errors[0]);
+        const uint32_t flush_now = GetHAL().millis();
+        for (unsigned i = 0; i < _faults.size(); ++i)
+            _faults[i].FlushDue(flush_now, [&](const auto& value, uint32_t first, uint32_t n) {
+                emit_fault(static_cast<FaultOp>(i), value, first, n);
+            });
     }
 
     static int abs_int(int value)
@@ -659,6 +696,7 @@ private:
         if (pose_history_) pose_history_->Reset();
         _last_valid_position = -1;
         _monitor_target = -1;
+        _physical_identity = {};
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
@@ -688,18 +726,17 @@ private:
         // A failed bulk sample does not erase a still-fresh measured
         // position from a separate short read. Stall history is invalidated
         // below, independently from the position cache.
+        const auto receipt = feedback_identity();
         int feedback = _scs_bus.FeedBack(_config.id);
+        observe_protocol(receipt, target_raw_pos);
         // A single retry is useful only after an isolated lost sample.
         // Do not double bus load throughout a persistent outage.
         if (feedback < 0 && _last_stall_feedback_valid) {
             feedback = _scs_bus.FeedBack(_config.id);
-            if (feedback < 0) ++_stall_retry_fail;
-            else ++_stall_retry_ok;
+            observe_protocol(receipt, target_raw_pos);
         }
         if (feedback < 0) {
-            ++_stall_fail;
-            const unsigned error = _scs_bus.getLastError();
-            ++_stall_errors[error <= ERR_BUFF_LEN ? error : 0];
+            fault(FaultOp::Feedback, receipt, target_raw_pos, _scs_bus.getLastError());
             reset_stall_detection();
             return false;
         }
@@ -709,12 +746,10 @@ private:
         const int load_abs        = abs_int(_scs_bus.ReadLoad(-1));
 
         if (!is_raw_pos_valid(current_raw_pos)) {
-            ++_stall_fail;
-            ++_stall_errors[0];
+            fault(FaultOp::Feedback, receipt, target_raw_pos, 0);
             reset_stall_detection();
             return false;
         }
-        ++_stall_ok;
         cache_position(current_raw_pos, true);
         // Do not compare stale samples after a long interruption.
         if (_feedback_tick - _stall_last_valid_tick > 150) reset_stall_detection();
@@ -779,18 +814,25 @@ private:
                 angle_limit.x = angle;
             }
         }
+        const auto receipt = feedback_identity();
         set_angle_limit(angle_limit);
         stop_motion_at_angle(angle);
         reset_stall_detection();
 
         check_mode(Mode::Position);
-        _scs_bus.WritePos(_config.id, raw_pos, 20, 0);
-        _monitor_target = raw_pos;
+        const CommandIdentity hold{receipt.event, getCommandRevision()};
+        const bool sent = _scs_bus.WritePos(_config.id, raw_pos, 20, 0) == 1;
+        observe_protocol(hold, raw_pos);
+        if (!sent) fault(FaultOp::Write, hold, raw_pos, kTxFailed);
+        // Preserve the existing protection target. An unconfirmed new target
+        // must not inherit the previous command identity.
+        remember_target(raw_pos, sent ? hold : CommandIdentity{});
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
 
-        ESP_LOGW("ScsServo", "[SERVO_STALL] id=%d raw=%d angle=%d dir=%d current=%d load=%d limit=[%d,%d]",
+        ESP_LOGW("ScsServo", "[SERVO_STALL] event_id=%lu type=%u rev=%lu id=%d raw=%d angle=%d dir=%d current=%d load=%d limit=[%d,%d]",
+                 (unsigned long)receipt.event.generation, (unsigned)receipt.event.type, (unsigned long)receipt.revision,
                  _config.id, raw_pos, angle, direction, current_abs, load_abs, angle_limit.x, angle_limit.y);
     }
 
@@ -803,7 +845,10 @@ private:
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
-        _scs_bus.SwitchMode(_config.id, static_cast<uint8_t>(targetMode));
+        const auto receipt = targetMode == Mode::Position ? _command_identity : CommandIdentity{};
+        if (_scs_bus.SwitchMode(_config.id, static_cast<uint8_t>(targetMode)) < 0)
+            fault(FaultOp::Write, receipt, -1, kTxFailed);
+        observe_protocol(receipt, -1);
         _current_mode = targetMode;
     }
 };

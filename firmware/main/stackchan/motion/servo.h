@@ -10,15 +10,9 @@
 #include <atomic>
 #include <mutex>
 #include "timed_servo_move.h"
-#include "../events/core/event_base.h"
+#include "servo_fault_log.h"
 
 namespace stackchan::motion {
-
-// Command identity is copied by value across the existing servo executor.
-struct CommandIdentity {
-    events::Token event{};
-    uint32_t revision = 0;
-};
 
 /**
  * @brief

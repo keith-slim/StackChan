@@ -214,3 +214,8 @@ add_executable(measured_pose_history_test measured_pose_history_test.cpp)
 target_include_directories(measured_pose_history_test PRIVATE ../main)
 target_compile_features(measured_pose_history_test PRIVATE cxx_std_17)
 add_test(NAME measured_pose_history_test COMMAND measured_pose_history_test)
+
+add_executable(servo_fault_log_test servo_fault_log_test.cpp)
+target_include_directories(servo_fault_log_test PRIVATE ../main)
+target_compile_features(servo_fault_log_test PRIVATE cxx_std_17)
+add_test(NAME servo_fault_log_test COMMAND $<TARGET_FILE:servo_fault_log_test>)
