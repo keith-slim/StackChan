@@ -131,8 +131,7 @@ void LogManager::RecordSpeechText(uint32_t id, const char* kind, const char* tex
 }
 
 void LogManager::Record(Group group, Category category, const char* message) {
-    // Keep routine idle expressions and memory diagnostics in the SD export
-    // without consuming visible event slots. Servo logging is unchanged.
+    // Keep explicitly retained memory diagnostics out of visible event slots.
     const auto queue = IsSdOnly(group, category, message) ? Queue::SdOnly : VisibleQueue(group);
     auto& ring = GetRing(queue);
     if (!ring.buffer) {
@@ -411,9 +410,7 @@ const char* CategoryName(const Entry& entry) {
 namespace stackchan::stage1 {
 void RecordEventLifecycle(const events::LifecycleRecord& record) {
     using namespace events;
-    // Failed synchronous admission attempts are not executed events. Avoid
-    // filling the history with retries from periodic modifiers.
-    if (record.state == events::State::Pending || (!record.started && record.result == Result::Canceled)) return;
+    if (!event_log::ShouldRecordLifecycle(record)) return;
     const char* phase = record.state == events::State::Running ? "start" :
         record.state == events::State::Stopping ? "stopping" : "end";
     const char* result = "running";

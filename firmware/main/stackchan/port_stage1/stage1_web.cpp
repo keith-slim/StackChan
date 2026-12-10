@@ -1171,6 +1171,7 @@ function managedDetailId(message){
  // substring inside the model's text, wake-reply phrase or weather payload.
  const id=message.match(/^\[SPEECH\] kind=\w+ phase=\w+ managed_id=(\d+)\b/)?.[1]||
   message.match(/^\[(?:WEATHER_CHANGE|WAKE_REPLY|THEATRE|NAP)\] phase=\w+ managed_id=(\d+)\b/)?.[1]||
+  message.match(/^\[SERVO_(?:FAULT|STALL)\] event_id=(\d+) type=\d+ rev=\d+ id=\d+\b/)?.[1]||
   (message.startsWith('Wake word detected:')?message.match(/\(state: \d+\) managed_id=(\d+)$/)?.[1]:null);
  return id&&id!=='0'?id:null;
 }
@@ -1522,6 +1523,13 @@ function groupServoLogs(events){
    continue;
   }
   if(groupLifecycleRecord(event,groups,managed,epochs))continue;
+  // Faults have their own captured identity. Never use the open motion or
+  // tracking row to guess their owner; old unidentified faults stay separate.
+  if(/^\[SERVO_(?:FAULT|STALL|TX_FAIL|BUS_ERROR|RX_ERROR|STALL_READ_ERROR|UART_ERROR)\]/.test(text)){
+   const identity=text.match(/^\[SERVO_(?:FAULT|STALL)\] event_id=(\d+) type=(\d+) rev=(\d+) id=(\d+)\b/);
+   const label=identity&&identity[1]!=='0'?(lifecycleNames[Number(identity[2])]||'サーボ動作'):'サーボ異常（動作未特定）';
+   const fault=logGroupRow(event,label,'servo_fault');fault.result='異常あり';groups.push(fault);continue;
+  }
   const gazePhase=text.match(/^\[SERVO_GAZE\] phase=(start|hold|return|end)\b/)?.[1];
   if(gazePhase){
    if(gazePhase==='start'||!gaze){

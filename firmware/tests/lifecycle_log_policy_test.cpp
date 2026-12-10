@@ -1,29 +1,28 @@
 #include "stackchan/port_stage1/lifecycle_log_policy.h"
 #include <cassert>
-
 using namespace stackchan::stage1::event_log;
-
+using namespace stackchan::events;
 int main() {
-    const auto sd = [](const char* message) {
-        return IsSdOnly(Group::Events, Category::Lifecycle, message);
-    };
-    assert(sd("[EVENT] phase=start event_id=264 parent_id=0 type=24 result=running elapsed_ms=0 acquired=0x018 held=0x018"));
-    assert(sd("[EVENT] phase=stopping event_id=264 parent_id=0 type=24 result=completed elapsed_ms=0 acquired=0x018 held=0x018"));
-    assert(sd("[EVENT] phase=end event_id=264 parent_id=0 type=24 result=completed elapsed_ms=0 acquired=0x018 held=0x000"));
-    assert(!sd("[EVENT] phase=end event_id=264 parent_id=0 type=24 result=failed elapsed_ms=0"));
-    assert(!sd("[EVENT] phase=end event_id=264 parent_id=0 type=24 result=timeout elapsed_ms=0"));
-    assert(!sd("[EVENT] phase=end event_id=264 parent_id=0 type=24 result=canceled elapsed_ms=0"));
-    assert(!sd("[EVENT] phase=end event_id=264 parent_id=0 type=24 result=skipped elapsed_ms=0"));
-    assert(!sd("[EVENT] phase=unknown event_id=264 parent_id=0 type=24 result=completed"));
-    assert(!sd("[EVENT] phase=end event_id=264 parent_id=0 type=24"));
-    assert(!sd("[EVENT] phase=end event_id=264 parent_id=0 type=4 result=completed"));
-    for (unsigned type=1; type<=stackchan::events::Id(stackchan::events::EventType::LowBattery); ++type) {
-        if (type == stackchan::events::Id(stackchan::events::EventType::IdleExpression)) continue;
-        char message[128];
-        std::snprintf(message, sizeof(message), "[EVENT] phase=end event_id=1 parent_id=0 type=%u result=completed", type);
-        assert(!sd(message));
+    for (auto type : {EventType::IdleMotion, EventType::IdleExpression}) {
+        LifecycleRecord record{{Id(type),42},{},State::Running,Result::Running,10,1,2,true};
+        assert(!ShouldRecordLifecycle(record));
+        record.state=State::Stopping; record.result=Result::Failed;
+        assert(!ShouldRecordLifecycle(record));
+        record.state=State::Idle;
+        assert(ShouldRecordLifecycle(record));
+        record.result=Result::TimedOut;
+        assert(ShouldRecordLifecycle(record));
+        for(auto result : {Result::Completed,Result::Canceled,Result::Skipped}) {
+            record.result=result; assert(!ShouldRecordLifecycle(record));
+        }
     }
-    assert(!IsSdOnly(Group::Servo, Category::Lifecycle, "[EVENT] phase=end event_id=1 parent_id=0 type=24 result=completed"));
-    assert(!IsSdOnly(Group::Events, Category::Speech, "[EVENT] phase=end event_id=1 parent_id=0 type=24 result=completed"));
+    LifecycleRecord tracking{{Id(EventType::FaceTracking),43},{},State::Running,Result::Running,10,1,2,true};
+    assert(ShouldRecordLifecycle(tracking));
+    tracking.state=State::Idle; tracking.result=Result::Completed;
+    assert(ShouldRecordLifecycle(tracking));
+    tracking.state=State::Pending; assert(!ShouldRecordLifecycle(tracking));
+    tracking.state=State::Idle; tracking.result=Result::Canceled; tracking.started=false;
+    assert(!ShouldRecordLifecycle(tracking));
     assert(IsSdOnly(Group::Events, Category::Memory, "[WS_MEM_DIAG] example"));
+    assert(!IsSdOnly(Group::Servo, Category::Servo, "[SERVO_FAULT] example"));
 }

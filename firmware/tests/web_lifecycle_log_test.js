@@ -49,6 +49,27 @@ assert.ok(gt[0].events.includes(transcript)&&gt[0].events.includes(childText));
 assert.equal(gt[0].turns,1);assert.equal(managedDetailId(transcript.message),'20');
 assert.equal(logGroupCategory(tg[0]),'会話');
 assert.equal(logGroupCategory(sk[0]),'小芝居');
+// Delayed fault summaries must use the original command, even while another
+// managed event is running. No ID is not evidence of ownership.
+const fault=(id,type,rev,axis)=>'[SERVO_FAULT] event_id='+id+' type='+type+' rev='+rev+' id='+axis+' op=feedback err=no_reply n=1';
+const f1=e(3,103,fault(70,23,10,1));
+const f2=e(5,105,fault(71,21,11,2));
+const unknown=e(6,106,fault(0,0,0,2));
+const legacyFault=e(7,107,'[SERVO_STALL_READ_ERROR] id=2 no_reply=1');
+const faultEvents=[e(1,100,line('start',70,0,23,'running',0).replace('[EVENT]','[SERVO_EVENT]')),e(2,101,line('end',70,0,23,'completed',1).replace('[EVENT]','[SERVO_EVENT]')),f1,e(4,104,line('start',71,0,21,'running',0).replace('[EVENT]','[SERVO_EVENT]')),f2,unknown,legacyFault,e(8,108,fault(70,23,10,1)),e(9,109,line('end',71,0,21,'completed',5).replace('[EVENT]','[SERVO_EVENT]'))];
+const fg=groupServoLogs(faultEvents);
+const idleFault=fg.find(g=>g.events.includes(f1));
+const faceFault=fg.find(g=>g.events.includes(f2));
+assert.equal(idleFault.label,'ランダム首振り');
+assert.equal(idleFault.events.length,4);
+assert.equal(faceFault.label,'顔追従');
+assert.equal(faceFault.events.length,3);
+assert.equal(fg.find(g=>g.events.includes(unknown)).events.length,1);
+assert.equal(fg.find(g=>g.events.includes(legacyFault)).events.length,1);
+assert.equal(fg.length,4);
+const errorOnly=groupServoLogs([e(1,1,fault(80,23,12,1)),e(2,2,fault(80,23,12,2))]);
+assert.equal(errorOnly.length,1);assert.equal(errorOnly[0].label,'ランダム首振り');
+assert.equal(errorOnly[0].events.length,2);
 console.log('Web lifecycle grouping tests passed');
 `;
 vm.runInNewContext(helpers+verify,{require,console});
