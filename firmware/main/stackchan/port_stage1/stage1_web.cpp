@@ -1395,14 +1395,39 @@ function reconcileLifecycleGroups(groups,epochs){
    epochs.get(a)-epochs.get(b)||a.sequence-b.sequence);
   source.merged=true;
  }
+ const detailKey=event=>{
+  const id=managedDetailId(event.message);return id?root(keyFor(event,id)):null;
+ };
  for(const group of legacy){
-  const keys=new Set(group.events.map(event=>{
-   const id=managedDetailId(event.message);return id?root(keyFor(event,id)):null;
-  }).filter(Boolean));
-  // Do not glue two distinct executions together merely because the old
-  // time-based grouping happened to put their diagnostics in one row.
-  if(keys.size!==1)continue;
+  const keys=new Set(group.events.map(detailKey).filter(Boolean));
+  if(!keys.size)continue;
   const key=keys.values().next().value;
+  if(keys.size>1){
+   // Keep the first execution as the legacy row's anchor. Late details
+   // carrying other IDs belong only to their exact lifecycle (even after end).
+   // If its lifecycle has aged out, retain a separate partial row for that ID.
+   const detached=new Map(),kept=[];
+   for(const event of group.events){
+    const other=detailKey(event);
+    if(!other||other===key){kept.push(event);continue;}
+    const exact=lifecycle.get(other);
+    if(exact){
+     exact.events.push(event);
+    }else{
+     let partial=detached.get(other);
+     if(!partial){
+      const kind=event.message.match(/^\[SPEECH\] kind=(\w+)/)?.[1]||'';
+      partial=logGroupRow(event,speechNames[kind]||'発話（表示分）',kind);
+      partial.result='表示分';
+      detached.set(other,partial);groups.push(partial);legacy.push(partial);
+     }else partial.events.push(event);
+    }
+   }
+   group.events=kept;
+   // A late result may have set the wrong legacy status. The exact lifecycle
+   // is authoritative when available; don't reuse the mixed row's outcome.
+   group.result=lifecycle.get(key)?.result||'表示分';
+  }
   const previous=anchors.get(key);
   if(previous&&previous!==group){
    // A conversation row carries turn count and cached-reply sections;
@@ -1419,6 +1444,8 @@ function reconcileLifecycleGroups(groups,epochs){
   if(group.lifecycleType===12&&group.result.startsWith('完了'))owner.wakeReplyPlayed=true;
   if(ownerKey===key&&(!owner.result||owner.result==='進行中'))owner.result=group.result;
  }
+ for(const group of groups)if(!group.merged)
+  group.events.sort((a,b)=>epochs.get(a)-epochs.get(b)||a.sequence-b.sequence);
  return groups.filter(group=>!group.merged);
 }
 function groupNormalLogs(events){

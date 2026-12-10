@@ -70,6 +70,15 @@ assert.equal(fg.length,4);
 const errorOnly=groupServoLogs([e(1,1,fault(80,23,12,1)),e(2,2,fault(80,23,12,2))]);
 assert.equal(errorOnly.length,1);assert.equal(errorOnly[0].label,'ランダム首振り');
 assert.equal(errorOnly[0].events.length,2);
+
+// A delayed detail from another managed execution must not remain in
+// the currently active row or make its own lifecycle disappear.
+const mixed=[e(1,1,line('start',90,0,4,'running',0)),e(2,2,'[SPEECH] kind=monologue phase=queued managed_id=90'),e(3,3,'[SPEECH] kind=monologue phase=playback_completed managed_id=90'),e(4,4,line('end',90,0,4,'completed',3)),e(5,5,line('start',91,0,4,'running',0)),e(6,6,'[SPEECH] kind=monologue phase=queued managed_id=91'),e(7,7,'[SPEECH] kind=monologue phase=tts_stop managed_id=90'),e(8,8,'[SPEECH] kind=monologue phase=playback_completed managed_id=91'),e(9,9,line('end',91,0,4,'completed',4))];
+const mg=groupNormalLogs(mixed);assert.equal(mg.length,2);
+assert.equal(mg.find(x=>x.events.includes(mixed[1])).events.length,5);
+assert.equal(mg.find(x=>x.events.includes(mixed[5])).events.length,4);
+assert.ok(mg.find(x=>x.events.includes(mixed[1])).events.includes(mixed[6]));
+assert.ok(!mg.find(x=>x.events.includes(mixed[5])).events.includes(mixed[6]));
 console.log('Web lifecycle grouping tests passed');
 `;
 vm.runInNewContext(helpers+verify,{require,console});
