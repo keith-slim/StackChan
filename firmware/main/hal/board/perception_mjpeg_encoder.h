@@ -2,7 +2,6 @@
 #include "rtp_jpeg_packetizer.h"
 #include <esp_jpeg_enc.h>
 #include <esp_heap_caps.h>
-#include <esp_timer.h>
 #include <memory>
 #include <esp_log.h>
 
@@ -13,10 +12,6 @@ using JpegBuffer = std::unique_ptr<uint8_t,decltype(&heap_caps_free)>;
 // until Encode or Reset. Camera/SD locks must already have been released.
 class MjpegEncoder {
 public:
-    struct Timing {
-        unsigned long copy_us=0, process_us=0;
-        unsigned reuse=0; // bit 0: encoder, bit 1: output, bit 2: alignment buffer
-    };
     MjpegEncoder()=default;
     ~MjpegEncoder() { Reset(); }
     MjpegEncoder(const MjpegEncoder&)=delete;
@@ -31,46 +26,37 @@ public:
     }
 
     const char* Encode(const uint8_t* input,size_t bytes,int width,int height,
-                       uint32_t format,int quality,rtp_jpeg::Frame& frame,Timing& timing) {
-        frame={}; timing={};
+                       uint32_t format,int quality,rtp_jpeg::Frame& frame) {
+        frame={};
         if(!input || !rtp::Supported(width,height,format,bytes) ||
            width%16 || height%16 || quality<1 || quality>100) return Failure("jpeg_format");
 
         // The same bounded PSRAM capacity as the original encoder. Shrink
         // on resolution change rather than retaining the largest allocation.
         const size_t capacity=std::min(bytes+1024,rtp_jpeg::kMaxScan);
-        bool output_reused=false, aligned_reused=false;
-        if(!EnsureBuffer(output_,output_capacity_,capacity,output_reused)) {
+        if(!EnsureBuffer(output_,output_capacity_,capacity)) {
             return Failure("jpeg_out_alloc");
         }
-        if(output_reused) timing.reuse|=2;
         const bool needs_alignment=reinterpret_cast<uintptr_t>(input)%16!=0;
         if(needs_alignment) {
-            if(!EnsureBuffer(aligned_,aligned_capacity_,bytes,aligned_reused)) {
+            if(!EnsureBuffer(aligned_,aligned_capacity_,bytes)) {
                 return Failure("jpeg_align_alloc");
             }
-            if(aligned_reused) timing.reuse|=4;
         } else {
             aligned_.reset(); aligned_capacity_=0;
         }
         if(needs_alignment) {
-            const auto copy_start=esp_timer_get_time();
             std::memcpy(aligned_.get(),input,bytes); input=aligned_.get();
-            timing.copy_us=Elapsed(copy_start);
         }
 
-        if(encoder_ && width_==width && height_==height &&
-           format_==format && quality_==quality) {
-            timing.reuse|=1;
-        } else {
+        if(!(encoder_ && width_==width && height_==height &&
+             format_==format && quality_==quality)) {
             CloseEncoder();
             if(!Open(width,height,format,quality)) return Failure("jpeg_open");
         }
         int size=0;
-        const auto process_start=esp_timer_get_time();
         const bool encoded=jpeg_enc_process(encoder_,input,static_cast<int>(bytes),output_.get(),
             static_cast<int>(output_capacity_),&size)==JPEG_ERR_OK;
-        timing.process_us=Elapsed(process_start);
         if(!encoded) return Failure("jpeg_encode");
         if(size<=0 || static_cast<size_t>(size)>output_capacity_ ||
            !rtp_jpeg::Parse(output_.get(),size,width,height,frame))
@@ -79,7 +65,6 @@ public:
     }
 
 private:
-    static constexpr uint32_t kInternal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     bool Open(int width,int height,uint32_t format,int quality) {
         jpeg_enc_config_t cfg=DEFAULT_JPEG_ENC_CONFIG();
         cfg.width=width; cfg.height=height;
@@ -93,17 +78,10 @@ private:
         if(jpeg_enc_open(&cfg,&opened)!=JPEG_ERR_OK || !opened) return false;
         encoder_=opened;
         width_=width; height_=height; format_=format; quality_=quality;
-        ESP_LOGI("PerceptionStream","[TRACK_JPEG_MODE] mode=0 width=%d height=%d internal=%u largest=%u",
-            width,height,static_cast<unsigned>(heap_caps_get_free_size(kInternal)),
-            static_cast<unsigned>(heap_caps_get_largest_free_block(kInternal)));
         return true;
     }
-    static unsigned long Elapsed(int64_t start) {
-        return static_cast<unsigned long>(esp_timer_get_time()-start);
-    }
-    static bool EnsureBuffer(JpegBuffer& buffer,size_t& current,size_t required,bool& reused) {
-        reused=buffer && current==required;
-        if(reused) return true;
+    static bool EnsureBuffer(JpegBuffer& buffer,size_t& current,size_t required) {
+        if(buffer && current==required) return true;
         buffer.reset(); current=0;
         constexpr uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
         buffer.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(16,required,caps)));

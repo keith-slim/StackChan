@@ -44,9 +44,6 @@ void PerceptionStream::Close()
     }
     prefetch_.Close();
     prefetch_policy_={};
-    ReportPace(true);
-    ReportFlow(true);
-    stats_.Report(true);
     pacer_.Reset();
     ClearPrepared();
     mjpeg_encoder_.Reset();
@@ -112,44 +109,12 @@ bool PerceptionStream::Connect(const std::string& endpoint)
     return true;
 }
 
-void PerceptionStream::ReportPace(bool final)
-{
-    if(!pace_.frames) return;
-    const auto now=esp_timer_get_time();
-    if(!final && now-pace_.started_us<5000000) return;
-    // Event log redacts everything after " session=" and stores 192 bytes.
-    // Keep this fixed-format diagnostic compact and omit the session field.
-    ESP_LOGI(kTag,"[TRACK_PACE] span_ms=%lu frames=%u sent=%u pressure=%u gaps=%u skip=%u timeout=%u pace_us=%u retry_us=%u min_us=%d max_us=%d next_us=%d final=%d credit_us=%u",
-        static_cast<unsigned long>((now-pace_.started_us)/1000),
-        static_cast<unsigned>(pace_.frames),static_cast<unsigned>(pace_.sent),
-        static_cast<unsigned>(pace_.pressure),static_cast<unsigned>(pace_.waits),
-        static_cast<unsigned>(pace_.skipped),static_cast<unsigned>(pace_.timeouts),
-        static_cast<unsigned>(pace_.wait_us),static_cast<unsigned>(pace_.retry_us),
-        static_cast<int>(pace_.min_gap_us),static_cast<int>(pace_.max_gap_us),
-        static_cast<int>(pacer_.GapUs()),final?1:0,
-        static_cast<unsigned>(pace_.credit_us));
-    pace_={};
-}
-
-void PerceptionStream::ReportFlow(bool final) {
-    if (flow_.started_us<0) return;
-    const auto now=esp_timer_get_time();
-    if (!final && now-flow_.started_us<5000000) return;
-    ESP_LOGI(kTag,"[TRACK_FLOW] sid=%lu span=%lu tx=%lu-%lu ok=%u drop=%u stall=%u rx=%lu-%lu n=%u match=%u miss=%u skip=%u bad=%u final=%d",
-        static_cast<unsigned long>(session_),static_cast<unsigned long>((now-flow_.started_us)/1000),
-        flow_.tx_first,flow_.tx_last,flow_.sent,flow_.dropped,flow_.stalled,
-        flow_.rx_first,flow_.rx_last,flow_.replies,flow_.matched,flow_.unmatched,flow_.superseded,flow_.invalid,int(final));
-    flow_={};
-}
-void PerceptionStream::RecordSend(const Context& context, SendResult result, const stackchan::perception_diag::SendTiming& diag) {
-    const bool policy = std::strcmp(diag.stop,"policy_change")==0 ||
+void PerceptionStream::RecordSend(const Context& context, SendResult result, const char* stop) {
+    const bool policy = std::strcmp(stop,"policy_change")==0 ||
         (result==SendResult::CaptureFailed &&
          (std::strcmp(context.camera.result,"stale_prepared")==0 ||
           std::strcmp(context.camera.result,"stale_capture")==0 ||
           std::strcmp(context.camera.result,"stale_jpeg")==0));
-    stats_.Send(result==SendResult::Sent,policy,context.camera.capture_ms,
-                context.send_ms,context.camera.copy_ms,context.camera.discarded_frames,
-                context.camera.wait_us,context.camera.buffer_us,context.camera.prefetched,context.camera.zero_copy);
     if(!policy && result==SendResult::CaptureFailed)
         ESP_LOGW(kTag,"[TRACK_SEND] n=%lu result=%s cap=%lu",context.frame,context.camera.result,context.camera.capture_ms);
 }
@@ -197,7 +162,7 @@ void PerceptionStream::WaitForWork()
     if (esp_timer_get_time()-now >= 1000) immediate_turns_=0;
 }
 
-PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested)
+PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, Context& context, const char* monitor, const char*& stop, const std::atomic<bool>& stop_requested)
 {
     using Stage = transport::Stage;
     using Action = transport::Action;
@@ -230,28 +195,22 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         const auto action = transport::Next(stage_,compatible,age_ok,waiting);
         if (action == Action::Discard) {
             ClearPrepared();
-            context.camera.result = diag.stop = compatible ? "stale_prepared" : "policy_change";
+            context.camera.result = stop = compatible ? "stale_prepared" : "policy_change";
             return SendResult::CaptureFailed;
         }
         if (action == Action::Wait) return SendResult::Waiting;
         if (action == Action::Encode) {
-            stackchan::perception::MjpegEncoder::Timing jpeg_timing;
-            const auto encode_start = esp_timer_get_time();
             const auto* failure = mjpeg_encoder_.Encode(raw.Pixels(),raw.size,raw.width,raw.height,
-                raw.format,context.quality,compressed,jpeg_timing);
-            const auto encode_ms = static_cast<unsigned long>((esp_timer_get_time()-encode_start)/1000);
-            stats_.Jpeg(context.quality,compressed.size,encode_ms,jpeg_timing.process_us,
-                        jpeg_timing.copy_us,jpeg_timing.reuse,!failure);
-            if(failure) ESP_LOGW(kTag,"[TRACK_JPEG] n=%lu q=%d enc=%lu result=%s",
-                context.frame,context.quality,encode_ms,failure);
+                raw.format,context.quality,compressed);
+            if(failure) ESP_LOGW(kTag,"[TRACK_JPEG] n=%lu q=%d result=%s",
+                context.frame,context.quality,failure);
             const bool returned = ReleaseLoan();
             if (failure || !returned || !eligible(context) || !fresh(context)) {
                 ClearPrepared();
-                context.camera.result = diag.stop = failure ? failure :
+                context.camera.result = stop = failure ? failure :
                     (!returned ? "camera_qbuf" : (!eligible(context) ? "policy_change" : "stale_jpeg"));
                 return SendResult::CaptureFailed;
             }
-            context.bytes = compressed.size+128;
             context.format = stackchan::rtp_jpeg::kFourcc;
             prepared_ = context;
             prepared_jpeg_ = compressed;
@@ -283,7 +242,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 context.started_us=last_capture_us_=started;
                 if(!captured && std::strcmp(context.camera.result,"prefetch_busy")!=0) {
                     previous_capture_={};
-                    diag.stop=context.camera.result;
+                    stop=context.camera.result;
                     return SendResult::CaptureFailed;
                 }
                 context.camera.prefetched=captured;
@@ -313,7 +272,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                         ESP_LOGW(kTag,"[TRACK_DVP_LOAN] fallback=copy result=%s retry_ms=%lu",
                             context.camera.result,static_cast<unsigned long>(retry/1000));
                 }
-                diag.stop = context.camera.result; return SendResult::CaptureFailed;
+                stop = context.camera.result; return SendResult::CaptureFailed;
             }
             // The driver may decline a loan (e.g. changed format or recovery
             // guard). Keep copy fallback and back off without restarting it
@@ -323,20 +282,20 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         if (context.camera.image_started_us >= 0 &&
             context.camera.image_started_us < context.started_us)
             context.started_us = context.camera.image_started_us;
-        context.bytes=raw.size; context.width=raw.width; context.height=raw.height; context.format=raw.format;
+        context.width=raw.width; context.height=raw.height; context.format=raw.format;
         const auto queued = context.camera.queued_us >= 0 ? context.camera.queued_us :
             (same_policy && context.camera.discarded_frames == 0 ? previous.camera.requeued_us : -1);
         context.pose_us = stackchan::perception_capture::PoseTime(queued,context.camera.dequeued_us);
         previous_capture_ = context;
         if (!Connected()) return SendResult::Disconnected;
         if (!fresh(context)) {
-            context.camera.result=diag.stop="stale_capture"; return SendResult::CaptureFailed;
+            context.camera.result=stop="stale_capture"; return SendResult::CaptureFailed;
         }
         if (!stackchan::rtp::Supported(raw.width,raw.height,raw.format,raw.size)) {
             context.camera.result="unsupported_rtp_format"; return SendResult::CaptureFailed;
         }
         if (!eligible(context)) {
-            context.camera.result=diag.stop="policy_change"; return SendResult::CaptureFailed;
+            context.camera.result=stop="policy_change"; return SendResult::CaptureFailed;
         }
         // With a loan the second DVP buffer captures concurrently in hardware.
         // Only the copied fallback needs the existing software producer.
@@ -377,91 +336,59 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
     transport::LocalBackoff backoff;
     pacer_.BeginFrame();
     retry_wait_.BeginFrame();
-    if(pace_.started_us<0) pace_.started_us=started;
     const auto send_packet=[&](const uint8_t* packet,size_t size) {
             // Pace only between bursts, never after the final datagram.
-            const auto gap=pacer_.BeforePacket(&pace_.credit_us);
-            const auto pace_started=esp_timer_get_time();
-            if(gap>0 && pace_started<retry_deadline_us) {
-                using WaitResult = stackchan::perception::RetryWait::Result;
-                const auto result=retry_wait_.PaceUntil(retry_deadline_us,gap);
-                if(result==WaitResult::Skipped) {
-                    ++pace_.skipped;
-                } else {
-                    const auto elapsed=esp_timer_get_time()-pace_started;
-                    ++pace_.waits;
-                    if(result==WaitResult::Timeout) ++pace_.timeouts;
-                    pace_.wait_us+=static_cast<uint32_t>(elapsed);
-                    if(!pace_.min_gap_us || gap<pace_.min_gap_us) pace_.min_gap_us=gap;
-                    pace_.max_gap_us=std::max(pace_.max_gap_us,gap);
-                }
-            }
+            const auto gap=pacer_.BeforePacket();
+            if(gap>0 && esp_timer_get_time()<retry_deadline_us)
+                retry_wait_.PaceUntil(retry_deadline_us,gap);
             // Only retry a local enqueue failure: a successfully enqueued
             // datagram is never retransmitted. Abandon this frame on overload.
             while(true) {
                 const auto before=esp_timer_get_time();
-                if(before-started>=send_budget_us) { diag.stop="send_budget"; break; }
-                if(!large && backoff.Stalled(before)) { diag.stop="tx_stall"; break; }
-                if(large && before>=retry_deadline_us) { diag.stop="reply_reserve"; break; }
+                if(before-started>=send_budget_us) { stop="send_budget"; break; }
+                if(!large && backoff.Stalled(before)) { stop="tx_stall"; break; }
+                if(large && before>=retry_deadline_us) { stop="reply_reserve"; break; }
                 if(stop_requested.load(std::memory_order_acquire) ||
                     (packets%4==0 && context.generation!=stackchan::stage1::PerceptionGeneration())) {
-                    diag.stop="policy_change"; error=ECANCELED; break;
+                    stop="policy_change"; error=ECANCELED; break;
                 }
                 if(!stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(before/1000),
                                                        static_cast<uint32_t>(context.started_us/1000), max_age_ms)) {
-                    diag.stop="image_age"; break;
+                    stop="image_age"; break;
                 }
                 const auto n=send(fd_,packet,size,MSG_DONTWAIT);
                 const int send_error=n<0?errno:EIO;
                 const auto finished=esp_timer_get_time();
                 const auto api_us=static_cast<uint32_t>(finished-before);
-                diag.Api(api_us);
                 pacer_.AccountApi(api_us);
                 const bool enqueued=n==static_cast<ssize_t>(size);
                 if(enqueued) { ++packets; pacer_.OnSent(); backoff.Sent(); return true; }
                 error=send_error;
-                if(!LocalPressure(error)) { diag.stop="send_error"; return false; }
+                if(!LocalPressure(error)) { stop="send_error"; return false; }
                 // EINTR alone is not evidence of congestion.
                 if(error!=EINTR) { pacer_.OnPressure(); backoff.Pressure(finished); }
                 ++pressure;
-                ++diag.pressure;
                 const auto wait_started=esp_timer_get_time();
                 retry_wait_.WaitUntil(large ? retry_deadline_us : backoff.Deadline(retry_deadline_us),
                                       large ? 1000 : backoff.DelayUs());
                 const auto wait_finished=esp_timer_get_time();
                 const auto waited_us=static_cast<uint32_t>(wait_finished-wait_started);
-                diag.wait_us+=waited_us;
                 pacer_.AccountWait(waited_us);
             }
             if(!error) error=ETIMEDOUT;
             return false;
         };
     const bool sent=stackchan::rtp_jpeg::Packetize(compressed,metadata,session_,stamp,sequence_,send_packet);
-    context.send_ms=static_cast<unsigned long>((esp_timer_get_time()-started)/1000);
-    if(flow_.started_us<0) flow_.started_us=started;
-    if(!flow_.tx_first) flow_.tx_first=context.frame;
-    flow_.tx_last=context.frame;
-    if(sent) ++flow_.sent;
-    else if(std::strcmp(diag.stop,"policy_change")!=0) {
-        ++flow_.dropped;
-        if(std::strcmp(diag.stop,"tx_stall")==0) {
-            ++flow_.stalled;
-            tx_resume_us_=esp_timer_get_time()+transport::LocalBackoff::kCooldownUs;
-        }
-    }
-    ++pace_.frames;
-    pace_.sent+=sent?1:0;
-    pace_.pressure+=pressure;
-    pace_.retry_us+=diag.wait_us;
-    ReportPace(false);
+    if(!sent && std::strcmp(stop,"tx_stall")==0)
+        tx_resume_us_=esp_timer_get_time()+transport::LocalBackoff::kCooldownUs;
     if(!sent) {
         if (large) large_gate_.Dropped(context.generation, esp_timer_get_time() +
             stackchan::perception_rate::IntervalUs(stackchan::stage1::SettingsManager::PerceptionFps()));
-        if(std::strcmp(diag.stop,"policy_change")!=0) {
+        if(std::strcmp(stop,"policy_change")!=0) {
             constexpr uint32_t internal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
             constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
             ESP_LOGW(kTag,"[TRACK_RTP] drop frame=%lu packets=%u pressure=%u errno=%d send_ms=%lu stop=%s internal=%u largest=%u dma=%u dma_largest=%u",
-                     context.frame,packets,pressure,error,context.send_ms,diag.stop,
+                     context.frame,packets,pressure,error,static_cast<unsigned long>((esp_timer_get_time()-started)/1000),stop,
                      static_cast<unsigned>(heap_caps_get_free_size(internal)),
                      static_cast<unsigned>(heap_caps_get_largest_free_block(internal)),
                      static_cast<unsigned>(heap_caps_get_free_size(dma)),
@@ -471,7 +398,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         if(error==EBADF || error==ENOTSOCK) { Fail(); return SendResult::Disconnected; }
         return SendResult::Dropped;
     }
-    diag.stop="ok";
+    stop="ok";
     contexts_[context.frame%contexts_.size()]=context;
     // Poll replies in the existing worker before taking another large image.
     // A missing reply cannot block past the original freshness deadline.
@@ -488,10 +415,7 @@ bool PerceptionStream::Take(Result& result)
     for(int i=0;i<8;++i) {
         const auto size=recv(fd_,buffer,sizeof(buffer),MSG_DONTWAIT);
         if(size<=0) break;
-        if(flow_.started_us<0) flow_.started_us=esp_timer_get_time();
-        ++flow_.replies;
-        if(static_cast<size_t>(size)>kResponseLimit) { ++flow_.invalid; continue; }
-        const auto parse_started=esp_timer_get_time();
+        if(static_cast<size_t>(size)>kResponseLimit) continue;
         cJSON* root=cJSON_ParseWithLength(buffer,static_cast<size_t>(size));
         const cJSON* frame=root?cJSON_GetObjectItemCaseSensitive(root,"frame"):nullptr;
         const cJSON* session=root?cJSON_GetObjectItemCaseSensitive(root,"session"):nullptr;
@@ -501,13 +425,9 @@ bool PerceptionStream::Take(Result& result)
         const bool valid=range && number==static_cast<double>(id) && cJSON_IsNumber(session) &&
                          session->valuedouble==static_cast<double>(session_);
         if(valid) {
-            if(!flow_.rx_first) flow_.rx_first=id;
-            flow_.rx_last=id;
             const auto& context=contexts_[id%contexts_.size()];
             if(context.frame==id) {
-                ++flow_.matched;
                 if(id>newest) {
-                    if(newest) ++flow_.superseded;
                     result.context=context;
                     if (context.test.revision) {
                         const auto* revision=cJSON_GetObjectItemCaseSensitive(root,"test_revision");
@@ -517,11 +437,10 @@ bool PerceptionStream::Take(Result& result)
                         else result.vision={}; // Old/incompatible server must never drive the test servos.
                     } else result.vision=stackchan::perception::ReadVision(root,context.request_gaze);
                     newest=id;
-                } else ++flow_.superseded;
-            } else ++flow_.unmatched;
-        } else ++flow_.invalid;
+                }
+            }
+        }
         cJSON_Delete(root);
-        stats_.Receive(static_cast<unsigned>(esp_timer_get_time()-parse_started));
     }
     if(!newest) return false;
     large_gate_.Received(newest);

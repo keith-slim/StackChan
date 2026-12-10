@@ -1,6 +1,5 @@
 #pragma once
 #include "stackchan_camera.h"
-#include "perception_diagnostics.h"
 #include "perception_capture_prefetch.h"
 #include "perception_capture_policy.h"
 #include "perception_mjpeg_encoder.h"
@@ -36,8 +35,6 @@ public:
                 request_gaze == other.request_gaze && quality == other.quality && test.revision == other.test.revision;
         }
         StackChanCamera::CaptureTiming camera;
-        unsigned long send_ms = 0;
-        size_t bytes = 0;
         int width = 0, height = 0;
         uint32_t format = 0;
     };
@@ -52,16 +49,12 @@ public:
     void WaitForWork();
     bool Pending() const { return stage_ != stackchan::perception_transport::Stage::Empty; }
     // MJPEG stages return to the existing worker between capture/encode/send.
-    SendResult Advance(StackChanCamera& camera, Context& context, const char* monitor, stackchan::perception_diag::SendTiming& diag, const std::atomic<bool>& stop_requested);
+    SendResult Advance(StackChanCamera& camera, Context& context, const char* monitor, const char*& stop, const std::atomic<bool>& stop_requested);
     bool Take(Result& result);
     bool ReportDecision(const char* monitor);
-    void RecordSend(const Context& context, SendResult result, const stackchan::perception_diag::SendTiming& diag);
-    void RecordResult(bool usable,bool face,bool body,unsigned age) { stats_.Result(usable,face,body,age); }
-    void ReportStats() { stats_.Report(false); ReportFlow(false); }
+    void RecordSend(const Context& context, SendResult result, const char* stop);
 private:
     void Fail();
-    void ReportPace(bool final);
-    void ReportFlow(bool final);
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
     std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
     unsigned immediate_turns_ = 0;
@@ -86,19 +79,7 @@ private:
     stackchan::perception::RetryWait retry_wait_;
     stackchan::perception::RtpPacer pacer_;
     stackchan::perception::MjpegEncoder mjpeg_encoder_;
-    stackchan::perception_diag::FrameStats stats_;
     // Either a scoped DVP loan or aligned copied PSRAM input. The loan
     // lasts only through JPEG; no camera/SD lock spans the encode.
     StackChanCamera::RawFrame mjpeg_raw_;
-    struct PaceWindow {
-        int64_t started_us = -1;
-        uint32_t frames = 0, sent = 0, pressure = 0, waits = 0;
-        uint32_t wait_us = 0, retry_us = 0, skipped = 0, timeouts = 0, credit_us = 0;
-        int64_t min_gap_us = 0, max_gap_us = 0;
-    } pace_;
-    struct FlowWindow {
-        int64_t started_us=-1;
-        unsigned long tx_first=0, tx_last=0, rx_first=0, rx_last=0;
-        unsigned sent=0, dropped=0, stalled=0, replies=0, matched=0, unmatched=0, superseded=0, invalid=0;
-    } flow_;
 };

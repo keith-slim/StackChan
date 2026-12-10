@@ -463,7 +463,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
                 ESP_LOGW(kTag,"[TRACK_WAIT] reason=result_timeout");
             }
         }
-        stream.ReportStats();
         if (*wait_reason) log_wait("resumed", loop_state);
         wait_reason = "";
         // Start the one-shot DOA request before the first vision request.
@@ -521,8 +520,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
                 std::snprintf(monitor_header, sizeof(monitor_header), "%s,%lu,%lu,%lu,%s,%.4f,%d,%d",
                               monitor_device.c_str(), monitor_session, context.frame, monitor_frame,
                               monitor_phase, monitor_band, monitor_yaw, monitor_pitch);
-                stackchan::perception_diag::SendTiming send_diag;
-                const auto sent = stream.Advance(*camera_, context, monitor_header, send_diag, stop_requested_);
+                const char* send_stop="none";
+                const auto sent = stream.Advance(*camera_, context, monitor_header, send_stop, stop_requested_);
                 // Drain received results between stages before starting more
                 // expensive work. A pending image never grows into a queue.
                 if (sent == PerceptionStream::SendResult::Prepared) continue;
@@ -530,7 +529,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
                     stream.WaitForWork();
                     continue;
                 }
-                stream.RecordSend(context,sent,send_diag);
+                stream.RecordSend(context,sent,send_stop);
                 if (sent == PerceptionStream::SendResult::CaptureFailed || sent == PerceptionStream::SendResult::Disconnected) {
                     person_missing.Reset();
                     face_missing.Reset();
@@ -567,10 +566,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         }
         const auto state_after = app.GetDeviceState();
         const auto log_frame = [&](const char* decision) {
-            const bool usable = std::strcmp(decision,"usable")==0;
-            stream.RecordResult(usable,face_detected && score>=minimum_face,
-                                body_score>=minimum_body,
-                                static_cast<unsigned>((esp_timer_get_time()-frame_started_us)/1000));
             if(!valid_frame) ESP_LOGW(kTag,"[TRACK_FRAME] n=%lu result=%s io=invalid_json",context.frame,decision);
         };
         if (stop_requested_.load(std::memory_order_acquire)) {
@@ -622,7 +617,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
             result_hold_requested=false;
             ESP_LOGI(kTag,"[TRACK_WAIT] reason=result_resumed");
         }
-        log_frame("usable");
         monitor_frame = context.frame;
         monitor_phase = "search";
         monitor_band = 0.0f;
