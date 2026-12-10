@@ -32,7 +32,8 @@ Snapshot sample;
 std::atomic<bool> running{false};
 std::atomic<int64_t> next_ms{0};
 int64_t last_log_ms = 0;
-std::atomic<int> handled_revision{0};
+// Apply persisted controls once at boot even with monitoring disabled.
+std::atomic<int> handled_revision{-1};
 std::unique_ptr<LTR5XX> ltr;
 int applied_ltr_gain = 0, applied_ltr_ms = 0;
 bool ltr_active = false;
@@ -163,7 +164,7 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle, ColorSample* colo
     const int target_width = s.resolution ? s.resolution : out.resolution_default;
     const bool check_resolution = out.revision != handled_revision.load() ||
         (target_width && target_width != out.resolution_width);
-    if (!s.camera_monitor && !custom && !need_apply && !check_resolution) {
+    if (!s.camera_monitor && !need_apply && !check_resolution) {
         out.camera_rc = -ENODATA; out.apply_rc = 0; return;
     }
     auto* camera = hal_bridge::board_get_camera();
@@ -211,6 +212,8 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle, ColorSample* colo
             if (f.width==640 && f.height==480) out.vga_supported=1;
             if (f.width==320 && f.height==240) out.qvga_supported=1;
         }
+        // A configuration-only pass must not sample live camera registers.
+        if (!s.camera_monitor && !need_apply) return 0;
         GC0308_Control::Settings current{};
         if ((rc=control.ReadSettings(current))) return rc;
         if (!baseline_valid) { baseline=current; baseline_valid=true; }
@@ -226,8 +229,9 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle, ColorSample* colo
             camera_modified=true; camera_applied=false;
             out.apply_rc=control.RestoreSettings(desired);
             if (!out.apply_rc) { camera_modified=custom; camera_applied=custom; last_camera_config=s; }
-            if ((rc=control.ReadSettings(current))) return rc;
+            if (s.camera_monitor && (rc=control.ReadSettings(current))) return rc;
         }
+        if (!s.camera_monitor) return 0;
         out.target=current.target_y; out.aec=current.auto_exposure;
         out.exposure=current.exposure_lines; out.gain=current.global_gain;
         out.pre_limit=current.pre_gain_limit; out.post_limit=current.post_gain_limit;
@@ -249,6 +253,7 @@ void SampleCamera(const Settings& s, Snapshot& out, bool idle, ColorSample* colo
         out.resolution_rc=failed_resolution_revision.load()==out.revision ? failed_resolution_rc : out.camera_rc;
         if (out.camera_rc==-ENODEV) out.resolution_width=0;
     }
+    if (!s.camera_monitor && out.camera_rc==0) out.camera_rc=-ENODATA;
 }
 void Worker(void*) {
     Settings s; Snapshot out; int revision;
@@ -258,17 +263,18 @@ void Worker(void*) {
         out.boot_rc=sample.boot_rc; out.boot_resolution=sample.boot_resolution;
         out.resolution_width=sample.resolution_width; out.resolution_default=sample.resolution_default;
         out.resolution_rc=sample.resolution_rc;
+        out.vga_supported=sample.vga_supported; out.qvga_supported=sample.qvga_supported;
     }
     out.revision=revision; out.sampled_ms=Now();
     const bool idle=hal_bridge::is_xiaozhi_idle();
-    const bool log_due=s.log_enabled && (last_log_ms==0 ||
+    const bool log_due=s.log_enabled && (s.ltr_enabled || s.camera_monitor) && (last_log_ms==0 ||
         out.sampled_ms-last_log_ms>=int64_t(s.log_seconds)*1000);
     ColorSample color;
     if (!stackchan::low_battery::Active()) {
         SampleLtr(s,out);
         auto* camera=hal_bridge::board_get_camera();
         const int recovery_rc=idle && camera && camera->RecoveryPending() ? camera->RecoverIfIdle() : 0;
-        SampleCamera(s,out,idle,log_due ? &color : nullptr);
+        SampleCamera(s,out,idle,log_due && s.camera_monitor ? &color : nullptr);
         if (recovery_rc==-ENOTRECOVERABLE || recovery_rc==-ENODEV) {
             out.camera_rc=recovery_rc;
             out.resolution_width=0;
@@ -353,6 +359,7 @@ bool Save(const Settings& s) {
         sample.boot_resolution=previous.boot_resolution;
         sample.resolution_width=previous.resolution_width;
         sample.resolution_default=previous.resolution_default;
+        sample.vga_supported=previous.vga_supported; sample.qvga_supported=previous.qvga_supported;
         const int requested_width=s.resolution ? s.resolution : previous.resolution_default;
         sample.resolution_rc=requested_width && requested_width!=previous.resolution_width ? -EAGAIN : 0;
     }
@@ -386,8 +393,8 @@ void Poll() {
     const bool recover=hal_bridge::is_xiaozhi_idle() && camera && camera->RecoveryPending();
     {
         std::lock_guard<std::mutex> lock(state_mutex);
-        if (!recover && !config.ltr_enabled && !config.camera_monitor && !config.camera_override &&
-            config.auto_exposure && !config.log_enabled && sample.revision==handled_revision.load() &&
+        if (!recover && !config.ltr_enabled && !config.camera_monitor &&
+            sample.revision==handled_revision.load() &&
             (!sample.resolution_rc || sample.revision==failed_resolution_revision.load())) return;
     }
     const auto now=Now();
@@ -407,7 +414,7 @@ void Poll() {
 }
 void NoteVision(uint32_t frame, int64_t capture_ms, bool valid, bool face, bool body) {
     std::unique_lock<std::mutex> lock(state_mutex,std::try_to_lock);
-    if (!lock.owns_lock() || (!config.log_enabled && !config.camera_monitor && !config.ltr_enabled)) return;
+    if (!lock.owns_lock() || (!config.camera_monitor && !config.ltr_enabled)) return;
     sample.frame=frame; sample.vision_capture_ms=capture_ms; sample.vision_ms=Now();
     sample.vision_valid=valid; sample.face=face; sample.body=body;
 }
