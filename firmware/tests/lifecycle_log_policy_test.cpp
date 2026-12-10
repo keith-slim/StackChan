@@ -1,5 +1,6 @@
 #include "stackchan/port_stage1/lifecycle_log_policy.h"
 #include <cassert>
+#include <initializer_list>
 using namespace stackchan::stage1::event_log;
 using namespace stackchan::events;
 int main() {
