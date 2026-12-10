@@ -78,7 +78,6 @@ PresentationLease display_face{events::ServiceOwner::ExpressionPresentation, Sce
 auto& manual_sleep = event_runtime.manual_sleep;
 auto& automatic_events = event_runtime.automatic_events;
 TrackingController tracking_controller(speech_motion_epoch);
-GazeController gaze_controller;
 // LVGL is owned by Update(). Head pad/voice tasks only set these flags.
 std::atomic<uint8_t> wake_intents{0}; // touch=1, wake word=2
 std::atomic<bool> sleep_wake_eligible{false};
@@ -332,8 +331,6 @@ struct Runtime {
                p == Phase::NightWake || p == Phase::MorningWake;
     }
     void EndConversation(StackChan& sc) {
-        if (Application::GetInstance().GetDeviceState() != kDeviceStateListening)
-            gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
         conversation.End(sc);
     }
     void FinishInterruptedCue(uint32_t now) {
@@ -1167,9 +1164,6 @@ void Start() {
     voice::Reset();
     CancelDreamRemark();
     r = Runtime{};
-    // 会話中の首そらしは起動時の有効化を0%にする。
-    gaze_controller.SetEnabled(false);
-    ESP_LOGI(LOG_TAG, "[GAZE] boot neck glance=%s", gaze_controller.Enabled() ? "enabled" : "disabled");
     speech_effects = SpeechEffectsRuntime{};
     tracking_controller.Reset();
     const Config config = SettingsManager::Load();
@@ -1235,7 +1229,6 @@ void Stop() {
     ReleaseDisplayFace();
     ReleaseConversationLighting();
     r.ClearVisuals();
-    gaze_controller.StopListeningGlance(GetStackChan().motion().yawServo(), tracking_controller);
     event_runtime.Reset(GetHAL().millis());
     r = Runtime{};
     speech_effects = SpeechEffectsRuntime{};
@@ -1262,9 +1255,6 @@ void OnStandby(bool ready) {
         if (owns_auto.load()) ESP_LOGW(LOG_TAG, "[SLEEP_DIAG] interrupt source=standby_off");
         interrupted.store(true);
     }
-}
-void NoteEyeContact(bool contact, uint32_t captured) {
-    tracking_controller.NoteEyeContact(contact, captured);
 }
 void NotifyExternalSpeech() {
     // Xiaozhi owns the speech bubble once any ASR/system/TTS text arrives.
@@ -1363,13 +1353,9 @@ void PrepareSpeechExpression(StackChan& sc, const char* source) {
     CancelForExternalChange(sc, source);
 }
 void BeginSpeechTurn(StackChan& sc) {
-    // 表情の切り替えとは別に、聞き取り開始ごとに首そらしを1回許可する。
-    gaze_controller.BeginListening();
     speech_effects.Arm(sc);
 }
 void StartSpeechEffects(StackChan& sc, avatar::Emotion emotion) {
-    gaze_controller.EndListening();
-    gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
     if (speech_effects.active) return;
     auto& app = Application::GetInstance();
     if (!ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive()))
@@ -1390,8 +1376,6 @@ void SetConversationPose(StackChan& sc, ConversationPose pose) {
 }
 void BeginListeningComplete(StackChan& sc) {
     if (!enabled.load() || !sc.hasAvatar()) return;
-    gaze_controller.EndListening();
-    gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
     if (r.conversation.Pose() != ConversationPose::Listening) return;
     r.BeginConversation(sc, ConversationPose::Thinking, GetHAL().millis());
     ESP_LOGI(LOG_TAG, "S3 face: listening nod -> thinking");
@@ -1465,7 +1449,7 @@ bool IsPersonSearchStopping() { return tracking_controller.Stopping(); }
 
 
 uint32_t PerceptionGeneration() { return tracking_controller.Generation(); }
-void InvalidatePerception() { tracking_controller.Invalidate(); tracking_controller.NoteEyeContact(false, 0); }
+void InvalidatePerception() { tracking_controller.Invalidate(); }
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking) {
     const auto generation = PerceptionGeneration();
     return RequestPerceptionLook(yaw_delta, pitch_delta, face_tracking, GetHAL().millis(), generation);
@@ -1529,8 +1513,6 @@ bool PowerController::Tick(StackChan& sc, uint32_t now) {
         r.scene_motion.SetRestore(false);
         speech_effects.owns_neck = false;
         speech_effects.End(sc);
-        gaze_controller.EndListening();
-        gaze_controller.StopListeningGlance(sc.motion().yawServo(), tracking_controller);
         CancelForExternalChange(sc, "low_battery");
         ReleaseDisplayFace();
         ReleaseConversationLighting();
@@ -1726,7 +1708,6 @@ bool StartDetectionTest(uint32_t client, const DetectionTestConfig& config) {
         wake_reply_prepare_allowed.store(false);
         wake_reply_play_allowed.store(false);
         tracking_controller.Invalidate();
-        tracking_controller.NoteEyeContact(false,0);
         detection_test_state.store(DetectionTestState::Running);
         if (!StackChanPerception::StartTest()) {
             app.EndPerceptionTest();
@@ -1747,7 +1728,6 @@ bool UpdateDetectionTest(uint32_t client, const DetectionTestConfig& config) {
     SetDetectionTestConfig(config);
     tracking_controller.Invalidate();
     detection_test_hold_pending=true;
-    tracking_controller.NoteEyeContact(false,0);
     return true;
 }
 bool StopDetectionTest(uint32_t client) {
@@ -1757,7 +1737,6 @@ bool StopDetectionTest(uint32_t client) {
     if (!DetectionTestActive()) return false;
     detection_test_state.store(DetectionTestState::Stopping);
     tracking_controller.Invalidate();
-    tracking_controller.NoteEyeContact(false,0);
     StackChanPerception::StopTest();
     detection_test_hold_pending=true;
     return true;
@@ -1797,7 +1776,7 @@ static bool TickDetectionTest(StackChan& sc, uint32_t now) {
              event_runtime.manager.Status(events::Id(events::EventType::FaceTracking))==events::State::Idle))
             FinishDetectionTest();
     } else if (DetectionTestActive() && !low_battery::Active()) {
-        tracking_controller.Tick(sc,now,false,false,gaze_controller);
+        tracking_controller.Tick(sc,now,false);
         event_runtime.manager.ServiceCleanup(now);
     }
     if (!enabled.load() || !sc.hasAvatar()) return DetectionTestBusy();
@@ -1885,9 +1864,9 @@ void Update(StackChan& sc) {
             }
         } else ESP_LOGW(LOG_TAG, "cue skipped: autonomous scene is active");
     }
-    tracking_controller.Tick(sc, now, motion_interrupted,
+    tracking_controller.Tick(sc, now,
         r.cue_active || queued_cue.load() >= 0 || scene_lease.pending_active.load() || r.scene_motion.Owned() || IsWakeSequenceActive() || Runtime::Sleeping(r.phase) ||
-        Runtime::SleepPreparing(r.phase), gaze_controller);
+        Runtime::SleepPreparing(r.phase));
     if (speech_effects.active) {
         if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking)
             speech_effects.Tick(sc, now);

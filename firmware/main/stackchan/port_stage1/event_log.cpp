@@ -430,7 +430,7 @@ void RecordEventLifecycle(const events::LifecycleRecord& record) {
     const auto acquired = static_cast<unsigned>(record.acquired);
     const auto held = static_cast<unsigned>(record.held);
     if (type == EventType::IdleMotion || type == EventType::PersonSearch ||
-        type == EventType::FaceTracking || type == EventType::GazeAversion || type == EventType::Gesture)
+        type == EventType::FaceTracking || type == EventType::Gesture)
         ESP_LOGI("EVENTS", "[SERVO_EVENT] phase=%s event_id=%u parent_id=%u type=%u result=%s elapsed_ms=%u acquired=0x%03x held=0x%03x",
                  phase, id, parent, kind, result, elapsed, acquired, held);
     else

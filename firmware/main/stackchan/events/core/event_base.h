@@ -10,7 +10,8 @@ enum class EventType : Type {
     SleepTalk, Snore, DreamRemark, DrowsyReply, VoiceTest,
     Conversation, WakeReply, Notification, WakeReplyPreparation,
     Nap, NightSleep, WakeUp, Theatre, Gesture, PersonSearch, FaceTracking,
-    GazeAversion, IdleMotion, IdleExpression, TouchReaction, RgbTest, SetupQr, LowBattery
+    GazeAversion, // retired: preserve persisted event type numbers
+    IdleMotion, IdleExpression, TouchReaction, RgbTest, SetupQr, LowBattery
 };
 constexpr Type Id(EventType type) { return static_cast<Type>(type); }
 inline constexpr size_t kEventCapacity = 32;

@@ -81,11 +81,6 @@ class FaceTrackingEvent final : public events::ActionEvent {
 public:
     FaceTrackingEvent() : ActionEvent({events::Id(events::EventType::FaceTracking), 65, 0, 1, 0}) {}
 };
-class GazeAversionEvent final : public events::ActionEvent {
-public:
-    GazeAversionEvent() : ActionEvent({events::Id(events::EventType::GazeAversion), 75,
-        events::Mask(events::Resource::ServoYaw), 1, 0}) {}
-};
 // One event per existing Clock scene, not one per animation frame or phase.
 class SceneEvent : public events::ActionEvent {
 public:
@@ -116,7 +111,7 @@ public:
 class ControllerEvents {
 public:
     bool Initialize(ControllerEventManager& manager) {
-        if (!registered_) registered_ = manager.Register(setup_qr) && manager.Register(idle_expression) && manager.Register(idle_motion) && manager.Register(gesture) && manager.Register(touch_reaction) && manager.Register(rgb_test) && manager.Register(person_search) && manager.Register(face_tracking) && manager.Register(gaze_aversion) &&
+        if (!registered_) registered_ = manager.Register(setup_qr) && manager.Register(idle_expression) && manager.Register(idle_motion) && manager.Register(gesture) && manager.Register(touch_reaction) && manager.Register(rgb_test) && manager.Register(person_search) && manager.Register(face_tracking) &&
             manager.Register(nap) && manager.Register(night_sleep) && manager.Register(wake_up) && manager.Register(theatre) && manager.Register(low_battery);
         return registered_;
     }
@@ -128,7 +123,6 @@ public:
     RgbTestEvent rgb_test;
     PersonSearchEvent person_search;
     FaceTrackingEvent face_tracking;
-    GazeAversionEvent gaze_aversion;
     NapEvent nap;
     NightSleepEvent night_sleep;
     WakeUpEvent wake_up;

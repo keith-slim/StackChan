@@ -45,7 +45,6 @@ constexpr int kTrackingIntervalMs     = PerceptionStream::IdlePollIntervalMs;
 constexpr int kTrackingStartGraceMs   = 3000;
 constexpr float kMinimumDoaConfidence = 0.04f;
 using stackchan::perception::kMinimumFaceScore;
-using stackchan::perception::Gaze;
 constexpr float kMinimumBodyScore     = 0.50f;
 
 std::string Endpoint(const char* path)
@@ -390,7 +389,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
             stackchan::low_battery::Active(), stackchan::stage1::IsSpeechTrackingPaused());
     };
     const auto reset_tracking_filter = [&] {
-        stackchan::stage1::NoteEyeContact(false, 0);
         face_filter_initialized = false;
         face_center_locked = false;
         face_pitch.Reset();
@@ -463,7 +461,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
 
         if (!stream.Connected()) {
             if (!stream.Connect(Endpoint(""))) {
-                stackchan::stage1::NoteEyeContact(false, 0);
                 person_missing.Reset();
                 face_missing.Reset();
                 centered.Reset();
@@ -524,7 +521,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
                 }
                 stream.RecordSend(context,sent,send_diag);
                 if (sent == PerceptionStream::SendResult::CaptureFailed || sent == PerceptionStream::SendResult::Disconnected) {
-                    stackchan::stage1::NoteEyeContact(false, 0);
                     person_missing.Reset();
                     face_missing.Reset();
                     centered.Reset();
@@ -542,7 +538,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         frame_started_us = context.started_us;
         const auto mode_at_capture = context.observe_only ? ConversationPerceptionMode::ObserveOnly : ConversationPerceptionMode::Track;
         const bool was_searching = context.was_searching;
-        const bool request_gaze = context.request_gaze;
         const uint32_t generation = context.generation;
         const uint32_t captured = static_cast<uint32_t>(frame_started_us / 1000);
         const uint32_t max_age_ms = stackchan::perception_transport::AgeMs(context.width,context.height);
@@ -603,7 +598,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         const bool age_valid = stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured, max_age_ms);
         if (!generation_matches || !age_valid || !valid_frame) {
             log_frame(!valid_frame ? "invalid" : !generation_matches ? "generation" : "stale");
-            stackchan::stage1::NoteEyeContact(false, 0);
             person_missing.Reset();
             face_missing.Reset();
             centered.Reset();
@@ -638,7 +632,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         }
         if (searching) {
             set_log_phase("search");
-            stackchan::stage1::NoteEyeContact(false, 0);
             face_pitch.Reset();
             if (tracking_face || tracking_body) {
                 const bool found_face = tracking_face;
@@ -665,7 +658,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         }
         if (settling) {
             set_log_phase("search");
-            stackchan::stage1::NoteEyeContact(false, 0);
             face_pitch.Reset();
             stream.WaitForWork();
             continue;
@@ -702,14 +694,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
             }
         }
 
-        if (!tracking_face || !request_gaze || (!test && Application::GetInstance().GetDeviceState() != kDeviceStateListening)) {
-            stackchan::stage1::NoteEyeContact(false, 0);
-        } else if (gaze != Gaze::Unknown) {
-            // 一時的な判定困難は直近の一致を使い、Stage1の期限が切れたら解除する。
-            // 目線の保持時間は、鮮度を確認した判定の受信時刻から数える。
-            const auto received_at = static_cast<uint32_t>(esp_timer_get_time() / 1000);
-            stackchan::stage1::NoteEyeContact(gaze == Gaze::Contact, received_at);
-        }
         if (!tracking_face) {
             face_pitch.ResetMotion();
         }
@@ -829,7 +813,6 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         stream.WaitForWork();
     }
     stream.Close();
-    stackchan::stage1::NoteEyeContact(false, 0);
     if (!test) stackchan::stage1::StopPersonSearch();
     ESP_LOGI(kTag, "[TRACK_STOP] reason=%s frames=%lu", stop_reason, frame_number);
     set_log_phase("stopped");
