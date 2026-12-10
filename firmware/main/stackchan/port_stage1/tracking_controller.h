@@ -338,34 +338,36 @@ inline void TrackingController::Tick(StackChan& sc, uint32_t now, bool scene_blo
     }
     const int start = (search_blocked || search_cancel.load()) ? 0 : search_start.exchange(0);
     if (start != 0 && !EndPersonEvent(sc, true, now, events::Result::Canceled)) search_start.store(start);
-    else if (start != 0 && !BeginPersonEvent(sc, now)) search_start.store(start);
     else if (start != 0) {
         perception_yaw.Stop(search_yaw);
         perception_pitch.Stop(search_motion.pitchServo());
-        const auto request = DecodePersonSearch(start);
-        const bool resume = request.resume;
-        const int delta = request.delta;
-        perception_looks.Invalidate();
-        ps.running = true;
-        ps.direction = request.Direction(last_yaw_direction.load());
         int measured_origin = 0;
-        if (!search_yaw.tryGetCurrentAngle(measured_origin)) {
-            EndPersonEvent(sc, false, now, events::Result::Failed);
-            search_start.store(start);
+        if (!search_yaw.tryGetCurrentAngle(measured_origin) || !BeginPersonEvent(sc, now)) {
+            // No measured origin or no event lease: do not initialize a sweep.
+            int empty = 0;
+            if (!search_cancel.load() && search_start_epoch.load() == motion_epoch_.load() &&
+                search_start.compare_exchange_strong(empty, start)) search_active.store(true);
+        } else {
+            const auto request = DecodePersonSearch(start);
+            const bool resume = request.resume;
+            const int delta = request.delta;
+            perception_looks.Invalidate();
+            ps.running = true;
+            ps.direction = request.Direction(last_yaw_direction.load());
+            ps.origin = std::clamp(measured_origin + delta, search_limits.x, search_limits.y);
+            ps.target = ps.direction > 0 ? sweep_right : sweep_left;
+            // Already at or beyond the first boundary: start the opposite leg.
+            // Keep the original origin and first-direction semantics for the return.
+            if (ps.running && (ps.direction > 0 ? measured_origin >= sweep_right - kYawArrivalTolerance
+                                                : measured_origin <= sweep_left + kYawArrivalTolerance)) {
+                ps.phase = PersonSearch::Reverse;
+                ps.target = ps.direction > 0 ? sweep_left : sweep_right;
+            }
+            ps.epoch = search_start_epoch.load();
+            search_active.store(true);
+            if (ps.running) ESP_LOGI("STAGE1", "[PERSON_SEARCH] start direction=%d phase=%d target=%d return=%d limits=%d,%d resume=%d rate=%d side=%d",
+                     ps.phase == PersonSearch::Reverse ? -ps.direction : ps.direction, ps.phase, ps.target, ps.origin, search_limits.x, search_limits.y, resume, kPersonSearchRate, static_cast<int>(request.side));
         }
-        ps.origin = std::clamp(measured_origin + delta, search_limits.x, search_limits.y);
-        ps.target = ps.direction > 0 ? sweep_right : sweep_left;
-        // Already at or beyond the first boundary: start the opposite leg.
-        // Keep the original origin and first-direction semantics for the return.
-        if (ps.running && (ps.direction > 0 ? measured_origin >= sweep_right - kYawArrivalTolerance
-                                            : measured_origin <= sweep_left + kYawArrivalTolerance)) {
-            ps.phase = PersonSearch::Reverse;
-            ps.target = ps.direction > 0 ? sweep_left : sweep_right;
-        }
-        ps.epoch = search_start_epoch.load();
-        search_active.store(true);
-        if (ps.running) ESP_LOGI("STAGE1", "[PERSON_SEARCH] start direction=%d phase=%d target=%d return=%d limits=%d,%d resume=%d rate=%d side=%d",
-                 ps.phase == PersonSearch::Reverse ? -ps.direction : ps.direction, ps.phase, ps.target, ps.origin, search_limits.x, search_limits.y, resume, kPersonSearchRate, static_cast<int>(request.side));
     }
     if (ps.running && !search_cancel.load()) {
         if (ps.epoch != motion_epoch_.load()) {

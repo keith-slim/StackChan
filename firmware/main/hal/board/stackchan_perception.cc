@@ -365,8 +365,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
     stackchan::stage1::EvidenceWindow centered, face_missing, person_missing;
     bool person_acquired              = false;
     uint32_t last_test_revision = 0;
-    int64_t last_test_result_us = tracking_started_us;
-    bool test_hold_requested = false;
+    int64_t last_result_us = tracking_started_us;
+    bool result_hold_requested = false;
     using stackchan::stage1::SearchSide;
     SearchSide last_person_side = SearchSide::Unknown;
     bool face_sweep_attempted          = false;
@@ -437,6 +437,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         // A speech gesture reserves the neck, never the camera or monitor.
         const auto loop_mode = perception_mode(loop_state);
         if (loop_mode == ConversationPerceptionMode::Blocked) {
+            last_result_us=frame_started_us;
             stream.Close();
             log_wait(stackchan::low_battery::Active() ? "low_battery" :
                      app.IsStandaloneSpeechActive() ? "standalone" : "state", loop_state);
@@ -446,11 +447,21 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
             continue;
         }
 
-        if (test && !test_hold_requested && frame_started_us-last_test_result_us>=1000000) {
-            // No fresh result (including old server or lost UDP): hold only
-            // the test's owned corrections, never start a search.
-            test_hold_requested=stackchan::stage1::RequestPerceptionLook(0,0,false);
-            if (test_hold_requested) reset_tracking_filter();
+        if (loop_mode == ConversationPerceptionMode::Track && !result_hold_requested &&
+            frame_started_us-last_result_us>=1000000) {
+            // Stop only perception-owned motion, including an ongoing sweep.
+            if (test) {
+                result_hold_requested=stackchan::stage1::RequestPerceptionLook(0,0,false);
+            } else {
+                stackchan::stage1::StopPersonSearch();
+                result_hold_requested=true;
+            }
+            if (result_hold_requested) {
+                const auto saved_side=last_person_side;
+                reset_tracking_filter();
+                last_person_side=saved_side;
+                ESP_LOGW(kTag,"[TRACK_WAIT] reason=result_timeout");
+            }
         }
         stream.ReportStats();
         if (*wait_reason) log_wait("resumed", loop_state);
@@ -577,6 +588,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         // from a frame captured while a gesture owned the servos.
         if (mode_at_capture == ConversationPerceptionMode::ObserveOnly ||
             mode_after_capture == ConversationPerceptionMode::ObserveOnly) {
+            last_result_us=esp_timer_get_time();
             log_frame("neck_busy");
             set_log_phase("paused");
             reset_tracking_filter();
@@ -605,9 +617,10 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
             stream.WaitForWork();
             continue;
         }
-        if (test) {
-            last_test_result_us=esp_timer_get_time();
-            test_hold_requested=false;
+        last_result_us=esp_timer_get_time();
+        if (result_hold_requested) {
+            result_hold_requested=false;
+            ESP_LOGI(kTag,"[TRACK_WAIT] reason=result_resumed");
         }
         log_frame("usable");
         monitor_frame = context.frame;

@@ -603,13 +603,13 @@ async function dtPoll(){
  if(dtBusy){dtWakePoll();return;}
  const pending=dtPending;
  if(pending&&dtKnown){
-  if(pending.action==='start'&&dtOwned&&dtState!==3){
+  if(pending.action==='start'&&dtOwned&&dtState===2){
    dtPending=null;
   }else if(pending.action==='stop'&&(dtState===0||(!dtOwned&&dtOwner!==dtClient))){
    dtPending=null;
   }else if((pending.action==='start'&&dtState===0&&dtAvailable)||(pending.action==='stop'&&dtOwned&&dtState!==3)){
    const ok=await dtRequest(pending.action,pending.values);
-   if(ok&&dtPending===pending)dtPending=null;
+   if(ok&&dtPending===pending&&((pending.action==='start'&&dtOwned&&dtState===2)||(pending.action==='stop'&&dtState===0)))dtPending=null;
   }
  }
  if(dtSelected&&!document.hidden&&!dtBusy)await dtRequest(dtOwned?'heartbeat':null);
