@@ -7,6 +7,7 @@
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include "perception_jpeg_memory_policy.h"
 
 namespace stackchan::perception {
 using JpegBuffer = std::unique_ptr<uint8_t,decltype(&heap_caps_free)>;
@@ -33,6 +34,7 @@ public:
         output_.reset(); aligned_.reset();
         output_capacity_=aligned_capacity_=0;
         fast_disabled_=false;
+        next_block_probe_us_=0;
     }
 
     const char* Encode(const uint8_t* input,size_t bytes,int width,int height,
@@ -74,9 +76,31 @@ public:
             timing.fallback=true;
         }
         const auto open_start=esp_timer_get_time();
-        if(encoder_ && width_==width && height_==height &&
-           format_==format && quality_==quality) {
-            timing.reuse|=1;
+        const bool same=encoder_ && width_==width && height_==height &&
+            format_==format && quality_==quality;
+        // Reconsider only at complete-frame boundaries, at most every five
+        // seconds. Don't disturb a healthy mono encoder without an actual
+        // optional allocation and the existing reserve.
+        bool reopened=false;
+        if(same && mode_==Mono && !fast_disabled_ &&
+           open_start>=next_block_probe_us_) {
+            next_block_probe_us_=open_start+5000000;
+            const size_t needed=jpeg_memory::BlockBytes(width,height,bytes);
+            auto scratch=AllocateBlock(needed);
+            if(scratch) {
+                CloseEncoder();
+                if(!Open(width,height,format,quality,bytes,false)) {
+                    scratch.reset();
+                    if(!Open(width,height,format,quality,bytes,false))
+                        return Failure("jpeg_open");
+                } else {
+                    AdoptBlock(scratch,needed);
+                }
+                reopened=true;
+            }
+        }
+        if(same && encoder_) {
+            if(!reopened) timing.reuse|=1;
         } else {
             CloseEncoder();
             if(!Open(width,height,format,quality,bytes,!fast_disabled_)) {
@@ -134,12 +158,26 @@ private:
     };
     enum Mode : unsigned { Mono=0, Block=2 };
     static constexpr uint32_t kInternal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
-    static bool HasReserve() {
+    static jpeg_memory::Available Available() {
         constexpr uint32_t dma=MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA;
-        return heap_caps_get_free_size(kInternal)>=16*1024 &&
-            heap_caps_get_largest_free_block(kInternal)>=4096 &&
-            heap_caps_get_free_size(dma)>=3072 &&
-            heap_caps_get_largest_free_block(dma)>=768;
+        return {heap_caps_get_free_size(kInternal),heap_caps_get_largest_free_block(kInternal),
+            heap_caps_get_free_size(dma),heap_caps_get_largest_free_block(dma)};
+    }
+    static bool HasReserve() { return jpeg_memory::HasReserve(Available()); }
+    static JpegBuffer AllocateBlock(size_t bytes) {
+        JpegBuffer scratch(nullptr,&heap_caps_free);
+        if(!bytes || !jpeg_memory::CanStage(Available(),bytes)) return scratch;
+        // S3 SIMD needs 16-byte alignment; 64 also matches the data cache line.
+        scratch.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(64,bytes,kInternal)));
+        if(scratch && !HasReserve()) scratch.reset();
+        return scratch;
+    }
+    void AdoptBlock(JpegBuffer& scratch,size_t needed) {
+        if(!scratch || !HasReserve() || jpeg_enc_get_block_size(encoder_)!=static_cast<int>(needed)) return;
+        block_=std::move(scratch); block_size_=static_cast<int>(needed); mode_=Block;
+        ESP_LOGI("PerceptionStream","[TRACK_JPEG_MODE] mode=2 block=%d internal=%u largest=%u",
+            block_size_,static_cast<unsigned>(heap_caps_get_free_size(kInternal)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(kInternal)));
     }
     bool Open(int width,int height,uint32_t format,int quality,size_t bytes,bool allow_fast) {
         jpeg_enc_config_t cfg=DEFAULT_JPEG_ENC_CONFIG();
@@ -149,27 +187,23 @@ private:
         cfg.subsampling=JPEG_SUBSAMPLE_420;
         cfg.quality=static_cast<uint8_t>(quality);
         cfg.task_enable=false;
-        // The dual-task codec is disabled: its entropy worker can panic
-        // during initialization or teardown. Keep the single-task block
-        // alternative and its existing memory guard.
-        const bool qvga=width==320 && height==240;
-        if(!encoder_) {
-            jpeg_enc_handle_t opened=nullptr;
-            cfg.task_enable=false;
+        // Allocate the optional contiguous block before the codec's small
+        // allocations can fragment the heap. Never keep it at the expense
+        // of a working mono codec or the existing audio/DMA reserve.
+        const size_t needed=allow_fast ? jpeg_memory::BlockBytes(width,height,bytes) : 0;
+        auto scratch=AllocateBlock(needed);
+        jpeg_enc_handle_t opened=nullptr;
+        auto rc=jpeg_enc_open(&cfg,&opened);
+        if(rc!=JPEG_ERR_OK || !opened) {
+            if(!scratch) return false;
+            scratch.reset();
+            opened=nullptr;
             if(jpeg_enc_open(&cfg,&opened)!=JPEG_ERR_OK || !opened) return false;
-            encoder_=opened; mode_=Mono;
-            // Block mode stages exactly one aligned block in internal RAM.
-            if(allow_fast && qvga && HasReserve()) {
-                const int block=jpeg_enc_get_block_size(encoder_);
-                if(block>0 && block%16==0 && bytes%static_cast<size_t>(block)==0 &&
-                   heap_caps_get_free_size(kInternal)>=16*1024+static_cast<size_t>(block) &&
-                   heap_caps_get_largest_free_block(kInternal)>=static_cast<size_t>(block)+16) {
-                    block_.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(16,block,kInternal)));
-                    if(block_ && HasReserve()) { block_size_=block; mode_=Block; }
-                    else block_.reset();
-                }
-            }
         }
+        encoder_=opened; mode_=Mono;
+        AdoptBlock(scratch,needed);
+        scratch.reset();
+        next_block_probe_us_=esp_timer_get_time()+5000000;
         width_=width; height_=height; format_=format; quality_=quality;
         ESP_LOGI("PerceptionStream","[TRACK_JPEG_MODE] mode=%u width=%d height=%d internal=%u largest=%u",
             static_cast<unsigned>(mode_),width,height,
@@ -215,6 +249,7 @@ private:
 
     Mode mode_=Mono;
     bool fast_disabled_=false;
+    int64_t next_block_probe_us_=0;
     int block_size_=0;
     JpegBuffer block_{nullptr,&heap_caps_free};
     jpeg_enc_handle_t encoder_=nullptr;
