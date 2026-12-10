@@ -61,6 +61,23 @@ int main() {
         ControllerEventManager manager;
         ControllerEvents events;
         assert(events.Initialize(manager));
+        Token neck, shake;
+        auto start = [](const Context&) { return Result::Running; };
+        assert(events.gesture.Offer(manager, 1, start, &neck));
+        assert(events.imu_shake.Offer(manager, 2, start, &shake));
+        assert(!manager.AcquireOptional(shake, GestureEvent::kNeck));
+        assert(!events.touch_reaction.Offer(manager, 3, start));
+        assert(manager.IsRunning(neck));
+        assert(manager.Complete(neck, 4));
+        assert(manager.AcquireOptional(shake, GestureEvent::kNeck));
+        assert(!manager.ResourcesAvailable(GestureEvent::kNeck));
+        assert(manager.Cancel(shake, 5));
+        assert(manager.ResourcesAvailable(GestureEvent::kNeck | SceneEvent::kFace));
+    }
+    {
+        ControllerEventManager manager;
+        ControllerEvents events;
+        assert(events.Initialize(manager));
         Token gesture;
         bool stopped = false;
         assert(events.gesture.Offer(manager, 1, [](const Context&) { return Result::Running; },

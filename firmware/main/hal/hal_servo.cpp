@@ -448,6 +448,7 @@ public:
             _sweep_hold_raw = -1;
         }
         _torque_command_known = true;
+        _move_read_failed = false;
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
@@ -566,8 +567,11 @@ private:
         if (_communication_quarantined) return;
         _quarantine_identity = feedback_identity();
         _communication_quarantined = true;
-        _recovery_at = GetHAL().millis() - 200;
-        ESP_LOGW("ScsServo", "[SERVO_FAULT] id=%d reason=%s quarantine=1", _config.id, reason);
+        _recovery_at = GetHAL().millis();
+        ESP_LOGW("ScsServo", "[SERVO_FAULT] event_id=%lu type=%u rev=%lu id=%d reason=%s quarantine=1",
+                 static_cast<unsigned long>(_quarantine_identity.event.generation),
+                 static_cast<unsigned>(_quarantine_identity.event.type),
+                 static_cast<unsigned long>(_quarantine_identity.revision), _config.id, reason);
         stop_motion_at_angle(Servo::getCurrentAngle());
         _sweep_hold_raw = -1;
         _monitor_target = -1;
@@ -576,7 +580,11 @@ private:
         _torque_command_known = false;
         reset_stall_detection();
         Servo::setTorqueEnabled(false);
-        recover_communication_locked(GetHAL().millis());
+        // Send the emergency torque-off now; verify on a later worker tick
+        // so the interrupted owner's receipt observes the quarantine.
+        if (_scs_bus.EnableTorque(_config.id, 0) != 1)
+            fault(FaultOp::Write, _quarantine_identity, -1, kTxFailed);
+        observe_protocol(_quarantine_identity, -1);
     }
     void recover_communication_locked(uint32_t now) {
         if (now - _recovery_at < 200) return;

@@ -102,4 +102,23 @@ int main() {
     app.Finish(SpeechEventResult::Completed);
     assert(controller.FinishSleep(cfg,800004,&outcome)==voice::Kind::SleepTalk && outcome==SpeechEventResult::Completed);
     manager.Service(800004);
+    // Drowsy speech is a child of the exact nap and may not continue
+    // into the yawn even though both phases share the parent event.
+    assert(events.nap.Offer(manager,800010,start,&nap));
+    controller.SceneChanged(Phase::NapDrowsy,800010);
+    assert(!controller.RequestDrowsyReply(cfg,800011,{}));
+    quiet=true;
+    assert(!controller.RequestDrowsyReply(cfg,800011,nap));
+    quiet=false;
+    assert(controller.RequestDrowsyReply(cfg,800012,nap));
+    assert(app.Activity().type==Id(EventType::DrowsyReply));
+    const auto canceled=app.cancel_requests;
+    controller.SceneChanged(Phase::NapYawn,800013);
+    assert(app.cancel_requests==canceled+1);
+    assert(!manager.ResourcesAvailable(SpeechEventBase::kResources));
+    app.Finish(SpeechEventResult::Canceled);
+    manager.Service(800014);
+    assert(manager.ResourcesAvailable(SpeechEventBase::kResources));
+    assert(manager.Complete(nap,800015));
+    assert(!controller.RequestDrowsyReply(cfg,800016,nap));
 }
