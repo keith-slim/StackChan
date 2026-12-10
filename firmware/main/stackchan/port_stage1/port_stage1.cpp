@@ -2,6 +2,11 @@
 #include "port_stage1.h"
 #include <stackchan/config/low_battery.h>
 #include "tracking_controller.h"
+#include "perception_test.h"
+#include <hal/board/stackchan_perception.h>
+#include <mutex>
+#include <sdkconfig.h>
+#include <wifi_manager.h>
 #include "stage1_clock.h"
 #include "rest_face.h"
 #include "dream_face.h"
@@ -49,6 +54,13 @@
 namespace stackchan::stage1 {
 namespace {
 std::atomic<bool> enabled{false};
+// State transitions and browser ownership are serialized by LVGL. The
+// vision worker reads only the atomic phase and a short config snapshot.
+std::atomic<DetectionTestState> detection_test_state{DetectionTestState::Idle};
+std::mutex detection_test_config_mutex;
+DetectionTestConfig detection_test_config;
+uint32_t detection_test_owner=0, detection_test_refresh=0, detection_test_revision=0;
+bool detection_test_end_queued=false, detection_test_hold_pending=false;
 // Read by the audio/WebSocket task without touching Stage1's LVGL-owned clock.
 std::atomic<uint16_t> registered_wake_minute{6 * 60};
 std::atomic<bool> idle{false};
@@ -1201,6 +1213,10 @@ void Start() {
     ESP_LOGI(LOG_TAG, "runtime started enabled=true");
 }
 void Stop() {
+    if (DetectionTestBusy()) {
+        StopDetectionTest(DetectionTestOwner());
+        tracking_controller.StopCorrections(GetStackChan());
+    }
     GetHAL().cancelRandomRgb();
     enabled.store(false);
     tracking_controller.Invalidate();
@@ -1256,7 +1272,7 @@ void NotifyExternalSpeech() {
     r.own_speech = 0;
 }
 bool RequestWakeTouch(const char* source) {
-    if (low_battery::Active()) return true;
+    if (low_battery::Active() || DetectionTestBusy()) return true;
     if (!enabled.load()) return false;
     if (wake_sequence_active.load()) {
         dream_remark_cancel_requested.store(true);
@@ -1268,7 +1284,7 @@ bool RequestWakeTouch(const char* source) {
     return true;
 }
 bool RequestWakeWord() {
-    if (low_battery::Active()) return true;
+    if (low_battery::Active() || DetectionTestBusy()) return true;
     if (!enabled.load()) return false;
     if (wake_sequence_active.load()) {
         dream_remark_cancel_requested.store(true);
@@ -1383,7 +1399,7 @@ void BeginListeningComplete(StackChan& sc) {
 bool IsConversationFaceActive() {
     return r.conversation.Pose() != ConversationPose::None;
 }
-bool IsAutonomousSceneActive() { return owns_auto.load() || wake_cleanup_active.load(); }
+bool IsAutonomousSceneActive() { return owns_auto.load() || wake_cleanup_active.load() || DetectionTestBusy(); }
 bool CanRunRgbTest() {
     auto& app = Application::GetInstance();
     return !low_battery::Active() && app.GetDeviceState() == kDeviceStateIdle &&
@@ -1401,7 +1417,7 @@ bool IsIdleServoMotionBlocked() {
         voice::CurrentActivity().BlocksIndependent() || queued_cue.load() >= 0 || scene_lease.pending_active.load(), until, GetHAL().millis());
 }
 bool RequestSleep() {
-    if (low_battery::Active()) return false;
+    if (low_battery::Active() || DetectionTestBusy()) return false;
     if (!enabled.load()) return false;
     manual_sleep.Publish(GetHAL().millis());
     ESP_LOGI(LOG_TAG, "manual sleep queued until conversation playback completes");
@@ -1424,19 +1440,19 @@ bool RequestCue(const char* id) {
 
 bool IsSpeechTrackingPaused() { return low_battery::Active() || tracking_controller.SpeechPaused(); }
 void RequestWakeSearchPitch() {
-    if (low_battery::Active()) return;
+    if (low_battery::Active() || DetectionTestBusy()) return;
     tracking_controller.RequestWakePitch();
 }
 void StartPersonSearch(int yaw_delta) {
-    if (low_battery::Active()) return;
+    if (low_battery::Active() || DetectionTestBusy()) return;
     tracking_controller.StartPerson(EncodeInitialSearch(yaw_delta));
 }
 void ResumePersonSearch(SearchSide side) {
-    if (low_battery::Active()) return;
+    if (low_battery::Active() || DetectionTestBusy()) return;
     tracking_controller.StartPerson(EncodeResumeSearch(side));
 }
 void StartFacePitchSearch() {
-    if (low_battery::Active()) return;
+    if (low_battery::Active() || DetectionTestBusy()) return;
     tracking_controller.StartPitch();
 }
 void StopFacePitchSearch() { tracking_controller.StopPitch(); }
@@ -1460,7 +1476,8 @@ bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
 }
 bool RequestPerceptionLook(int yaw_delta, int pitch_delta, bool face_tracking,
                            uint32_t captured, uint32_t generation, uint32_t max_age_ms, int64_t pose_us) {
-    if (low_battery::Active() || !enabled.load()) return false;
+    if (low_battery::Active() || !enabled.load() ||
+        detection_test_state.load() == DetectionTestState::Stopping) return false;
     return tracking_controller.Publish(yaw_delta, pitch_delta, face_tracking, captured, generation, max_age_ms, pose_us);
 }
 
@@ -1642,8 +1659,161 @@ static void LogNapProgress(const State& state, unsigned chance, events::Token to
     previous = state.phase;
 }
 
+bool DetectionTestActive() { return detection_test_state.load()==DetectionTestState::Running; }
+bool DetectionTestBusy() { return detection_test_state.load()!=DetectionTestState::Idle; }
+DetectionTestState GetDetectionTestState() { return detection_test_state.load(); }
+uint32_t DetectionTestOwner() { return detection_test_owner; }
+DetectionTestConfig GetDetectionTestConfig() {
+    std::lock_guard<std::mutex> lock(detection_test_config_mutex);
+    return detection_test_config;
+}
+static void SetDetectionTestConfig(DetectionTestConfig config) {
+    std::lock_guard<std::mutex> lock(detection_test_config_mutex);
+    if (++detection_test_revision==0) ++detection_test_revision;
+    config.revision=detection_test_revision;
+    detection_test_config=config;
+}
+static bool TestAdmission() {
+#if CONFIG_STACKCHAN_PERCEPTION_ENABLED
+    auto& app=Application::GetInstance();
+    auto& sc=GetStackChan();
+    return enabled.load() && idle.load() && sc.hasAvatar() && !low_battery::Active() &&
+        app.GetDeviceState()==kDeviceStateIdle && !app.IsAnnouncementActive() &&
+        !app.IsWakeWordHandoffPending() && !app.IsWakeReplyPreparationActive() &&
+        r.phase==Phase::Awake && !owns_auto.load() && !IsWakeSequenceActive() &&
+        !r.cue_active && queued_cue.load()<0 && !scene_lease.pending_active.load() &&
+        !manual_sleep.Pending() && !voice::IsBusy() && !voice::CurrentActivity().BlocksIndependent() &&
+        r.conversation.Pose()==ConversationPose::None &&
+        !sc.motion().isModifyLocked() && !sc.avatar().isModifyLocked() &&
+        !tracking_controller.Active() && !tracking_controller.Stopping() &&
+        !tracking_controller.PitchRequested() && !tracking_controller.SpeechPaused() &&
+        !manual_motion.load() && event_runtime.manager.ResourcesAvailable(GestureEvent::kNeck) &&
+        !StackChanPerception::WorkerRunning();
+#else
+    return false;
+#endif
+}
+bool CanStartDetectionTest() { return !DetectionTestBusy() && TestAdmission(); }
+static void ClearDetectionTest() {
+    detection_test_owner=0;
+    detection_test_end_queued=false;
+    detection_test_hold_pending=false;
+    detection_test_state.store(DetectionTestState::Idle);
+}
+bool StartDetectionTest(uint32_t client, const DetectionTestConfig& config) {
+    if (!client || !config.Valid() || !CanStartDetectionTest()) return false;
+    detection_test_owner=client;
+    detection_test_refresh=GetHAL().millis();
+    SetDetectionTestConfig(config);
+    detection_test_state.store(DetectionTestState::Starting);
+    const auto revision=GetDetectionTestConfig().revision;
+    if (!Application::GetInstance().Schedule([client,revision] {
+        LvglLockGuard lock;
+        if (GetDetectionTestState()!=DetectionTestState::Starting ||
+            DetectionTestOwner()!=client || GetDetectionTestConfig().revision!=revision) return;
+        auto& app=Application::GetInstance();
+        auto& sc=GetStackChan();
+        event_runtime.manager.Service(GetHAL().millis());
+        if (DetectionTestExpired(GetHAL().millis(),detection_test_refresh) ||
+            !TestAdmission() || sc.motion().isMoving() ||
+            !event_runtime.manager.ResourcesAvailable(GestureEvent::kNeck) ||
+            !app.BeginPerceptionTest()) {
+            ClearDetectionTest();
+            return;
+        }
+        sc.prepareFaceTakeover();
+        environment::SetIdle(false);
+        wake_reply_prepare_allowed.store(false);
+        wake_reply_play_allowed.store(false);
+        tracking_controller.Invalidate();
+        tracking_controller.NoteEyeContact(false,0);
+        detection_test_state.store(DetectionTestState::Running);
+        if (!StackChanPerception::StartTest()) {
+            app.EndPerceptionTest();
+            ClearDetectionTest();
+            return;
+        }
+        ESP_LOGI(LOG_TAG,"[DETECTION_TEST] phase=start");
+    })) { ClearDetectionTest(); return false; }
+    return true;
+}
+bool RefreshDetectionTest(uint32_t client) {
+    if (!client || client!=detection_test_owner || !DetectionTestBusy()) return false;
+    detection_test_refresh=GetHAL().millis();
+    return true;
+}
+bool UpdateDetectionTest(uint32_t client, const DetectionTestConfig& config) {
+    if (!DetectionTestActive() || !config.Valid() || !RefreshDetectionTest(client)) return false;
+    SetDetectionTestConfig(config);
+    tracking_controller.Invalidate();
+    detection_test_hold_pending=true;
+    tracking_controller.NoteEyeContact(false,0);
+    return true;
+}
+bool StopDetectionTest(uint32_t client) {
+    if (!client || client!=detection_test_owner) return false;
+    if (GetDetectionTestState()==DetectionTestState::Starting) { ClearDetectionTest(); return true; }
+    if (GetDetectionTestState()==DetectionTestState::Stopping) return true;
+    if (!DetectionTestActive()) return false;
+    detection_test_state.store(DetectionTestState::Stopping);
+    tracking_controller.Invalidate();
+    tracking_controller.NoteEyeContact(false,0);
+    StackChanPerception::StopTest();
+    detection_test_hold_pending=true;
+    return true;
+}
+static void FinishDetectionTest() {
+    if (detection_test_end_queued) return;
+    detection_test_end_queued=Application::GetInstance().Schedule([] {
+        LvglLockGuard lock;
+        if (GetDetectionTestState()!=DetectionTestState::Stopping) return;
+        Application::GetInstance().EndPerceptionTest();
+        ClearDetectionTest();
+        ESP_LOGI(LOG_TAG,"[DETECTION_TEST] phase=stop");
+    });
+}
+static bool TickDetectionTest(StackChan& sc, uint32_t now) {
+    if (!DetectionTestBusy()) return false;
+    if (DetectionTestExpired(now,detection_test_refresh) || !enabled.load() ||
+        !sc.hasAvatar() || low_battery::Active() ||
+        Application::GetInstance().GetDeviceState()!=kDeviceStateIdle ||
+        manual_motion.load() || !WifiManager::GetInstance().IsConnected()) {
+        StopDetectionTest(detection_test_owner);
+    }
+    if (DetectionTestActive() && !StackChanPerception::TestWorkerRunning())
+        StopDetectionTest(detection_test_owner);
+    if (!DetectionTestBusy()) return false;
+    if (detection_test_hold_pending && sc.hasAvatar()) {
+        detection_test_hold_pending=false;
+        tracking_controller.StopCorrections(sc);
+    }
+    if (GetDetectionTestState()==DetectionTestState::Stopping) {
+        if (sc.hasAvatar() && !low_battery::Active()) {
+            tracking_controller.ServiceFaceEvent(sc,now);
+            event_runtime.manager.ServiceCleanup(now);
+        }
+        if (!StackChanPerception::TestWorkerRunning() &&
+            (!sc.hasAvatar() || low_battery::Active() ||
+             event_runtime.manager.Status(events::Id(events::EventType::FaceTracking))==events::State::Idle))
+            FinishDetectionTest();
+    } else if (DetectionTestActive() && !low_battery::Active()) {
+        tracking_controller.Tick(sc,now,false,false,gaze_controller);
+        event_runtime.manager.ServiceCleanup(now);
+    }
+    if (!enabled.load() || !sc.hasAvatar()) return DetectionTestBusy();
+    // Keep independent deadlines from accumulating stale work while testing.
+    std::time_t epoch=std::time(nullptr);
+    std::tm local{};
+    const bool valid=epoch>1700000000 && localtime_r(&epoch,&local) && local.tm_year>=124;
+    r.schedule.MaintainNapSchedule(now,static_cast<uint16_t>(local.tm_hour*60+local.tm_min),valid,esp_random(),true);
+    r.schedule.DiscardDueTheatre(now,esp_random());
+    if (const auto* cfg=voice::Current()) voice::PollMonologue(*cfg,r.phase,false,now);
+    return DetectionTestBusy();
+}
+
 void Update(StackChan& sc) {
     const uint32_t now = GetHAL().millis();
+    const bool test_busy=TickDetectionTest(sc,now);
     if (!enabled.load() || !sc.hasAvatar()) {
         // Stop() removes visual state before the screen is destroyed, but
         // asynchronous audio/servo acknowledgements may arrive afterward.
@@ -1657,6 +1827,7 @@ void Update(StackChan& sc) {
     if (manual_sleep.Service(now))
         ESP_LOGW(LOG_TAG, "manual sleep request expired before standby");
     if (power_manager.Tick(sc, now)) return;
+    if (test_busy) return;
     quiet_mode::Tick();
     // While sleeping, the quiet mark is part of the rest face and must not
     // disappear just because an announcement/transport becomes busy.

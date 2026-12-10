@@ -353,7 +353,13 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
     const bool large = transport::Large(raw.width,raw.height);
     const uint32_t max_age_ms = transport::AgeMs(raw.width,raw.height);
     char metadata[192];
-    const int length=std::snprintf(metadata,sizeof(metadata),"%s,%d,%d,%lu,%d",monitor,
+    const auto& t=context.test;
+    const int length=t.revision ? std::snprintf(metadata,sizeof(metadata),
+        "%s,%d,%d,%lu,T;%d;%d;%d;%d;%d;%d;%d;%d;%d;%lu",monitor,
+        raw.width,raw.height,static_cast<unsigned long>(stackchan::rtp_jpeg::kFourcc),
+        t.mask,t.body_threshold,t.body_follow,t.face_threshold,t.face_follow,
+        t.nms,t.min_face,t.contact,t.away,static_cast<unsigned long>(t.revision)) :
+        std::snprintf(metadata,sizeof(metadata),"%s,%d,%d,%lu,%d",monitor,
         raw.width,raw.height,static_cast<unsigned long>(stackchan::rtp_jpeg::kFourcc),context.request_gaze?1:0);
     if(length<=0 || static_cast<size_t>(length)>=sizeof(metadata)) {
         context.camera.result="metadata"; return SendResult::CaptureFailed;
@@ -503,7 +509,13 @@ bool PerceptionStream::Take(Result& result)
                 if(id>newest) {
                     if(newest) ++flow_.superseded;
                     result.context=context;
-                    result.vision=stackchan::perception::ReadVision(root,context.request_gaze);
+                    if (context.test.revision) {
+                        const auto* revision=cJSON_GetObjectItemCaseSensitive(root,"test_revision");
+                        if (cJSON_IsNumber(revision) && revision->valuedouble==context.test.revision)
+                            result.vision=stackchan::perception::ReadVision(root,context.request_gaze,
+                                context.test.face_follow/100.0f,context.test.Face(),context.test.Body());
+                        else result.vision={}; // Old/incompatible server must never drive the test servos.
+                    } else result.vision=stackchan::perception::ReadVision(root,context.request_gaze);
                     newest=id;
                 } else ++flow_.superseded;
             } else ++flow_.unmatched;

@@ -18,6 +18,7 @@
 #include "stackchan/storage/factory_reset.h"
 #include "stackchan/port_stage1/event_log.h"
 #include "stackchan/port_stage1/sensor_monitor.h"
+#include "stackchan/port_stage1/perception_test.h"
 #include "stackchan/controllers/lighting/lighting_controller.h"
 #include "stackchan/config/server_boot_policy.h"
 #include <stackchan/config/low_battery.h>
@@ -268,7 +269,7 @@ static void _stackchan_update_task(void* param)
 
         // Apply a saved Wi-Fi change after the HTTP response and only while
         // conversation processing is idle; reuse this task (no new stack).
-        if (!stackchan::low_battery::Active()) {
+        if (!stackchan::low_battery::Active() && !stackchan::stage1::DetectionTestBusy()) {
             stackchan::wifi::web::ApplyPendingIfIdle();
             tools::update_reminders();
         }

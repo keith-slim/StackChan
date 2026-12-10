@@ -21,6 +21,10 @@ public:
     void OnWakeWordDetected();
     void OnConversationEnded();
     static std::string MonitorUrl();
+    static bool StartTest();
+    static void StopTest();
+    static bool TestWorkerRunning();
+    static bool WorkerRunning();
 
 private:
     static constexpr size_t kSampleRate     = 16000;
@@ -28,7 +32,9 @@ private:
     static constexpr size_t kSnapshotFrames = kSampleRate;
 
     static void WorkerEntry(void* context);
-    void RunWorker(uint64_t snapshot_end);
+    bool StartWorkerLocked(bool test);
+    void RunWorker(uint64_t snapshot_end, bool test);
+    static StackChanPerception* instance_;
 
     StackChanCamera* camera_ = nullptr;
     StackChanAvatarDisplay* display_ = nullptr;
@@ -37,7 +43,8 @@ private:
     std::atomic<uint64_t> written_frames_{0};
     std::mutex worker_mutex_;
     uint64_t snapshot_end_ = 0; // guarded by worker_mutex_
-    bool worker_running_ = false;
+    std::atomic<bool> worker_running_{false};
+    std::atomic<bool> worker_test_{false};
     bool restart_requested_ = false;
     std::atomic<bool> stop_requested_{false};
 };

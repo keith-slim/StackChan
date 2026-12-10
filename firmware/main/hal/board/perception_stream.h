@@ -8,6 +8,7 @@
 #include "rtp_pacer.h"
 #include "perception_transport_policy.h"
 #include "perception_vision.h"
+#include <stackchan/port_stage1/perception_test.h>
 #include <atomic>
 #include <device_state.h>
 #include <stackchan/config/perception_rate.h>
@@ -26,12 +27,13 @@ public:
         uint32_t generation = 0;
         DeviceState state{};
         bool observe_only = false, was_searching = false, request_gaze = false;
+        stackchan::stage1::DetectionTestConfig test{};
         int quality = 0;
         int64_t pose_us = -1;
         bool SamePolicy(const Context& other) const {
             return generation == other.generation && state == other.state &&
                 observe_only == other.observe_only && was_searching == other.was_searching &&
-                request_gaze == other.request_gaze && quality == other.quality;
+                request_gaze == other.request_gaze && quality == other.quality && test.revision == other.test.revision;
         }
         StackChanCamera::CaptureTiming camera;
         unsigned long send_ms = 0;

@@ -1,5 +1,6 @@
 #include "stackchan_perception.h"
 #include <stackchan/port_stage1/sensor_monitor.h>
+#include <stackchan/port_stage1/perception_test.h>
 #include "perception_stream.h"
 #include "wake_doa_job.h"
 #include <stackchan/port_stage1/perception_mailbox.h>
@@ -174,9 +175,12 @@ std::string StackChanPerception::MonitorUrl()
     return Endpoint("/monitor?device=") + SystemInfo::GetMacAddress();
 }
 
+StackChanPerception* StackChanPerception::instance_ = nullptr;
+
 StackChanPerception::StackChanPerception(StackChanCamera* camera, StackChanAvatarDisplay* display)
     : camera_(camera), display_(display)
 {
+    instance_ = this;
     audio_ring_ =
         static_cast<int16_t*>(heap_caps_calloc(kRingFrames * 2, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!audio_ring_) ESP_LOGE(kTag, "Could not allocate dual-mic PSRAM ring");
@@ -184,6 +188,7 @@ StackChanPerception::StackChanPerception(StackChanCamera* camera, StackChanAvata
 
 StackChanPerception::~StackChanPerception()
 {
+    if (instance_ == this) instance_ = nullptr;
     heap_caps_free(audio_ring_);
 }
 
@@ -206,7 +211,7 @@ void StackChanPerception::OnAudioInputFrame(const int16_t* samples, size_t frame
 
 void StackChanPerception::OnWakeWordDetected()
 {
-    if (!audio_ring_ || !camera_) return;
+    if (!audio_ring_ || !camera_ || stackchan::stage1::DetectionTestBusy()) return;
     std::lock_guard<std::mutex> lock(worker_mutex_);
     if (worker_running_ && !stop_requested_.load(std::memory_order_acquire)) {
         ESP_LOGI(kTag, "Wake perception already running; keeping conversation path unblocked");
@@ -222,20 +227,60 @@ void StackChanPerception::OnWakeWordDetected()
         ESP_LOGI(kTag, "Queued new wake while previous tracking exits");
         return;
     }
+    StartWorkerLocked(false);
+}
+
+bool StackChanPerception::StartWorkerLocked(bool test)
+{
     stop_requested_.store(false, std::memory_order_release);
     worker_running_ = true;
+    worker_test_ = test;
     TaskHandle_t task = nullptr;
-    // Leave affinity to the scheduler; Core0 also serves Wi-Fi.
+    // Same worker/stack/priority for test and conversation.
     if (xTaskCreateWithCaps(WorkerEntry, "perception", 12288, this, 2, &task,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         worker_running_ = false;
+        worker_test_ = false;
         ESP_LOGW(kTag, "Could not start PSRAM perception worker");
+        return false;
     }
+    return true;
+}
+
+bool StackChanPerception::StartTest()
+{
+    auto* self=instance_;
+    if (!self || !self->camera_) return false;
+    std::lock_guard<std::mutex> lock(self->worker_mutex_);
+    if (self->worker_running_) return false;
+    self->snapshot_end_=0;
+    self->restart_requested_=false;
+    return self->StartWorkerLocked(true);
+}
+void StackChanPerception::StopTest()
+{
+    auto* self=instance_;
+    if (!self) return;
+    std::lock_guard<std::mutex> lock(self->worker_mutex_);
+    if (self->worker_test_) self->stop_requested_.store(true,std::memory_order_release);
+}
+bool StackChanPerception::WorkerRunning()
+{
+    auto* self=instance_;
+    if (!self) return false;
+    return self->worker_running_.load();
+}
+bool StackChanPerception::TestWorkerRunning()
+{
+    auto* self=instance_;
+    if (!self) return false;
+    return self->worker_running_.load() && self->worker_test_.load();
 }
 
 void StackChanPerception::OnConversationEnded()
 {
     std::lock_guard<std::mutex> lock(worker_mutex_);
+    if (worker_test_) return;
     stop_requested_.store(true, std::memory_order_release);
     restart_requested_ = false;
     stackchan::stage1::StopPersonSearch();
@@ -247,6 +292,7 @@ void StackChanPerception::WorkerEntry(void* context)
     auto* self = static_cast<StackChanPerception*>(context);
     while (true) {
         uint64_t snapshot;
+        bool test;
         {
             std::lock_guard<std::mutex> lock(self->worker_mutex_);
             if (self->restart_requested_) {
@@ -255,21 +301,24 @@ void StackChanPerception::WorkerEntry(void* context)
             }
             if (self->stop_requested_.load(std::memory_order_acquire)) {
                 self->worker_running_ = false;
+                self->worker_test_ = false;
                 break;
             }
             snapshot = self->snapshot_end_;
+            test = self->worker_test_;
         }
-        self->RunWorker(snapshot);
+        self->RunWorker(snapshot,test);
         std::lock_guard<std::mutex> lock(self->worker_mutex_);
         if (!self->restart_requested_) {
             self->worker_running_ = false;
+            self->worker_test_ = false;
             break;
         }
     }
     vTaskDeleteWithCaps(nullptr);
 }
 
-void StackChanPerception::RunWorker(uint64_t snapshot_end)
+void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
 {
     const char* log_phase = "";
     const auto set_log_phase = [&](const char* phase) {
@@ -304,7 +353,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     }
 
     stackchan::stage1::WakeDoaJob doa(std::move(snapshot), available, AnalyzeWakeDirection, YieldWakeDoa);
-    bool initial_view_pending = true;
+    bool initial_view_pending = !test;
     bool initial_valid_logged = false;
 
     const int64_t tracking_started_us = esp_timer_get_time();
@@ -316,6 +365,9 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     stackchan::stage1::FacePitchHold face_pitch;
     stackchan::stage1::EvidenceWindow centered, face_missing, person_missing;
     bool person_acquired              = false;
+    uint32_t last_test_revision = 0;
+    int64_t last_test_result_us = tracking_started_us;
+    bool test_hold_requested = false;
     using stackchan::stage1::SearchSide;
     SearchSide last_person_side = SearchSide::Unknown;
     bool face_sweep_attempted          = false;
@@ -329,7 +381,10 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     float monitor_band = 0.0f;
     int monitor_yaw = 0, monitor_pitch = 0;
     using stackchan::stage1::ConversationPerceptionMode;
-    const auto perception_mode = [](DeviceState state) {
+    const auto perception_mode = [test](DeviceState state) {
+        if (test) return stackchan::stage1::DetectionTestActive() &&
+            state==kDeviceStateIdle && !stackchan::low_battery::Active()
+            ? ConversationPerceptionMode::Track : ConversationPerceptionMode::Blocked;
         return stackchan::stage1::ResolveConversationPerception(
             state, Application::GetInstance().IsStandaloneSpeechActive(),
             stackchan::low_battery::Active(), stackchan::stage1::IsSpeechTrackingPaused());
@@ -361,14 +416,18 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             stackchan::stage1::ConversationPerceptionAllowed(loop_state, app.IsStandaloneSpeechActive());
         conversation_seen = conversation_seen || conversation_active;
         const int64_t tracking_elapsed_ms = (frame_started_us - tracking_started_us) / 1000;
-        if (!wake_handoff && ((conversation_seen && loop_state == kDeviceStateIdle) ||
+        if (test && perception_mode(loop_state)==ConversationPerceptionMode::Blocked) {
+            stop_reason="test_end";
+            break;
+        }
+        if (!test && !wake_handoff && ((conversation_seen && loop_state == kDeviceStateIdle) ||
             (!conversation_seen && tracking_elapsed_ms >= kTrackingStartGraceMs))) {
             stop_reason = conversation_seen ? "idle" : "start_timeout";
             break;
         }
 
         // 独り言から会話へつなぐ際の一時的な待機で追従を終了させない。
-        if (wake_handoff && loop_state == kDeviceStateIdle) {
+        if (!test && wake_handoff && loop_state == kDeviceStateIdle) {
             last_person_side = SearchSide::Unknown;
             stream.Close();
             log_wait("wake_handoff", loop_state);
@@ -389,6 +448,12 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             continue;
         }
 
+        if (test && !test_hold_requested && frame_started_us-last_test_result_us>=1000000) {
+            // No fresh result (including old server or lost UDP): hold only
+            // the test's owned corrections, never start a search.
+            test_hold_requested=stackchan::stage1::RequestPerceptionLook(0,0,false);
+            if (test_hold_requested) reset_tracking_filter();
+        }
         stream.ReportStats();
         if (*wait_reason) log_wait("resumed", loop_state);
         wait_reason = "";
@@ -438,8 +503,10 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 context.state = loop_state;
                 context.generation = stackchan::stage1::PerceptionGeneration();
                 context.observe_only = loop_mode == ConversationPerceptionMode::ObserveOnly;
-                context.was_searching = stackchan::stage1::IsPersonSearchActive();
-                context.request_gaze = loop_mode == ConversationPerceptionMode::Track &&
+                context.was_searching = !test && stackchan::stage1::IsPersonSearchActive();
+                if (test) context.test=stackchan::stage1::GetDetectionTestConfig();
+                context.request_gaze = test ? context.test.Gaze() :
+                    loop_mode == ConversationPerceptionMode::Track &&
                     loop_state == kDeviceStateListening && !context.was_searching &&
                     !stackchan::stage1::IsPersonSearchStopping();
                 char monitor_header[112];
@@ -470,6 +537,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         }
 
         const auto& context = result.context;
+        const float minimum_face = test ? context.test.face_follow/100.0f : kMinimumFaceScore;
+        const float minimum_body = test ? context.test.body_follow/100.0f : kMinimumBodyScore;
         frame_started_us = context.started_us;
         const auto mode_at_capture = context.observe_only ? ConversationPerceptionMode::ObserveOnly : ConversationPerceptionMode::Track;
         const bool was_searching = context.was_searching;
@@ -482,8 +551,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         const bool current_frame = generation == stackchan::stage1::PerceptionGeneration() &&
             stackchan::stage1::IsPerceptionFresh(static_cast<uint32_t>(esp_timer_get_time() / 1000), captured, max_age_ms);
         stackchan::stage1::sensors::NoteVision(context.frame, frame_started_us / 1000,
-            valid_frame && current_frame, valid_frame && current_frame && face_detected && score >= kMinimumFaceScore,
-            valid_frame && current_frame && body_score >= kMinimumBodyScore);
+            valid_frame && current_frame, valid_frame && current_frame && face_detected && score >= minimum_face,
+            valid_frame && current_frame && body_score >= minimum_body);
         const auto age_ms = static_cast<unsigned long>((esp_timer_get_time() - frame_started_us) / 1000);
         if (initial_view_pending && !initial_valid_logged) {
             initial_valid_logged = valid_frame && current_frame;
@@ -493,8 +562,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
         const auto state_after = app.GetDeviceState();
         const auto log_frame = [&](const char* decision) {
             const bool usable = std::strcmp(decision,"usable")==0;
-            stream.RecordResult(usable,face_detected && score>=kMinimumFaceScore,
-                                body_score>=kMinimumBodyScore,
+            stream.RecordResult(usable,face_detected && score>=minimum_face,
+                                body_score>=minimum_body,
                                 static_cast<unsigned>((esp_timer_get_time()-frame_started_us)/1000));
             if(!valid_frame) ESP_LOGW(kTag,"[TRACK_FRAME] n=%lu result=%s io=invalid_json",context.frame,decision);
         };
@@ -517,13 +586,13 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             set_log_phase("paused");
             reset_tracking_filter();
             if (valid_frame && current_frame) {
-                const bool face = face_detected && score >= kMinimumFaceScore;
-                const bool body = body_score >= kMinimumBodyScore;
+                const bool face = face_detected && score >= minimum_face;
+                const bool body = body_score >= minimum_body;
                 monitor_frame = context.frame;
                 monitor_phase = face ? "face" : body ? "body" : "search";
                 monitor_band = 0.0f;
                 monitor_yaw = monitor_pitch = 0;
-                if (face && !wake_face_smile_shown && display_ &&
+                if (!test && face && !wake_face_smile_shown && display_ &&
                     !stop_requested_.load(std::memory_order_acquire))
                     wake_face_smile_shown = display_->ShowWakeFaceSmile();
             }
@@ -542,15 +611,25 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             stream.WaitForWork();
             continue;
         }
+        if (test) {
+            last_test_result_us=esp_timer_get_time();
+            test_hold_requested=false;
+        }
         log_frame("usable");
         monitor_frame = context.frame;
         monitor_phase = "search";
         monitor_band = 0.0f;
         monitor_yaw = monitor_pitch = 0;
-        const bool tracking_face = face_detected && score >= kMinimumFaceScore;
-        const bool tracking_body = body_score >= kMinimumBodyScore;
-        const bool searching = stackchan::stage1::IsPersonSearchActive();
-        const bool settling = was_searching || stackchan::stage1::IsPersonSearchStopping();
+        // A changed setting invalidates the previous filter and motion target.
+        if (test && context.test.revision!=last_test_revision) {
+            reset_tracking_filter();
+            person_acquired=false;
+            last_test_revision=context.test.revision;
+        }
+        const bool tracking_face = face_detected && score >= minimum_face;
+        const bool tracking_body = body_score >= minimum_body;
+        const bool searching = !test && stackchan::stage1::IsPersonSearchActive();
+        const bool settling = !test && (was_searching || stackchan::stage1::IsPersonSearchStopping());
         // Keep the actual image observation, including a detection that
         // stops a sweep, before filtering or servo requests.
         if ((searching || !settling) && (tracking_face || tracking_body)) {
@@ -571,7 +650,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                     face_sweep_attempted = true;
                 }
                 ESP_LOGI(kTag, "[PERSON_SEARCH] found %s", found_face ? "face" : "body");
-                if (found_face && !wake_face_smile_shown && display_ &&
+                if (!test && found_face && !wake_face_smile_shown && display_ &&
                     !stop_requested_.load(std::memory_order_acquire))
                     wake_face_smile_shown = display_->ShowWakeFaceSmile();
                 face_filter_initialized = false;
@@ -623,7 +702,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             }
         }
 
-        if (!tracking_face || !request_gaze || Application::GetInstance().GetDeviceState() != kDeviceStateListening) {
+        if (!tracking_face || !request_gaze || (!test && Application::GetInstance().GetDeviceState() != kDeviceStateListening)) {
             stackchan::stage1::NoteEyeContact(false, 0);
         } else if (gaze != Gaze::Unknown) {
             // 一時的な判定困難は直近の一致を使い、Stage1の期限が切れたら解除する。
@@ -644,7 +723,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             person_acquired = true;
             person_missing.Reset();
             face_missing.Reset();
-            if (!wake_face_smile_shown && display_ && !stop_requested_.load(std::memory_order_acquire))
+            if (!test && !wake_face_smile_shown && display_ && !stop_requested_.load(std::memory_order_acquire))
                 wake_face_smile_shown = display_->ShowWakeFaceSmile();
             // 距離や検出枠の揺れをそのままサーボへ渡さず、中心座標を平滑化する。
             constexpr float kFilterAlpha = 0.35f;
@@ -702,7 +781,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
                 face_center_locked      = false;
                 centered.Reset();
             }
-            if (face_missing.Reached(stackchan::stage1::kFaceFallbackMs)) {
+            if ((test && !context.test.Face()) || face_missing.Reached(stackchan::stage1::kFaceFallbackMs)) {
                 set_log_phase("body");
                 const float error_x = body_target_x - 0.5f;
                 const float error_y = 0.5f - body_target_y;
@@ -733,7 +812,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
             if (valid_frame && person_acquired) {
                 stackchan::stage1::RequestPerceptionLook(0, 0, false, captured, generation, max_age_ms);
                 person_missing.Observe(captured, max_age_ms);
-                if (person_missing.Reached(stackchan::stage1::kPersonLossMs) && !stop_requested_.load(std::memory_order_acquire) &&
+                if (!test && person_missing.Reached(stackchan::stage1::kPersonLossMs) && !stop_requested_.load(std::memory_order_acquire) &&
                     stackchan::stage1::ConversationPerceptionAllowed(app.GetDeviceState(), app.IsStandaloneSpeechActive())) {
                     person_acquired = false; // one bounded sweep per loss, not endless retries
                     person_missing.Reset();
@@ -751,7 +830,7 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end)
     }
     stream.Close();
     stackchan::stage1::NoteEyeContact(false, 0);
-    stackchan::stage1::StopPersonSearch();
+    if (!test) stackchan::stage1::StopPersonSearch();
     ESP_LOGI(kTag, "[TRACK_STOP] reason=%s frames=%lu", stop_reason, frame_number);
     set_log_phase("stopped");
     ESP_LOGI(kTag, "Realtime face tracking stopped");

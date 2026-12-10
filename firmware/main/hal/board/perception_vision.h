@@ -29,7 +29,9 @@ inline bool JsonPoint(const cJSON* point, float& x, float& y)
            JsonNumber(cJSON_GetArrayItem(point, 1), 0, 1, y);
 }
 
-inline VisionObservation ReadVision(cJSON* root, bool request_gaze) {
+inline VisionObservation ReadVision(cJSON* root, bool request_gaze,
+                                    float minimum_face=kMinimumFaceScore,
+                                    bool use_face=true, bool use_body=true) {
     VisionObservation out;
     auto& [center_x, center_y, score, face_height, body_target_x, body_target_y, body_score, valid_frame, face_detected, gaze] = out;
     cJSON* faces     = root ? cJSON_GetObjectItemCaseSensitive(root, "faces") : nullptr;
@@ -66,7 +68,7 @@ inline VisionObservation ReadVision(cJSON* root, bool request_gaze) {
                 face_height = stackchan::stage1::NormalizedFaceHeight(top, bottom, image_height);
         }
     }
-    if (!ok || score < kMinimumFaceScore) {
+    if (use_body && (!use_face || !ok || score < minimum_face)) {
         cJSON* bodies = root ? cJSON_GetObjectItemCaseSensitive(root, "bodies") : nullptr;
         cJSON* body   = nullptr;
         float best_body_score = -1.0f;
@@ -84,7 +86,7 @@ inline VisionObservation ReadVision(cJSON* root, bool request_gaze) {
         if (body && JsonPoint(cJSON_GetObjectItemCaseSensitive(body, "head_hint"), body_target_x, body_target_y))
             body_score = best_body_score;
     }
-    face_detected = ok;
+    face_detected = ok && use_face;
     return out;
 }
 } // namespace stackchan::perception

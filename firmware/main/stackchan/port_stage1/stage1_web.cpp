@@ -4,6 +4,7 @@
 #include "../controllers/lighting/lighting_controller.h"
 #include "event_log.h"
 #include "port_stage1.h"
+#include "perception_test.h"
 #include "voice_settings.h"
 #include "voice_client.h"
 #include "quiet_mode.h"
@@ -282,6 +283,20 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 </div><p id="rgbStatus" class="status" role="status">待機中</p></section>
 </div>
 <div class="settings-page face-monitor" id="faceMonitor" data-settings-page="face-monitor" hidden>
+<section class="card" id="detectionTest">
+<h2>検知テストモード</h2>
+<small>AIアプリの待機中のみ開始できます。会話・自動動作を一時停止し、選択した検知対象へ追従します。探索旋回とDOAは行いません。</small>
+<div class="buttons"><button id="dtStart" type="button" disabled>開始</button><button id="dtStop" type="button" disabled>停止</button></div>
+<p id="dtStatus" class="status" role="status">読み込み中…</p>
+<div id="dtControls">
+<label><input id="dtBody" type="checkbox" checked> 身体検知</label>
+<label><input id="dtFace" type="checkbox" checked> 顔検知</label>
+<label><input id="dtGaze" type="checkbox" checked> 目線検知</label>
+<small>複数選択可。目線には内部の顔検出が必要です。顔・身体を選択していない場合はサーボ追従しません。</small>
+<div id="dtFields"></div>
+<div class="buttons"><button id="dtApply" type="button" disabled>設定を適用</button><button id="dtReset" type="button">全項目を初期値に</button><button id="dtStatsReset" type="button" disabled>集計をリセット</button></div>
+<small>値はテスト中のみ有効です。適用すると新しい条件で集計を開始します。通常設定には保存されません。画面を離れると停止します。</small>
+</div></section>
 <div id="faceMonitorFrame"></div>
 <section class="card monitor-fps" aria-label="映像フレームレート設定">
 <label for="monitorFps">最大フレームレート</label><select id="monitorFps" disabled></select>
@@ -463,6 +478,99 @@ async function monitorCodecRequest(save){
  }finally{monitorCodecBusy=false;monitorCodecControls();}
 }
 monitorCodecSave.addEventListener('click',()=>monitorCodecRequest(true));
+const dt=document.getElementById('detectionTest'),dtStatus=document.getElementById('dtStatus');
+const dtStart=document.getElementById('dtStart'),dtStop=document.getElementById('dtStop');
+const dtApply=document.getElementById('dtApply'),dtStatsReset=document.getElementById('dtStatsReset');
+const dtChecks=['dtBody','dtFace','dtGaze'].map(id=>document.getElementById(id));
+const dtSpecs=[
+ ['body_threshold','身体・検知閾値',35,1,100,'%','低くすると遠距離や部分的な身体を拾いやすくなりますが、誤検知も増えます。'],
+ ['body_follow','身体・追従採用閾値',50,1,100,'%','検知した身体を首の追従対象として採用する最低信頼度。高いほど採用条件が厳しくなります。'],
+ ['face_threshold','顔・検知閾値',55,1,100,'%','低いほど横顔や暗い顔を拾いやすくなりますが、誤検知も増えます。'],
+ ['face_follow','顔・追従採用閾値',55,1,100,'%','検知した顔を追従対象として採用する最低信頼度。高いほど採用条件が厳しくなります。'],
+ ['nms','顔・NMS閾値',40,1,100,'%','同じ顔の重複枠を抑制する基準。低いほど重複を強く抑えます。'],
+ ['min_face','目線・最小顔サイズ',48,16,120,'px','目線判定に必要な顔枠の短辺。小さい値は遠距離でも判定しますが精度が落ちる場合があります。'],
+ ['contact','目線・一致角度',22,1,60,'°','視線の正面からの角度がこの値以下なら一致。大きいほど一致と判定しやすくなります。'],
+ ['away','目線・離脱角度',28,1,90,'°','視線の正面からの角度がこの値以上なら離脱。大きいほど離脱条件が厳しくなります。一致角度より大きくします。']
+];
+const dtInputs={};
+for(const [key,name,def,min,max,unit,desc] of dtSpecs){
+ const row=document.createElement('div');row.style.margin='12px 0';
+ const label=document.createElement('label');label.textContent=name+'（'+unit+'）';
+ const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;field.style.maxWidth='7rem';dtInputs[key]=field;
+ label.append(field);row.append(label);
+ const reset=document.createElement('button');reset.type='button';reset.textContent='初期値';reset.onclick=()=>{field.value=def;};row.append(reset);
+ const info=document.createElement('small');info.textContent=desc+' 初期値 '+def+unit+' / 範囲 '+min+'〜'+max+unit;row.append(info);
+ const current=document.createElement('small');current.id='dtCurrent_'+key;row.append(current);
+ document.getElementById('dtFields').append(row);
+}
+document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);};
+const dtClient=(Math.floor(Math.random()*2147483646)+1);
+let dtSelected=false,dtTimer=null,dtBusy=false,dtOwned=false,dtState=0,dtAvailable=false,dtApplied=null;
+function dtValues(){
+ const mask=dtChecks.reduce((n,c,i)=>n|(c.checked?1<<i:0),0);
+ if(!mask)throw Error('検知対象を1つ以上選択してください');
+ const values={mask};
+ for(const [key,,def,min,max] of dtSpecs){
+  const n=Number(dtInputs[key].value);
+  if(!dtInputs[key].value||!Number.isInteger(n)||n<min||n>max)throw Error(key+'：範囲外です');
+  values[key]=n;
+ }
+ if(values.contact>=values.away)throw Error('離脱角度は一致角度より大きくしてください');
+ return values;
+}
+function dtControls(){
+ dtStart.disabled=dtBusy||!dtAvailable||dtState!==0;
+ dtStop.disabled=dtBusy||!dtOwned||dtState===0||dtState===3;
+ dtApply.disabled=dtBusy||!dtOwned||dtState!==2;
+ dtStatsReset.disabled=dtApply.disabled;
+}
+function dtRender(d){
+ dtState=d.state;dtAvailable=Boolean(d.available);dtOwned=d.owner===dtClient&&dtState!==0;
+ dtApplied=d.config;
+ const labels=['停止中','起動要求中','検知テスト中','停止処理中'];
+ dtStatus.textContent=labels[dtState]||'不明';
+ if(dtState===0)dtStatus.textContent+=dtAvailable?'：開始できます':'：AIが待機状態になるまでお待ちください';
+ else if(!dtOwned)dtStatus.textContent+='（別の画面で操作中）';
+ else if(dtState===2)dtStatus.textContent+='：'+['身体','顔','目線'].filter((_,i)=>d.config.mask&(1<<i)).join('・');
+ for(const [key,,,,,unit] of dtSpecs)document.getElementById('dtCurrent_'+key).textContent='適用中：'+(dtState===2?d.config[key]+unit:'—');
+ dtControls();
+}
+async function dtRequest(action,values){
+ if(dtBusy)return;
+ dtBusy=true;dtControls();
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),3500);
+ try{
+  const body=action?JSON.stringify({action,client:dtClient,...values}):null;
+  const res=await fetch('/api/stage1/perception/test',body?{method:'POST',headers:{'Content-Type':'application/json'},body,signal:controller.signal}:{cache:'no-store',signal:controller.signal});
+  if(!res.ok){
+   if(res.status===409)dtOwned=false;
+   throw Error('HTTP '+res.status);
+  }
+  const d=await res.json();
+  if(!Number.isInteger(d.state)||!d.config)throw Error('invalid test status');
+  dtRender(d);
+ }catch(e){dtStatus.textContent='検知テスト要求失敗・未確認：'+e.message;dtAvailable=false;}
+ finally{clearTimeout(timeout);dtBusy=false;dtControls();}
+}
+async function dtPoll(){
+ clearTimeout(dtTimer);
+ if(!dtSelected||document.hidden)return;
+ await dtRequest(dtOwned?'heartbeat':null);
+ if(dtSelected&&!document.hidden)dtTimer=setTimeout(dtPoll,1000);
+}
+function dtLeave(){
+ clearTimeout(dtTimer);
+ if(dtOwned||dtBusy){
+  const body=new Blob([JSON.stringify({action:'stop',client:dtClient})],{type:'application/json'});
+  navigator.sendBeacon('/api/stage1/perception/test',body);
+ }
+}
+dtStart.onclick=()=>{try{dtRequest('start',dtValues());}catch(e){dtStatus.textContent=e.message;}};
+dtStop.onclick=()=>dtRequest('stop');
+dtApply.onclick=()=>{try{dtRequest('apply',dtValues());}catch(e){dtStatus.textContent=e.message;}};
+dtStatsReset.onclick=()=>{if(dtApplied)dtRequest('apply',dtApplied);};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)dtLeave();else if(dtSelected)dtPoll();});
+window.addEventListener('pagehide',dtLeave);
 function showSettingsPage(){
  const hash=location.hash.slice(1),requested=pageAliases[hash]||hash;
  const selected=pageLinks.find(a=>a.dataset.page===requested)||pageLinks[0];
@@ -470,6 +578,9 @@ function showSettingsPage(){
  pages.forEach(p=>{p.hidden=p.dataset.settingsPage!==key;});
  pageLinks.forEach(a=>{if(a===selected)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
  const monitorSelected=key==='face-monitor';
+ if(dtSelected&&!monitorSelected)dtLeave();
+ dtSelected=monitorSelected;
+ if(dtSelected&&!document.hidden)dtPoll();
  pageTitle.textContent=selected.textContent;
  pageTitle.hidden=monitorSelected;
  if(monitorSelected){
@@ -2457,6 +2568,80 @@ esp_err_t WriteQuiet(httpd_req_t* req) {
         result==ESP_ERR_INVALID_STATE?"{\"error\":\"clock unavailable\"}":result==ESP_ERR_INVALID_ARG?"{\"error\":\"invalid quiet settings\"}":"{\"error\":\"NVS save failed\"}");
     return ESP_OK;
 }
+esp_err_t ReadDetectionTest(httpd_req_t* req) {
+#if CONFIG_STACKCHAN_PERCEPTION_ENABLED
+    DetectionTestConfig c;
+    bool available;
+    unsigned state;
+    uint32_t owner;
+    {
+        LvglLockGuard lock;
+        available=CanStartDetectionTest();
+        state=static_cast<unsigned>(GetDetectionTestState());
+        owner=DetectionTestOwner();
+        c=GetDetectionTestConfig();
+    }
+    char json[384];
+    std::snprintf(json,sizeof(json),
+        "{\"available\":%s,\"state\":%u,\"owner\":%lu,\"config\":{\"mask\":%d,"
+        "\"body_threshold\":%d,\"body_follow\":%d,\"face_threshold\":%d,\"face_follow\":%d,"
+        "\"nms\":%d,\"min_face\":%d,\"contact\":%d,\"away\":%d,\"revision\":%lu}}",
+        available?"true":"false",state,static_cast<unsigned long>(owner),c.mask,
+        c.body_threshold,c.body_follow,c.face_threshold,c.face_follow,c.nms,c.min_face,c.contact,c.away,
+        static_cast<unsigned long>(c.revision));
+    Reply(req,"200 OK",json);
+#else
+    Reply(req,"404 Not Found","{\"error\":\"face tracking disabled\"}");
+#endif
+    return ESP_OK;
+}
+esp_err_t WriteDetectionTest(httpd_req_t* req) {
+#if CONFIG_STACKCHAN_PERCEPTION_ENABLED
+    if (!stackchan::web::HasJsonContentType(req)) {
+        Reply(req,"415 Unsupported Media Type","{\"error\":\"JSON required\"}");
+        return ESP_OK;
+    }
+    char body[384]{};
+    if (req->content_len<1 || req->content_len>=sizeof(body)) {
+        Reply(req,"400 Bad Request","{\"error\":\"invalid size\"}"); return ESP_OK;
+    }
+    if (!stackchan::web::ReadBody(req,body,sizeof(body))) {
+        Reply(req,"408 Request Timeout","{\"error\":\"request body timeout\"}"); return ESP_OK;
+    }
+    cJSON* root=cJSON_ParseWithOpts(body,nullptr,1);
+    int client=0;
+    const char* action=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root,"action"));
+    bool valid=cJSON_IsObject(root) && action && Uint(root,"client",1,2147483647,1,client);
+    bool accepted=false;
+    if (valid) {
+        LvglLockGuard lock;
+        if (std::strcmp(action,"stop")==0) accepted=StopDetectionTest(client);
+        else if (std::strcmp(action,"heartbeat")==0) accepted=RefreshDetectionTest(client);
+        else if (std::strcmp(action,"start")==0 || std::strcmp(action,"apply")==0) {
+            DetectionTestConfig c;
+            const auto read=[&](const char* key,int lo,int hi,uint8_t& out) {
+                int n=0;
+                if (!Uint(root,key,lo,hi,1,n)) return false;
+                out=static_cast<uint8_t>(n);
+                return true;
+            };
+            valid=read("mask",1,7,c.mask) &&
+                read("body_threshold",1,100,c.body_threshold) && read("body_follow",1,100,c.body_follow) &&
+                read("face_threshold",1,100,c.face_threshold) && read("face_follow",1,100,c.face_follow) &&
+                read("nms",1,100,c.nms) && read("min_face",16,120,c.min_face) &&
+                read("contact",1,60,c.contact) && read("away",1,90,c.away) && c.Valid();
+            if (valid) accepted=std::strcmp(action,"start")==0?StartDetectionTest(client,c):UpdateDetectionTest(client,c);
+        } else valid=false;
+    }
+    cJSON_Delete(root);
+    if (!valid) Reply(req,"400 Bad Request","{\"error\":\"invalid detection test request\"}");
+    else if (!accepted) Reply(req,"409 Conflict","{\"error\":\"test unavailable or not owned\"}");
+    else return ReadDetectionTest(req);
+    return ESP_OK;
+#else
+    return ReadDetectionTest(req);
+#endif
+}
 esp_err_t WritePerception(httpd_req_t* req) {
 #if CONFIG_STACKCHAN_PERCEPTION_ENABLED
     if (!stackchan::web::HasJsonContentType(req)) {
@@ -2701,7 +2886,7 @@ bool WebConfigController::Start() {
     // IDF 6.1 supports allocating the HTTP server task stack from PSRAM.
     // Keep the HTTPD/lwIP kernel and DMA-only allocations on their default heaps.
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    config.max_uri_handlers = 21;
+    config.max_uri_handlers = 23;
     config.max_open_sockets = 4;
     const esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK) {
@@ -2726,6 +2911,7 @@ bool WebConfigController::Start() {
         {"setup", setup_web::Write},
         {"perception", WritePerception},
         {"sensors", WriteSensors},
+        {"detection_test", WriteDetectionTest},
     };
     httpd_uri_t page{};
     page.uri = "/"; page.method = HTTP_GET; page.handler = Page;
@@ -2771,11 +2957,17 @@ bool WebConfigController::Start() {
     perception_read.uri = "/api/stage1/perception"; perception_read.method = HTTP_GET; perception_read.handler = ReadPerception;
     httpd_uri_t perception_write{};
     perception_write.uri = "/api/stage1/perception"; perception_write.method = HTTP_POST; perception_write.handler = MonitorPost; perception_write.user_ctx = &posts[8];
+    httpd_uri_t detection_test_read{};
+    detection_test_read.uri="/api/stage1/perception/test"; detection_test_read.method=HTTP_GET; detection_test_read.handler=ReadDetectionTest;
+    httpd_uri_t detection_test_write{};
+    detection_test_write.uri="/api/stage1/perception/test"; detection_test_write.method=HTTP_POST; detection_test_write.handler=MonitorPost; detection_test_write.user_ctx=&posts[10];
     httpd_uri_t sensors_read{};
     sensors_read.uri = "/api/stage1/sensors"; sensors_read.method = HTTP_GET; sensors_read.handler = ReadSensors;
     httpd_uri_t sensors_write{};
     sensors_write.uri = "/api/stage1/sensors"; sensors_write.method = HTTP_POST; sensors_write.handler = MonitorPost; sensors_write.user_ctx = &posts[9];
-    if (httpd_register_uri_handler(server, &sensors_read) != ESP_OK ||
+    if (httpd_register_uri_handler(server, &detection_test_read) != ESP_OK ||
+        httpd_register_uri_handler(server, &detection_test_write) != ESP_OK ||
+        httpd_register_uri_handler(server, &sensors_read) != ESP_OK ||
         httpd_register_uri_handler(server, &sensors_write) != ESP_OK ||
         httpd_register_uri_handler(server, &perception_read) != ESP_OK ||
         httpd_register_uri_handler(server, &perception_write) != ESP_OK ||
