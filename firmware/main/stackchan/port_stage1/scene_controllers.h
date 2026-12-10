@@ -155,10 +155,10 @@ public:
             feature->setVisible(true);
         const bool blink = (now - conversation_at) % avatar_config::CONVERSATION_BLINK_PERIOD_MS >=
             avatar_config::CONVERSATION_BLINK_PERIOD_MS - avatar_config::CONVERSATION_BLINK_MS;
-        const int offset = nodding ? avatar_nod::Offset(now - listening_nod_at) : -5;
+        const int offset = nodding ? avatar_nod::Offset(now - listening_nod_at) : 0;
         for (auto* eye : {&av.leftEye(), &av.rightEye()}) {
             eye->setPosition({0, offset});
-            eye->setSize(nodding ? 0 : 6);
+            eye->setSize(0);
             eye->setWeight(blink && !nodding ? 0 : 100);
         }
         av.mouth().setPosition({0, nodding ? offset : 0});
