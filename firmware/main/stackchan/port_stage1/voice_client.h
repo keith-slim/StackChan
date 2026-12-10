@@ -15,6 +15,7 @@ bool BindLifecycle(events::EventManager<events::kEventCapacity>& manager);
 bool Request(const Settings& config, const char* kind, const char* text, bool manual = false);
 bool RequestWithReceipt(const Settings& config, const char* kind, const char* text,
                         SpeechEventReceipt& receipt, bool manual = false, events::Token token = {});
+bool RequestDrowsyReply(const Settings& config, uint32_t now, events::Token parent);
 bool IsBusy(); // Queued/generating/playing voice; used for scene ordering.
 uint8_t SleepSoundPlaying(); // 0=none, 1=snore, 2=sleep talk; actual playback.
 void Cancel(); // Invalidate a stale nap voice, not a greeting or conversation.

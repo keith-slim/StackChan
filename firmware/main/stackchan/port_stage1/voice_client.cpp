@@ -6,6 +6,7 @@ namespace { SpeechController speech_manager; }
 bool BindLifecycle(events::EventManager<events::kEventCapacity>& manager) { return speech_manager.BindLifecycle(manager); }
 bool Request(const Settings& config, const char* kind, const char* text, bool manual) { return speech_manager.Request(config, kind, text, manual); }
 bool RequestWithReceipt(const Settings& config, const char* kind, const char* text, SpeechEventReceipt& receipt, bool manual, events::Token token) { return speech_manager.RequestWithReceipt(config, kind, text, receipt, manual, token); }
+bool RequestDrowsyReply(const Settings& config, uint32_t now, events::Token parent) { return speech_manager.RequestDrowsyReply(config, now, parent); }
 bool IsBusy() { return speech_manager.IsBusy(); }
 uint8_t SleepSoundPlaying() { return speech_manager.SleepSoundPlaying(); }
 void Cancel() { speech_manager.Cancel(); }

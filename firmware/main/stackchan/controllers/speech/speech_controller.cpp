@@ -122,6 +122,11 @@ bool SpeechController::Request(const Settings& config, const char* kind, const c
         return RequestManaged(drowsy_reply_, config, kind, text, manual, GetHAL().millis());
     return RequestTracked(config, kind, text, manual, nullptr);
 }
+bool SpeechController::RequestDrowsyReply(const Settings& config, uint32_t now, events::Token parent) {
+    if (!parent || !lifecycle_ || !lifecycle_->IsRunning(parent) || quiet_mode::Active()) return false;
+    return RequestManaged(drowsy_reply_, config, "drowsy_reply", "……起きてるよ。",
+                          false, now, nullptr, false, parent, &drowsy_reply_token_, events::Dependency::Concurrent);
+}
 Activity SpeechController::CurrentActivity() {
     // PCM/transport ownership may already be released on Application's task,
     // but the UI lifecycle has not necessarily observed the terminal receipt.
@@ -158,6 +163,8 @@ bool SpeechController::RequestFollowup(const Settings& config, const char* text)
     return true;
 }
 void SpeechController::Reset() {
+    if (lifecycle_ && drowsy_reply_token_) lifecycle_->Cancel(drowsy_reply_token_, GetHAL().millis());
+    drowsy_reply_token_ = {};
     CancelFollowup("reset");
     Application::GetInstance().DiscardSleepTranscript(active_sleep_receipt);
     active_sleep_receipt.reset();
@@ -173,6 +180,10 @@ void SpeechController::Reset() {
     monologue_enabled = false;
 }
 void SpeechController::SceneChanged(Phase phase, uint32_t now) {
+    if (phase != Phase::NapDrowsy && drowsy_reply_token_) {
+        if (lifecycle_) lifecycle_->Cancel(drowsy_reply_token_, now);
+        drowsy_reply_token_ = {};
+    }
     pending_scene = Kind::None;
     pending_scene_parent = {};
     scene_greeting_token = {};
@@ -229,6 +240,8 @@ void SpeechController::LeaveNap() {
     next_snore_at.Clear(); next_talk_at.Clear();
 }
 void SpeechController::Quiet() {
+    if (lifecycle_ && drowsy_reply_token_) lifecycle_->Cancel(drowsy_reply_token_, GetHAL().millis());
+    drowsy_reply_token_ = {};
     // Morning, bedtime and explicit touch greetings are not background speech.
     if (pending_scene == Kind::Timer) { pending_scene = Kind::None; pending_scene_parent = {}; }
     next_snore_at.Clear(); next_talk_at.Clear();

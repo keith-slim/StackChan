@@ -5,6 +5,7 @@
 #include "listening_nod.h"
 #include "avatar_config.h"
 #include "voice_client.h"
+#include "quiet_mode.h"
 #include "scene_motion_controller.h"
 #include <stackchan/stackchan.h>
 #include <stackchan/avatar/face_snapshot.h>
@@ -176,7 +177,7 @@ private:
 class SleepController {
 public:
     void ResetYawn() { sleep_yawn_return_started = false; }
-    void ResetDoze() { nap_doze_step = 0; }
+    void ResetDoze() { nap_doze_step = 0; nap_doze_at = 0; nap_reply_pending = false; nap_reply_retry.Clear(); }
     void ResetWake() { wake_step = 0; }
     void SetOrigin(uitk::Vector2i origin) { sleep_home_origin = origin; }
     uitk::Vector2i Origin() const { return sleep_home_origin; }
@@ -200,29 +201,48 @@ public:
         if (motion.isModifyLocked() || sc.avatar().isModifyLocked()) return;
         auto& pitch = motion.pitchServo();
         const auto limit = pitch.getAngleLimit();
-        if ((nap_doze_step == 0 && elapsed >= 5800 && elapsed < 6500) ||
-            (nap_doze_step == 2 && elapsed >= 10700 && elapsed < 11400)) {
-            if (!pitch.tryGetCurrentAngle(nap_doze_pitch)) return;
-            pitch.moveWithDuration(std::clamp(nap_doze_pitch - 45, limit.x, limit.y), 380, now, event);
-            ++nap_doze_step;
-        } else if (nap_doze_step == 1 && elapsed >= 6360) {
+        // Deadlines are phase-relative, but the return is relative to actual
+        // admission. A missed/failed first dip never blocks the second one.
+        if (nap_doze_step == 0 && elapsed >= 5800) {
+            if (elapsed >= 9700) nap_doze_step = 2;
+            else if (pitch.tryGetCurrentAngle(nap_doze_pitch)) {
+                pitch.moveWithDuration(std::clamp(nap_doze_pitch - 45, limit.x, limit.y), 380, now, event);
+                nap_doze_at = elapsed;
+                nap_doze_step = 1;
+            }
+        } else if (nap_doze_step == 1 && elapsed - nap_doze_at >= 560) {
             nap_doze_step = 2;
+            nap_doze_at = elapsed;
             pitch.moveWithDuration(nap_doze_pitch, 270, now, event);
             sc.avatar().setEmotion(avatar::Emotion::Surprise);
             constexpr unsigned kDrowsyReplyChancePercent = 20;
-            if (const auto* config = voice::Current();
-                config && !voice::IsBusy() && esp_random() % 100 < kDrowsyReplyChancePercent) {
-                voice::Request(*config, "drowsy_reply", "……起きてるよ。");
+            nap_reply_pending = !quiet_mode::Active() && esp_random() % 100 < kDrowsyReplyChancePercent;
+        } else if (nap_doze_step == 2 && elapsed >= 10700) {
+            if (elapsed >= 14500) nap_doze_step = 3;
+            else if (pitch.tryGetCurrentAngle(nap_doze_pitch)) {
+                pitch.moveWithDuration(std::clamp(nap_doze_pitch - 45, limit.x, limit.y), 380, now, event);
+                nap_doze_at = elapsed;
+                nap_doze_step = 3;
             }
-        } else if (nap_doze_step >= 2 && nap_doze_step < 4 && elapsed >= 11400) {
+        }
+        if (nap_doze_step == 3 && (elapsed >= 14500 || elapsed - nap_doze_at >= 700)) {
             nap_doze_step = 4;
             sc.avatar().setEmotion(avatar::Emotion::Sleepy);
             const int target = sleep_home_origin.y + (Home(motion).y - sleep_home_origin.y) * 2 / 3;
             const uint32_t remain = kNapDrowsyMs > elapsed + 300 ? kNapDrowsyMs - elapsed - 300 : 300;
             pitch.moveWithDuration(target, remain, now, event);
         }
-        if (nap_doze_step == 2 && elapsed >= 7200 && sc.avatar().getEmotion() == avatar::Emotion::Surprise)
+        if (nap_doze_step == 2 && elapsed - nap_doze_at >= 840 &&
+            sc.avatar().getEmotion() == avatar::Emotion::Surprise)
             sc.avatar().setEmotion(avatar::Emotion::Sleepy);
+        if (nap_reply_pending) {
+            if (quiet_mode::Active() || elapsed >= 14500) nap_reply_pending = false;
+            else if ((!nap_reply_retry.Armed() || nap_reply_retry.Due(now)) && !voice::IsBusy()) {
+                nap_reply_retry.Arm(now, 500);
+                if (const auto* config = voice::Current())
+                    if (voice::RequestDrowsyReply(*config, now, event)) nap_reply_pending = false;
+            }
+        }
     }
     void TickSleepYawn(StackChan& sc, uint32_t elapsed, uint32_t now, bool motion_held, events::Token event = {}) {
         if (motion_held || sleep_yawn_return_started || elapsed < 1200) return;
@@ -264,6 +284,9 @@ private:
     uitk::Vector2i sleep_home_origin{0, 0};
     bool sleep_yawn_return_started = false;
     uint8_t nap_doze_step = 0;
+    uint32_t nap_doze_at = 0;
+    bool nap_reply_pending = false;
+    events::EventScheduler::Deadline nap_reply_retry;
     int nap_doze_pitch = 0;
     uint8_t wake_step = 0;
 };

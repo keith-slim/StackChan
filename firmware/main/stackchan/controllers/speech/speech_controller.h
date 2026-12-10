@@ -8,6 +8,7 @@ public:
     bool BindLifecycle(LifecycleManager& manager);
     bool Request(const Settings& config, const char* kind, const char* text, bool manual = false);
     bool RequestWithReceipt(const Settings& config, const char* kind, const char* text, SpeechEventReceipt& receipt, bool manual = false, events::Token token = {}) { return RequestTracked(config, kind, text, manual, &receipt, true, token); }
+    bool RequestDrowsyReply(const Settings& config, uint32_t now, events::Token parent);
     bool IsBusy();
     uint8_t SleepSoundPlaying();
     void Cancel();
@@ -45,6 +46,7 @@ private:
     SnoreEvent snore_;
     DreamRemarkEvent dream_remark_;
     DrowsyReplyEvent drowsy_reply_;
+    events::Token drowsy_reply_token_;
     VoiceTestEvent voice_test_;
     bool RequestTracked(const Settings& config, const char* kind, const char* text, bool manual,
                         SpeechEventReceipt* receipt, bool log_rejection = true, events::Token token = {});
