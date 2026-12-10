@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <vector>
 #include <string>
+#include <iterator>
 
 using namespace stackchan::rtp_jpeg;
 int main() {
@@ -59,6 +60,22 @@ int main() {
     assert(received==scan.size() && calls>1);
     calls=0;
     assert(!Packetize(frame,meta,123,9002,seq,[&](const uint8_t*,size_t){++calls;return false;}));
+    assert(calls==1);
+    // The synthetic fixture uses 4:2:0. Change the SOF luma sampling
+    // byte to 2x1 and verify the existing RFC2435 type-0 path.
+    const uint8_t sof_marker[]={0xff,0xc0,0x00,0x11};
+    auto sof=std::search(jpeg.begin(),jpeg.end(),std::begin(sof_marker),std::end(sof_marker));
+    assert(sof!=jpeg.end() && jpeg.end()-sof>=12 && sof[11]==0x22);
+    sof[11]=0x21;
+    assert(Parse(jpeg.data(),jpeg.size(),16,16,frame));
+    assert(frame.type==0 && frame.size==20);
+    calls=0;
+    assert(Packetize(frame,meta,123,9003,seq,[&](const uint8_t* p,size_t n) {
+        ++calls;
+        assert(p[24]==0 && p[25]==255 && n==160+frame.size);
+        assert(std::memcmp(p+32,frame.tables.data(),128)==0);
+        return true;
+    }));
     assert(calls==1);
     std::puts("RTP/JPEG packetizer tests passed");
 }

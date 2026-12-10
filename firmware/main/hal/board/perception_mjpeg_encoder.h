@@ -75,17 +75,27 @@ public:
         if(size<=0 || static_cast<size_t>(size)>output_capacity_ ||
            !rtp_jpeg::Parse(output_.get(),size,width,height,frame))
             return Failure("jpeg_rfc2435");
+        if(Use422(width,height,format) && frame.type!=0) {
+            frame={};
+            return Failure("jpeg_sampling");
+        }
         return nullptr;
     }
 
 private:
+    // Isolated trial: only native QVGA packed YUV422 input.
+    // Leave VGA and RGB on the previously tested 4:2:0 configuration.
+    static constexpr bool Use422(int width,int height,uint32_t format) {
+        return width==320 && height==240 &&
+            (format==rtp::kYuyv || format==rtp::kUyvy);
+    }
     static constexpr uint32_t kInternal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     bool Open(int width,int height,uint32_t format,int quality) {
         jpeg_enc_config_t cfg=DEFAULT_JPEG_ENC_CONFIG();
         cfg.width=width; cfg.height=height;
         cfg.src_type=format==rtp::kUyvy?JPEG_PIXEL_FORMAT_CbYCrY:
                      format==rtp::kYuyv?JPEG_PIXEL_FORMAT_YCbYCr:JPEG_PIXEL_FORMAT_RGB888;
-        cfg.subsampling=JPEG_SUBSAMPLE_420;
+        cfg.subsampling=Use422(width,height,format)?JPEG_SUBSAMPLE_422:JPEG_SUBSAMPLE_420;
         cfg.quality=static_cast<uint8_t>(quality);
         // The dual-task codec is deliberately disabled.
         cfg.task_enable=false;
@@ -93,8 +103,8 @@ private:
         if(jpeg_enc_open(&cfg,&opened)!=JPEG_ERR_OK || !opened) return false;
         encoder_=opened;
         width_=width; height_=height; format_=format; quality_=quality;
-        ESP_LOGI("PerceptionStream","[TRACK_JPEG_MODE] mode=0 width=%d height=%d internal=%u largest=%u",
-            width,height,static_cast<unsigned>(heap_caps_get_free_size(kInternal)),
+        ESP_LOGI("PerceptionStream","[TRACK_JPEG_MODE] mode=0 sub=%u width=%d height=%d internal=%u largest=%u",
+            Use422(width,height,format)?422u:420u,width,height,static_cast<unsigned>(heap_caps_get_free_size(kInternal)),
             static_cast<unsigned>(heap_caps_get_largest_free_block(kInternal)));
         return true;
     }
