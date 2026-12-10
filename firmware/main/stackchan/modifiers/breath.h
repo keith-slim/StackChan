@@ -6,104 +6,52 @@
 #pragma once
 #include "../modifiable.h"
 #include "../port_stage1/port_stage1.h"
+#include "../events/core/event_scheduler.h"
 #include <hal/hal.h>
 #include <cstdint>
 #include <cmath>
 
 namespace stackchan {
-
-/**
- * @brief
- *
- */
 class BreathModifier : public Modifier {
 public:
-    /**
-     * @param destroyAfterMs 持续时间（0 为永久）
-     * @param amplitude 呼吸幅度，单位像素
-     * @param breathCycleMs 呼吸一次的周期（吸+呼）
-     * @param updateIntervalMs 更新间隔
-     */
     BreathModifier(uint32_t destroyAfterMs = 0, int amplitude = 16, uint32_t breathCycleMs = 6600,
                    uint32_t updateIntervalMs = 600)
-        : _amplitude(amplitude), _breath_cycle_ms(breathCycleMs), _update_interval_ms(updateIntervalMs)
-    {
-        _start_tick = GetHAL().millis();
-        if (destroyAfterMs > 0) {
-            _destroy_at   = _start_tick + destroyAfterMs;
-            _has_lifetime = true;
-        }
+        : amplitude_(amplitude), cycle_ms_(breathCycleMs ? breathCycleMs : 1), interval_ms_(updateIntervalMs) {
+        last_tick_ = GetHAL().millis();
+        if (destroyAfterMs) lifetime_.Arm(last_tick_, destroyAfterMs);
+        next_.Arm(last_tick_, interval_ms_);
     }
-
-    void _update(Modifiable& stackchan) override
-    {
-        // Stage-1 saves/restores face positions. Do not advance the relative
-        // breathing offset while its absolute pose animation owns the face.
-        if (!stackchan.hasAvatar() || (stage1::IsAutonomousSceneActive() || stage1::IsConversationFaceActive())) return;
-
-        uint32_t now = GetHAL().millis();
-
-        // 销毁逻辑
-        if (_has_lifetime && now >= _destroy_at) {
-            reset_position(stackchan.avatar());  // 销毁前复位
+    void onFaceTakeover(Modifiable& sc) override {
+        if (sc.hasAvatar()) Apply(sc, 0);
+    }
+    void _update(Modifiable& sc) override {
+        if (!sc.hasAvatar()) return;
+        const uint32_t now = GetHAL().millis();
+        if (lifetime_.Due(now)) {
+            Apply(sc, 0);
             requestDestroy();
             return;
         }
-
-        if (now - _last_update_tick < _update_interval_ms) {
-            return;
-        }
-        _last_update_tick = now;
-
-        // 使用正弦波计算偏移量
-        // (now - _start_tick) / cycle 得到进度，乘以 2PI 传给 sin
-        float phase   = (float)((now - _start_tick) % _breath_cycle_ms) / _breath_cycle_ms;
-        float sin_val = sinf(phase * 2.0f * M_PI);
-
-        // 计算当前偏移
-        int current_offset = static_cast<int>(sin_val * _amplitude);
-
-        // 应用增量偏移
-        apply_relative_offset(stackchan.avatar(), current_offset);
+        const bool blocked = sc.avatar().isModifyLocked() || stage1::IsAutonomousSceneActive() ||
+                             stage1::IsConversationFaceActive();
+        if (blocked) Apply(sc, 0);
+        if (!next_.Due(now)) return;
+        next_.Arm(now, interval_ms_);
+        // Preserve the cycle across the 32-bit tick rollover.
+        phase_ms_ = static_cast<uint32_t>((static_cast<uint64_t>(phase_ms_) + (now - last_tick_)) % cycle_ms_);
+        last_tick_ = now;
+        if (blocked) return;
+        const float phase = static_cast<float>(phase_ms_) / cycle_ms_;
+        Apply(sc, static_cast<int>(sinf(phase * 2.0f * M_PI) * amplitude_));
     }
-
 private:
-    void apply_relative_offset(avatar::Avatar& avatar, int new_offset)
-    {
-        // 计算本次需要移动的差值
-        int delta = new_offset - _last_applied_offset;
-        if (delta == 0) return;
-
-        // 批量移动五官
-        move_component(avatar.leftEye(), delta);
-        move_component(avatar.rightEye(), delta);
-        move_component(avatar.mouth(), delta);
-
-        _last_applied_offset = new_offset;
+    static void Apply(Modifiable& sc, int offset) {
+        sc.avatar().leftEye().setBreathOffset(offset);
+        sc.avatar().rightEye().setBreathOffset(offset);
+        sc.avatar().mouth().setBreathOffset(offset);
     }
-
-    void move_component(avatar::Feature& comp, int delta_y)
-    {
-        auto pos = comp.getPosition();
-        pos.y += delta_y;
-        comp.setPosition(pos);
-    }
-
-    void reset_position(avatar::Avatar& avatar)
-    {
-        // 将偏移归零
-        apply_relative_offset(avatar, 0);
-    }
-
-    int _amplitude;
-    uint32_t _breath_cycle_ms;
-    uint32_t _update_interval_ms;
-    uint32_t _start_tick       = 0;
-    uint32_t _last_update_tick = 0;
-    uint32_t _destroy_at       = 0;
-    bool _has_lifetime         = false;
-
-    int _last_applied_offset = 0;  // 记录上一次应用的偏移量，用于增量更新
+    int amplitude_;
+    uint32_t cycle_ms_, interval_ms_, last_tick_ = 0, phase_ms_ = 0;
+    events::EventScheduler::Deadline next_, lifetime_;
 };
-
-}  // namespace stackchan
+} // namespace stackchan

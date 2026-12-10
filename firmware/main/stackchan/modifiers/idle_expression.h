@@ -7,6 +7,7 @@
 #include "../modifiable.h"
 #include "../port_stage1/port_stage1.h"
 #include "../events/core/controller_events.h"
+#include "../events/core/event_scheduler.h"
 #include "../utils/random.h"
 #include <smooth_ui_toolkit.hpp>
 #include <hal/hal.h>
@@ -23,7 +24,7 @@ public:
     IdleExpressionModifier(uint32_t interval_min = 2000, uint32_t interval_max = 6000)
         : _interval_min(interval_min), _interval_max(interval_max)
     {
-        _next_tick = GetHAL().millis() + 500;
+        _next_tick.Arm(GetHAL().millis(), 500);
     }
 
     void _update(Modifiable& stackchan) override
@@ -33,7 +34,7 @@ public:
         }
 
         uint32_t now = GetHAL().millis();
-        if (now < _next_tick) {
+        if (!_next_tick.Due(now)) {
             return;
         }
 
@@ -48,7 +49,7 @@ public:
 
         // 计算下一次触发时间
         uint32_t delay = Random::getInstance().getInt(_interval_min, _interval_max);
-        _next_tick     = now + delay;
+        _next_tick.Arm(now, delay);
     }
 
 private:
@@ -95,7 +96,7 @@ private:
 
     uint32_t _interval_min;
     uint32_t _interval_max;
-    uint32_t _next_tick = 0;
+    events::EventScheduler::Deadline _next_tick;
 };
 
 }  // namespace stackchan

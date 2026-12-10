@@ -9,6 +9,7 @@
 #include <smooth_ui_toolkit.hpp>
 #include <hal/hal.h>
 #include "../speech_mouth.h"
+#include "../events/core/event_scheduler.h"
 #include "../port_stage1/port_stage1.h"
 #include <cstdint>
 
@@ -28,16 +29,15 @@ public:
 
         // 销毁计时
         if (destroyAfterMs > 0) {
-            _destroy_at   = now + destroyAfterMs;
-            _has_lifetime = true;
+            _destroy_at.Arm(now, destroyAfterMs);
         }
 
         // 嘴巴计时
-        _next_mouth_tick = now + _mouth_interval_ms;
+        _next_mouth_tick.Arm(now, _mouth_interval_ms);
 
         // 动作计时
         if (_enable_motion) {
-            _next_motion_tick = now + Random::getInstance().getInt(1000, 2000);
+            _next_motion_tick.Arm(now, Random::getInstance().getInt(1000, 2000));
         }
 
         _need_get_prev_angles = true;
@@ -52,7 +52,7 @@ public:
         uint32_t now = GetHAL().millis();
 
         // 检查销毁逻辑
-        if (_has_lifetime && now >= _destroy_at) {
+        if (_destroy_at.Due(now)) {
             stackchan.avatar().mouth().setWeight(0);  // 闭嘴
             requestDestroy();
             return;
@@ -62,15 +62,15 @@ public:
         // StackChan speech, while legacy callers retain timed animation.
         if (_follow_pcm) {
             if (stage1::AcquireDisplayFace()) stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
-        } else if (now >= _next_mouth_tick) {
-            _next_mouth_tick = now + _mouth_interval_ms;
+        } else if (_next_mouth_tick.Due(now)) {
+            _next_mouth_tick.Arm(now, _mouth_interval_ms);
             animate_mouth(stackchan.avatar());
         }
 
         // 身体微动动作
-        if (_enable_motion && now >= _next_motion_tick) {
+        if (_enable_motion && _next_motion_tick.Due(now)) {
             // 随机下一个动作的时间 (1.5s ~ 2.5s)
-            _next_motion_tick = now + Random::getInstance().getInt(1500, 2500);
+            _next_motion_tick.Arm(now, Random::getInstance().getInt(1500, 2500));
             perform_subtle_speaking_motion(stackchan);
         }
     }
@@ -136,12 +136,9 @@ private:
     const int _close_max_weight = 20;
 
     // 计时状态
-    uint32_t _destroy_at       = 0;
-    uint32_t _next_mouth_tick  = 0;
-    uint32_t _next_motion_tick = 0;
+    events::EventScheduler::Deadline _destroy_at, _next_mouth_tick, _next_motion_tick;
     uint32_t _mouth_interval_ms;
 
-    bool _has_lifetime         = false;
     bool _enable_motion        = false;
     bool _follow_pcm            = false;
     bool _is_mouth_open        = false;

@@ -59,10 +59,11 @@ DefaultEyes::~DefaultEyes()
 void DefaultEyes::setPosition(const Vector2i& position)
 {
     Element::setPosition(position);
+    const auto presented = presentationPosition();
 
     auto pos_x = _is_left_eye ? _eye_pos.x : -_eye_pos.x;
-    pos_x += map_range(_position.x, -100, 100, _eye_min_offset.x, _eye_max_offset.x);
-    auto pos_y = _eye_pos.y + map_range(_position.y, -100, 100, _eye_min_offset.y, _eye_max_offset.y);
+    pos_x += map_range(presented.x, -100, 100, _eye_min_offset.x, _eye_max_offset.x);
+    auto pos_y = _eye_pos.y + map_range(presented.y, -100, 100, _eye_min_offset.y, _eye_max_offset.y);
 
     _container->setPos(pos_x, pos_y);
     _eyelid->setY(_eyelid_offset_y);
@@ -72,7 +73,7 @@ void DefaultEyes::setWeight(int weight)
 {
     Feature::setWeight(weight);
 
-    const int opening = map_range(_weight, 0, 100, 0, static_cast<int>(_eyelid->getHeight()));
+    const int opening = map_range(presentationWeight(), 0, 100, 0, static_cast<int>(_eyelid->getHeight()));
     // S3 smile: a rounded lower eyelid forms a symmetric upward arch.
     _eyelid_offset_y = _smiling ? opening / 3 : -opening;
 
