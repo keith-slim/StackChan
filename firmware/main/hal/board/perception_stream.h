@@ -2,6 +2,7 @@
 #include "stackchan_camera.h"
 #include "perception_diagnostics.h"
 #include "perception_capture_prefetch.h"
+#include "perception_capture_policy.h"
 #include "perception_mjpeg_encoder.h"
 #include "perception_retry_wait.h"
 #include "rtp_pacer.h"
@@ -62,7 +63,8 @@ private:
     // Bounded contexts, indexed by wire frame ID, never FIFO guesses.
     std::array<Context, stackchan::perception_rate::kContextCount> contexts_{};
     unsigned immediate_turns_ = 0;
-    bool loan_disabled_ = false; // per conversation
+    stackchan::perception_capture::LoanRetry loan_retry_;
+    bool ReleaseLoan();
     int fd_ = -1;
     uint32_t session_ = 0, sequence_ = 0, timestamp_offset_ = 0;
     std::string last_monitor_;
@@ -73,7 +75,7 @@ private:
     stackchan::rtp_jpeg::Frame prepared_jpeg_{};
     stackchan::perception_transport::Stage stage_ = stackchan::perception_transport::Stage::Empty;
     void ClearPrepared() {
-        mjpeg_raw_.ReleaseBorrowed();
+        ReleaseLoan();
         prepared_ = {};
         prepared_jpeg_ = {};
         stage_ = stackchan::perception_transport::Stage::Empty;

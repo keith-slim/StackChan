@@ -33,4 +33,36 @@ constexpr int64_t PoseTime(int64_t queued_us, int64_t dequeued_us) {
     // Compensation removes only motion after that conservative boundary.
     return RecentQueue(dequeued_us,queued_us) ? dequeued_us : -1;
 }
+// Owner-task only: transient DQBUF/freshness failures may retry a loan.
+// A failed QBUF is not transient: preserve the driver's idle-only recovery.
+class LoanRetry {
+public:
+    static constexpr int64_t kInitialUs=2000000;
+    static constexpr int64_t kMaxUs=16000000;
+    constexpr bool Waiting() const { return retry_us_>=0; }
+    constexpr bool ProbeDue(int64_t now) const {
+        return !blocked_ && Waiting() && now>=retry_us_;
+    }
+    constexpr bool Allow(int64_t now) const {
+        return !blocked_ && (!Waiting() || ProbeDue(now));
+    }
+    constexpr int64_t Failed(int64_t now) {
+        if(blocked_) return 0;
+        const auto delay=delay_us_;
+        retry_us_=now+delay;
+        if(delay_us_<kMaxUs) delay_us_*=2;
+        return delay;
+    }
+    constexpr void Block() { blocked_=true; retry_us_=-1; }
+    // Confirm recovery only when an actual loan has been returned safely.
+    constexpr bool Returned() {
+        if(blocked_) return false;
+        const bool recovered=Waiting();
+        *this={};
+        return recovered;
+    }
+private:
+    int64_t retry_us_=-1, delay_us_=kInitialUs;
+    bool blocked_=false;
+};
 } // namespace stackchan::perception_capture

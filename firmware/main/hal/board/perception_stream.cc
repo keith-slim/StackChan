@@ -51,7 +51,7 @@ void PerceptionStream::Close()
     ClearPrepared();
     mjpeg_encoder_.Reset();
     mjpeg_raw_ = {};
-    loan_disabled_ = false;
+    loan_retry_ = {};
     contexts_ = {};
     last_monitor_.clear();
     last_capture_us_ = -1;
@@ -59,6 +59,19 @@ void PerceptionStream::Close()
     immediate_turns_ = 0;
     previous_capture_ = {};
     large_gate_ = {};
+}
+
+bool PerceptionStream::ReleaseLoan()
+{
+    const bool borrowed=mjpeg_raw_.HasBorrowed();
+    const bool returned=mjpeg_raw_.ReleaseBorrowed();
+    if(!returned) {
+        loan_retry_.Block();
+        ESP_LOGW(kTag,"[TRACK_DVP_LOAN] blocked=qbuf");
+    } else if(borrowed && loan_retry_.Returned()) {
+        ESP_LOGI(kTag,"[TRACK_DVP_LOAN] recovered=1");
+    }
+    return returned;
 }
 
 void PerceptionStream::Fail()
@@ -193,10 +206,10 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
     // Any early exit other than a staged raw capture returns the DMA loan.
     // Copied fallback buffers are retained for reuse.
     struct ReleaseUnstaged {
-        StackChanCamera::RawFrame& raw;
+        PerceptionStream& owner;
         const Stage& stage;
-        ~ReleaseUnstaged() { if (stage != Stage::Captured) raw.ReleaseBorrowed(); }
-    } release_unstaged{raw, stage_};
+        ~ReleaseUnstaged() { if (stage != Stage::Captured) owner.ReleaseLoan(); }
+    } release_unstaged{*this, stage_};
     stackchan::rtp_jpeg::Frame compressed;
     const auto eligible = [&](const Context& frame) {
         return !stop_requested.load(std::memory_order_acquire) &&
@@ -231,8 +244,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                         jpeg_timing.copy_us,jpeg_timing.reuse,!failure,jpeg_timing.mode,jpeg_timing.fallback);
             if(failure) ESP_LOGW(kTag,"[TRACK_JPEG] n=%lu q=%d enc=%lu result=%s",
                 context.frame,context.quality,encode_ms,failure);
-            const bool returned = raw.ReleaseBorrowed();
-            if (!returned) loan_disabled_ = true;
+            const bool returned = ReleaseLoan();
             if (failure || !returned || !eligible(context) || !fresh(context)) {
                 ClearPrepared();
                 context.camera.result = diag.stop = failure ? failure :
@@ -252,6 +264,15 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
         ClearPrepared();
     } else {
         auto previous = previous_capture_;
+        const bool probe=loan_retry_.ProbeDue(esp_timer_get_time()) && !camera.RecoveryPending();
+        if(probe && prefetch_.Active()) {
+            // Never interrupt an in-flight capture. Join the copied producer
+            // at a frame boundary and discard its completed slot before a loan.
+            if(prefetch_.Busy() && !prefetch_.Ready()) return SendResult::Waiting;
+            prefetch_.Close();
+            prefetch_policy_={};
+            previous={}; previous_capture_={};
+        }
         bool captured=false;
         if(prefetch_.Ready()) {
             const bool compatible=prefetch_policy_.SamePolicy(context) && eligible(context);
@@ -281,14 +302,23 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 stackchan::perception_capture::RecentQueue(context.started_us,previous.camera.requeued_us);
             const auto previous_us = same_policy && recent_queue
                 ? previous.camera.capture_started_us : -1;
-            if (!camera.CaptureRaw(raw,&context.camera,previous_us,false,
-                                   !loan_disabled_ && !prefetch_.Active())) {
-                if (context.camera.zero_copy && !loan_disabled_) {
-                    loan_disabled_ = true;
-                    ESP_LOGW(kTag,"[TRACK_DVP_LOAN] fallback=copy result=%s",context.camera.result);
+            const bool allow_loan=loan_retry_.Allow(context.started_us) &&
+                !prefetch_.Active() && !camera.RecoveryPending();
+            if (!camera.CaptureRaw(raw,&context.camera,previous_us,false,allow_loan)) {
+                if (camera.RecoveryPending() || std::strcmp(context.camera.result,"camera_qbuf")==0) {
+                    loan_retry_.Block();
+                } else if(context.camera.zero_copy || probe) {
+                    const auto retry=loan_retry_.Failed(esp_timer_get_time());
+                    if(context.camera.zero_copy)
+                        ESP_LOGW(kTag,"[TRACK_DVP_LOAN] fallback=copy result=%s retry_ms=%lu",
+                            context.camera.result,static_cast<unsigned long>(retry/1000));
                 }
                 diag.stop = context.camera.result; return SendResult::CaptureFailed;
             }
+            // The driver may decline a loan (e.g. changed format or recovery
+            // guard). Keep copy fallback and back off without restarting it
+            // on every frame. A real loan is confirmed at QBUF, not DQBUF.
+            if(probe && !raw.HasBorrowed()) loan_retry_.Failed(esp_timer_get_time());
         }
         if (context.camera.image_started_us >= 0 &&
             context.camera.image_started_us < context.started_us)

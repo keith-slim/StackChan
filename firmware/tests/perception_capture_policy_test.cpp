@@ -29,4 +29,24 @@ int main() {
     assert(PoseTime(start, start + 150001) == -1);
     assert(PoseTime(-1, start) == -1);
     assert(PoseTime(start, start - 1) == -1);
+    LoanRetry retry;
+    assert(retry.Allow(start) && !retry.Waiting() && !retry.ProbeDue(start));
+    assert(retry.Failed(start)==2000000);
+    assert(!retry.Allow(start+1999999));
+    assert(retry.ProbeDue(start+2000000));
+    assert(retry.Failed(start+2000000)==4000000);
+    assert(!retry.Allow(start+5999999));
+    assert(retry.ProbeDue(start+6000000));
+    assert(retry.Failed(start+6000000)==8000000);
+    assert(retry.Failed(start+14000000)==16000000);
+    assert(retry.Failed(start+30000000)==16000000);
+    assert(retry.ProbeDue(start+46000000));
+    assert(retry.Returned());
+    assert(!retry.Waiting() && retry.Allow(start+46000000));
+    assert(retry.Failed(start+46000000)==2000000);
+    retry.Block();
+    assert(!retry.Allow(start+100000000) && !retry.ProbeDue(start+100000000));
+    assert(!retry.Returned() && retry.Failed(start+100000000)==0);
+    retry={};
+    assert(retry.Allow(start) && !retry.Returned());
 }
