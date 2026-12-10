@@ -5,6 +5,8 @@
 #include <esp_timer.h>
 #include <memory>
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include "perception_jpeg_memory_policy.h"
 
 namespace stackchan::perception {
@@ -109,7 +111,11 @@ public:
         for(unsigned attempt=0;attempt<2;++attempt) {
             int size=0;
             const auto process_start=esp_timer_get_time();
-            const bool encoded=Process(input,bytes,size);
+            bool encoded;
+            {
+                EncodePriority priority(width==320 && height==240);
+                encoded=Process(input,bytes,size);
+            }
             timing.process_us+=Elapsed(process_start);
             const auto parse_start=esp_timer_get_time();
             const bool parsed=encoded && size>0 && static_cast<size_t>(size)<=output_capacity_ &&
@@ -134,8 +140,24 @@ public:
     }
 
 private:
+    // Keep the conversation worker below servo/audio output (4), Opus (5)
+    // and input (8). Only the synchronous codec call is boosted; capture,
+    // allocation, network, parsing and all other work retain priority 2.
+    class EncodePriority {
+    public:
+        explicit EncodePriority(bool qvga) : previous_(uxTaskPriorityGet(nullptr)),
+            changed_(qvga && previous_ == 2) {
+            if(changed_) vTaskPrioritySet(nullptr,3);
+        }
+        ~EncodePriority() { if(changed_) vTaskPrioritySet(nullptr,previous_); }
+        EncodePriority(const EncodePriority&)=delete;
+        EncodePriority& operator=(const EncodePriority&)=delete;
+    private:
+        UBaseType_t previous_;
+        bool changed_;
+    };
     // A/B trial: the internal staging path reduced measured throughput.
-    // Keep mono encoding and PSRAM alignment for the isolated trial.
+    // Isolated scheduling trial: mono only, original PSRAM alignment.
     static constexpr bool kEnableInternalBlock=false;
     enum Mode : unsigned { Mono=0, Block=2 };
     static constexpr uint32_t kInternal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
@@ -213,7 +235,7 @@ private:
         if(reused) return true;
         buffer.reset(); current=0;
         constexpr uint32_t caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
-        buffer.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(64,required,caps)));
+        buffer.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(16,required,caps)));
         if(!buffer) return false;
         current=required;
         return true;
