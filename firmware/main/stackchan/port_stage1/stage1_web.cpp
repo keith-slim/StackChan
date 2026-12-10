@@ -300,7 +300,7 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="settings-page" data-settings-page="sensors" hidden>
 <section class="card"><h2>LTR553・GC0308 モニター</h2>
 <p id="sensorLive" class="status" style="white-space:pre-wrap">読み込み中…</p>
-<small>監視は約5秒間隔。カメラ使用中は採取を見送ります。未取得・無効値は「—」。人物検知は直近結果であり同一画像の計測値ではありません。</small>
+<small>保存済みのLTR553測定・GC0308監視がONの項目のみ約5秒間隔で更新します。両方OFFの場合は自動更新を停止します。カメラ使用中は採取を見送ります。未取得・無効値は「—」。人物検知は直近結果であり同一画像の計測値ではありません。</small>
 </section>
 <form id="sensorSettings_ltr" class="card"><h2>LTR553（照度・近接）</h2><label class="check"><input id="sensor_ltr_enabled" type="checkbox">LTR553測定</label>
 <label>照度ゲイン<select id="sensor_als_gain"><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option><option value="48">48</option><option value="96">96</option></select></label>
@@ -1724,7 +1724,8 @@ const sensorEl=k=>document.getElementById('sensor_'+k);
 const sensorPage=document.querySelector('[data-settings-page="sensors"]');
 const sensorStatus=g=>document.getElementById('sensorStatus_'+g);
 const sensorButtons=g=>[document.getElementById('sensorSave_'+g),document.getElementById('sensorReload_'+g)];
-let sensorLoaded=false,sensorBusy=false,sensorLatest=null,sensorSaved=null;
+let sensorLoaded=false,sensorBusy=false,sensorLatest=null,sensorSaved=null,sensorPoll=null;
+function sensorMonitoring(){return !!(sensorSaved&&(sensorSaved.ltr_enabled||sensorSaved.camera_monitor));}
 function sensorSetBusy(busy){
  sensorBusy=busy;
  for(const group of Object.keys(sensorGroups))for(const button of sensorButtons(group))button.disabled=busy||!sensorLoaded;
@@ -1764,22 +1765,22 @@ function renderSensors(d,reloadGroup=null){
   v.resolution_rc===-11||v.resolution_rc===-16?'待機・カメラ空き待ち':'変更失敗 ('+v.resolution_rc+')';
  const resolutionText=actual===640?'640×480':actual===320?'320×240':'—';
  document.getElementById('sensorLive').textContent=[
-  '測定: '+(v.sampled_ms>0?((v.age_ms/1000).toFixed(1)+'秒前'):'未取得'),
-  'LTR553: '+result(v.ltr_rc)+'　CH0 / CH1: '+value(v.ch0)+' / '+value(v.ch1),
-  '照度: '+(v.lux>=0?v.lux.toFixed(2)+' lx':'—')+'　測定ゲイン: '+value(v.als_gain,'倍')+' / '+value(v.als_ms,'ms')+'　近接: '+value(v.proximity)+'　飽和: '+flag(v.saturated)+'　近接判定: '+flag(v.near),
-  'GC0308: '+result(v.camera_rc)+'　'+resolutionText+(v.width===actual&&v.fps>0?' / '+v.fps+' fps':''),
+  '測定: '+(!sensorMonitoring()?'停止':v.sampled_ms>0?((v.age_ms/1000).toFixed(1)+'秒前'):'未取得'),
+  'LTR553: '+(c.ltr_enabled?result(v.ltr_rc)+'　CH0 / CH1: '+value(v.ch0)+' / '+value(v.ch1):'停止'),
+  ...(c.ltr_enabled?['照度: '+(v.lux>=0?v.lux.toFixed(2)+' lx':'—')+'　測定ゲイン: '+value(v.als_gain,'倍')+' / '+value(v.als_ms,'ms')+'　近接: '+value(v.proximity)+'　飽和: '+flag(v.saturated)+'　近接判定: '+flag(v.near)]:[]),
+  'GC0308: '+(c.camera_monitor?result(v.camera_rc)+'　'+resolutionText+(v.width===actual&&v.fps>0?' / '+v.fps+' fps':''):'監視停止　'+resolutionText),
   '解像度反映: '+resolutionStatus+'　送信上限: '+value(v.send_budget_ms,'ms')+'　鮮度: '+value(v.freshness_ms,'ms'),
   '対応: QVGA '+flag(v.qvga_supported)+' / VGA '+flag(v.vga_supported),
-  '平均 / 目標輝度: '+value(v.luma)+' / '+value(v.target)+'　AEC: '+flag(v.aec),
-  '露出: '+value(v.exposure,' lines')+'　グローバルゲイン: '+value(v.gain),
-  'プリ / ポストゲイン: '+value(v.pre_gain)+' / '+value(v.post_gain)+'　上限: '+value(v.pre_limit)+' / '+value(v.post_limit),
+  ...(c.camera_monitor?[
+   '平均 / 目標輝度: '+value(v.luma)+' / '+value(v.target)+'　AEC: '+flag(v.aec),
+   '露出: '+value(v.exposure,' lines')+'　グローバルゲイン: '+value(v.gain),
+   'プリ / ポストゲイン: '+value(v.pre_gain)+' / '+value(v.post_gain)+'　上限: '+value(v.pre_limit)+' / '+value(v.post_limit)
+  ]:[]),
   '設定反映: '+applied,
-  '直近人物検知: '+(v.vision_ms>0?'frame '+v.frame+' / '+(v.vision_age_ms/1000).toFixed(1)+'秒前 / 有効 '+flag(v.vision_valid)+' / 顔 '+flag(v.face)+' / 人体 '+flag(v.body):'—')
+  '直近人物検知: '+(sensorMonitoring()&&v.vision_ms>0?'frame '+v.frame+' / '+(v.vision_age_ms/1000).toFixed(1)+'秒前 / 有効 '+flag(v.vision_valid)+' / 顔 '+flag(v.face)+' / 人体 '+flag(v.body):'—')
  ].join('\n');
 }
-async function readSensors(reloadGroup=null){
- if(sensorBusy||(!reloadGroup&&(sensorPage.hidden||document.hidden)))return;
- sensorSetBusy(true);
+async function fetchSensors(reloadGroup=null){
  try{
   const r=await fetch('/api/stage1/sensors',{cache:'no-store'});
   if(!r.ok)throw Error('HTTP '+r.status);
@@ -1788,10 +1789,26 @@ async function readSensors(reloadGroup=null){
   if(reloadGroup)sensorStatus(reloadGroup).textContent='読込失敗: '+e.message;
   else if(!sensorLoaded)for(const group of Object.keys(sensorGroups))sensorStatus(group).textContent='読込失敗: '+e.message;
   else document.getElementById('sensorLive').textContent='監視値の読込失敗: '+e.message;
- }finally{sensorSetBusy(false);}
+ }
+}
+async function readSensors(reloadGroup=null){
+ if(sensorBusy)return;
+ if(reloadGroup){
+  // A user's action takes priority over polling. Wait for any in-flight GET
+  // before issuing the explicit read so stale responses cannot overtake it.
+  sensorSetBusy(true);
+  try{if(sensorPoll)await sensorPoll;await fetchSensors(reloadGroup);}
+  finally{sensorSetBusy(false);}
+  return;
+ }
+ if(sensorPoll||sensorPage.hidden||document.hidden|| (sensorLoaded&&!sensorMonitoring()))return;
+ const first=!sensorLoaded;
+ sensorPoll=fetchSensors();
+ try{await sensorPoll;}
+ finally{sensorPoll=null;if(first&&!sensorBusy)sensorSetBusy(false);}
 }
 document.getElementById('sensorUseCurrent').addEventListener('click',()=>{
- if(!sensorLoaded||!sensorLatest||sensorLatest.camera_rc!==0){sensorStatus('camera').textContent='正常なカメラ測定値がありません';return;}
+ if(!sensorLoaded||!sensorSaved.camera_monitor||!sensorLatest||sensorLatest.camera_rc!==0){sensorStatus('camera').textContent='正常なカメラ測定値がありません';return;}
  const map={target_y:'target',auto_exposure:'aec',exposure_lines:'exposure',global_gain:'gain',pre_limit:'pre_limit',post_limit:'post_limit'};
  for(const [key,source] of Object.entries(map)){const e=sensorEl(key),v=sensorLatest[source];if(v<0)continue;if(sensorChecks.has(key))e.checked=!!v;else e.value=String(v);}
  sensorSyncInputs();sensorStatus('camera').textContent='入力欄へコピーしました（未保存）';
@@ -1806,6 +1823,7 @@ for(const [group,keys] of Object.entries(sensorGroups)){
   for(const key of keys){const el=sensorEl(key),value=sensorValue(key);if(!Number.isInteger(value)||(!el.disabled&&!el.checkValidity())){status.textContent='入力値が不正です';return;}body[key]=value;}
   sensorSetBusy(true);
   try{
+   if(sensorPoll)await sensorPoll;
    const r=await fetch('/api/stage1/sensors',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
    if(!r.ok)throw Error('HTTP '+r.status+' '+await r.text());
    const d=await r.json();renderSensors(d);
