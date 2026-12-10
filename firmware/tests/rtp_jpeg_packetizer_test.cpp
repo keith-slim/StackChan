@@ -6,6 +6,19 @@
 
 using namespace stackchan::rtp_jpeg;
 int main() {
+    // Compare every four-byte combination of common scan/marker bytes to
+    // the original bytewise validator, including unaligned input and tails.
+    const uint8_t alphabet[]={0,0x55,0xff,0xd9,0xd0};
+    for(unsigned v=0;v<625;++v) {
+        uint8_t data[5]{}; unsigned n=v;
+        for(unsigned i=1;i<5;++i) { data[i]=alphabet[n%5]; n/=5; }
+        for(size_t len=0;len<=4;++len) {
+            bool expected=true;
+            for(size_t i=0;i<len;++i)
+                if(data[i+1]==0xff && (++i==len || data[i+1]!=0)) { expected=false; break; }
+            assert(ValidScan(data+1,len)==expected);
+        }
+    }
     // Synthetic baseline header with the four standard Huffman tables.
     // This fixture checks packetization, not image decode (server tests use Pillow).
     const std::string hex=

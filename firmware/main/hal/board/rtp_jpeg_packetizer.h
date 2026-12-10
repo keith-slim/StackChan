@@ -39,6 +39,18 @@ inline bool StandardHuffman(const uint8_t* p,size_t n,unsigned& mask) {
     }
     return true;
 }
+// Entropy-coded baseline JPEG permits only stuffed FF 00 bytes here.
+// Use libc's bounded search instead of a byte-at-a-time loop over PSRAM.
+inline bool ValidScan(const uint8_t* scan,size_t bytes) {
+    while(bytes) {
+        const auto* marker=static_cast<const uint8_t*>(std::memchr(scan,0xff,bytes));
+        if(!marker) return true;
+        const size_t remaining=bytes-static_cast<size_t>(marker-scan);
+        if(remaining<2 || marker[1]!=0) return false;
+        scan=marker+2; bytes=remaining-2;
+    }
+    return true;
+}
 inline bool Parse(const uint8_t* data,size_t bytes,int width,int height,Frame& result) {
     result={};
     if(!data || bytes<4 || bytes>kMaxScan || Get16(data)!=0xffd8 ||
@@ -80,8 +92,7 @@ inline bool Parse(const uint8_t* data,size_t bytes,int width,int height,Frame& r
                p[5]!=ids[2] || p[6]!=0x11 || p[7]!=0 || p[8]!=63 || p[9]!=0 ||
                bytes-pos<=2 || Get16(data+bytes-2)!=0xffd9) return false;
             f.scan=data+pos; f.size=bytes-pos-2;
-            for(size_t i=0;i<f.size;++i)
-                if(f.scan[i]==0xff && (++i==f.size || f.scan[i]!=0)) return false;
+            if(!ValidScan(f.scan,f.size)) return false;
             result=f; return true;
         } else if(!((marker>=0xe0 && marker<=0xef) || marker==0xfe)) {
             return false;
