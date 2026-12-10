@@ -241,7 +241,7 @@ PerceptionStream::SendResult PerceptionStream::Advance(StackChanCamera& camera, 
                 raw.format,context.quality,compressed,jpeg_timing);
             const auto encode_ms = static_cast<unsigned long>((esp_timer_get_time()-encode_start)/1000);
             stats_.Jpeg(context.quality,compressed.size,encode_ms,jpeg_timing.process_us,
-                        jpeg_timing.copy_us,jpeg_timing.reuse,!failure,jpeg_timing.mode,jpeg_timing.fallback);
+                        jpeg_timing.copy_us,jpeg_timing.reuse,!failure);
             if(failure) ESP_LOGW(kTag,"[TRACK_JPEG] n=%lu q=%d enc=%lu result=%s",
                 context.frame,context.quality,encode_ms,failure);
             const bool returned = ReleaseLoan();

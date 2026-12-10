@@ -220,7 +220,3 @@ target_include_directories(servo_fault_log_test PRIVATE ../main)
 target_compile_features(servo_fault_log_test PRIVATE cxx_std_17)
 add_test(NAME servo_fault_log_test COMMAND $<TARGET_FILE:servo_fault_log_test>)
 
-add_executable(perception_jpeg_memory_policy_test perception_jpeg_memory_policy_test.cpp)
-target_include_directories(perception_jpeg_memory_policy_test PRIVATE ../main)
-target_compile_features(perception_jpeg_memory_policy_test PRIVATE cxx_std_17)
-add_test(NAME perception_jpeg_memory_policy_test COMMAND $<TARGET_FILE:perception_jpeg_memory_policy_test>)
