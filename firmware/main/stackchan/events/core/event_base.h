@@ -11,11 +11,11 @@ enum class EventType : Type {
     Conversation, WakeReply, Notification, WakeReplyPreparation,
     Nap, NightSleep, WakeUp, Theatre, Gesture, PersonSearch, FaceTracking,
     GazeAversion, // retired: preserve persisted event type numbers
-    IdleMotion, IdleExpression, TouchReaction, RgbTest, SetupQr, LowBattery
+    IdleMotion, IdleExpression, TouchReaction, RgbTest, SetupQr, LowBattery, ImuShake
 };
 constexpr Type Id(EventType type) { return static_cast<Type>(type); }
 inline constexpr size_t kEventCapacity = 32;
-static_assert(Id(EventType::LowBattery) <= kEventCapacity);
+static_assert(Id(EventType::ImuShake) <= kEventCapacity);
 using ResourceMask = uint32_t;
 struct Token {
     Type type = 0;

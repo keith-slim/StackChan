@@ -32,10 +32,6 @@ static void _imu_task(void* param)
                 // 揺れ表現は維持するが、昼寝抽選の無操作時間には影響させない。
                 GetHAL().onImuMotionEvent.emit(ImuMotionEvent::Shake);
             }
-            // if (motion_detector->isPickUpDetected()) {
-            //     mclog::tagInfo(_tag, "Pick Up Detected!");
-            //     GetHAL().onImuMotionEvent.emit(ImuMotionEvent::PickUp);
-            // }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }

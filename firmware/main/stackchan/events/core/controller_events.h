@@ -67,6 +67,11 @@ public:
     TouchReactionEvent() : ActionEvent({events::Id(events::EventType::TouchReaction), 50,
         events::Mask(events::Resource::Expression) | events::Mask(events::Resource::Mouth), 1, 0}) {}
 };
+class ImuShakeEvent final : public events::ActionEvent {
+public:
+    ImuShakeEvent() : ActionEvent({events::Id(events::EventType::ImuShake), 50,
+        events::Mask(events::Resource::Expression) | events::Mask(events::Resource::Mouth), 1, 0}) {}
+};
 class RgbTestEvent final : public events::ActionEvent {
 public:
     static constexpr auto kLighting = events::Mask(events::Resource::Lighting);
@@ -111,7 +116,7 @@ public:
 class ControllerEvents {
 public:
     bool Initialize(ControllerEventManager& manager) {
-        if (!registered_) registered_ = manager.Register(setup_qr) && manager.Register(idle_expression) && manager.Register(idle_motion) && manager.Register(gesture) && manager.Register(touch_reaction) && manager.Register(rgb_test) && manager.Register(person_search) && manager.Register(face_tracking) &&
+        if (!registered_) registered_ = manager.Register(setup_qr) && manager.Register(idle_expression) && manager.Register(idle_motion) && manager.Register(gesture) && manager.Register(touch_reaction) && manager.Register(imu_shake) && manager.Register(rgb_test) && manager.Register(person_search) && manager.Register(face_tracking) &&
             manager.Register(nap) && manager.Register(night_sleep) && manager.Register(wake_up) && manager.Register(theatre) && manager.Register(low_battery);
         return registered_;
     }
@@ -120,6 +125,7 @@ public:
     IdleMotionEvent idle_motion;
     GestureEvent gesture;
     TouchReactionEvent touch_reaction;
+    ImuShakeEvent imu_shake;
     RgbTestEvent rgb_test;
     PersonSearchEvent person_search;
     FaceTrackingEvent face_tracking;

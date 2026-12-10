@@ -1330,7 +1330,7 @@ function logGroupRow(event,label='',kind=''){
 }
 // Managed lifecycle records use exact IDs, not timing-based association.
 // Keep pre-migration history and detailed legacy records readable.
-const lifecycleNames=['','手動睡眠要求','天気変化','さっきの話のひと言','独り言','挨拶','寝言','いびき','夢の感想','昼寝前の発話','音声テスト','会話','呼びかけへの返事','通知','返事音源準備','昼寝','夜間睡眠','起床','小芝居','ジェスチャー','人物探索','顔追従','目線そらし','ランダム首振り','ランダム表情','タッチ反応','RGBテスト','設定QR','低バッテリー'];
+const lifecycleNames=['','手動睡眠要求','天気変化','さっきの話のひと言','独り言','挨拶','寝言','いびき','夢の感想','昼寝前の発話','音声テスト','会話','呼びかけへの返事','通知','返事音源準備','昼寝','夜間睡眠','起床','小芝居','ジェスチャー','人物探索','顔追従','目線そらし','ランダム首振り','ランダム表情','タッチ反応','RGBテスト','設定QR','低バッテリー','IMU揺れ反応'];
 // Identity is per boot, not just per numeric generation. Old archives can
 // contain the same ID after restarting, including a partial first session.
 function logEpochs(events){

@@ -6,163 +6,144 @@
 #pragma once
 #include "../modifiable.h"
 #include "../port_stage1/port_stage1.h"
+#include "../events/core/controller_events.h"
+#include "../avatar/decorators/decorators.h"
 #include <hal/hal.h>
-#include <cstdint>
 #include <atomic>
+#include <memory>
+
+namespace stackchan::stage1 {
+// Stable owner: the event's physical cleanup may outlive the modifier or
+// avatar. The signal callback publishes only an atomic intent.
+class ImuReactionController {
+public:
+    void Shake(Modifiable& sc, uint32_t now, uint32_t duration) {
+        if (!token_) {
+            if (sc.avatar().isModifyLocked()) return;
+            if (!ManagedControllers().imu_shake.Offer(ManagedEvents(), now,
+                [&](const events::Context&) {
+                    owner_ = &sc;
+                    auto& av = sc.avatar();
+                    left_visible_ = av.leftEye().getVisible();
+                    right_visible_ = av.rightEye().getVisible();
+                    mouth_weight_ = av.mouth().getWeight();
+                    mouth_rotation_ = av.mouth().getRotation();
+                    av.setModifyLock(true);
+                    face_owned_ = true;
+                    av.leftEye().setVisible(false);
+                    av.rightEye().setVisible(false);
+                    dizzy_ = av.addDecorator(std::make_unique<avatar::DizzyDecorator>(lv_screen_active(), 0, 300));
+                    shy_ = av.addDecorator(std::make_unique<avatar::ShyDecorator>(lv_screen_active(), 0));
+                    neck_.Reset();
+                    neck_owned_ = false;
+                    toggle_.Arm(now, 1);
+                    return events::Result::Running;
+                }, &token_, this, [](void* owner, const events::Context& context, events::Result) {
+                    return static_cast<ImuReactionController*>(owner)->Stop(context);
+                })) return;
+        }
+        if (face_owned_ && ManagedEvents().IsRunning(token_)) restore_.Arm(now, duration);
+    }
+    void Tick(Modifiable& sc, uint32_t now) {
+        if (!token_ || !face_owned_ || !ManagedEvents().IsRunning(token_)) return;
+        if (restore_.Due(now)) { ManagedEvents().Complete(token_, now); return; }
+        if (toggle_.Due(now)) {
+            toggle_.Arm(now, 600);
+            toggle_phase_ = !toggle_phase_;
+            sc.avatar().mouth().setRotation(toggle_phase_ ? -25 : 25);
+            sc.avatar().mouth().setWeight(65);
+        }
+        // A shake may show its expression without acquiring the neck.
+        // Never replace an already owned tracking/gesture/manual command.
+        auto& motion = sc.motion();
+        if (!neck_owned_ && !neck_attempted_ && !motion.isModifyLocked() &&
+            !motion.isMoving() && ManagedEvents().AcquireOptional(token_, GestureEvent::kNeck)) {
+            neck_attempted_ = neck_owned_ = true;
+            motion.setModifyLock(true);
+            motion.moveWithSpeed(0, 0, 300, token_);
+            neck_.Capture(motion, now);
+        }
+        if (neck_owned_ && !neck_.OwnsCurrent(motion)) {
+            if (neck_.Poll(motion, now)) {
+                motion.setModifyLock(false);
+                ManagedEvents().ReleaseOptional(token_, GestureEvent::kNeck);
+                neck_owned_ = false;
+            }
+        }
+    }
+    void Takeover(uint32_t now) {
+        if (token_) ManagedEvents().Cancel(token_, now);
+    }
+private:
+    bool Stop(const events::Context& context) {
+        if (!owner_) return true;
+        auto& sc = *owner_;
+        if (face_owned_) {
+            if (sc.hasAvatar()) {
+                auto& av = sc.avatar();
+                av.setModifyLock(false);
+                av.leftEye().setVisible(left_visible_);
+                av.rightEye().setVisible(right_visible_);
+                av.mouth().setWeight(mouth_weight_);
+                av.mouth().setRotation(mouth_rotation_);
+                if (dizzy_ >= 0) av.removeDecorator(dizzy_);
+                if (shy_ >= 0) av.removeDecorator(shy_);
+            }
+            dizzy_ = shy_ = -1;
+            face_owned_ = false;
+            restore_.Clear();
+            toggle_.Clear();
+            if (neck_owned_) sc.motion().setModifyLock(false);
+            ManagedEvents().ReleaseStoppedResources(context.token, SceneEvent::kFace);
+        }
+        // Keep only the exact outstanding neck lease. A newer command
+        // supersedes its revision; no stale restoration or stop is issued.
+        if (neck_owned_ && !neck_.Poll(sc.motion(), context.now)) return false;
+        neck_owned_ = neck_attempted_ = false;
+        neck_.Reset();
+        owner_ = nullptr;
+        token_ = {};
+        return true;
+    }
+    Modifiable* owner_ = nullptr;
+    events::Token token_{};
+    events::EventScheduler::Deadline restore_, toggle_;
+    MotionCompletion neck_;
+    bool face_owned_ = false, neck_owned_ = false, neck_attempted_ = false;
+    bool left_visible_ = true, right_visible_ = true, toggle_phase_ = false;
+    int mouth_weight_ = 0, mouth_rotation_ = 0, dizzy_ = -1, shy_ = -1;
+};
+inline ImuReactionController& ImuReaction() {
+    static ImuReactionController controller;
+    return controller;
+}
+} // namespace stackchan::stage1
 
 namespace stackchan {
-
-/**
- * @brief
- *
- */
 class ImuEventModifier : public Modifier {
 public:
-    ImuEventModifier(uint32_t reactionDurationMs = 4000) : _reaction_duration_ms(reactionDurationMs)
-    {
-        _signal_connection = GetHAL().onImuMotionEvent.connect([this](ImuMotionEvent event) {
-            if (event == ImuMotionEvent::Shake) {
-                _event_shake = true;
-            }
+    explicit ImuEventModifier(uint32_t reactionDurationMs = 4000) : duration_(reactionDurationMs) {
+        connection_ = GetHAL().onImuMotionEvent.connect([this](ImuMotionEvent event) {
+            if (event == ImuMotionEvent::Shake) pending_.store(true);
         });
     }
-
-    ~ImuEventModifier()
-    {
-        GetHAL().onImuMotionEvent.disconnect(_signal_connection);
+    ~ImuEventModifier() { GetHAL().onImuMotionEvent.disconnect(connection_); }
+    void onFaceTakeover(Modifiable&) override {
+        pending_.store(false);
+        stage1::ImuReaction().Takeover(GetHAL().millis());
     }
-
-    // Restore only what the shake changed, before another face owner captures
-    // its baseline. The pending shake must not replay after the handoff.
-    void onFaceTakeover(Modifiable& stackchan) override
-    {
-        _event_shake.store(false);
-        if (_is_reacting) restore_state(stackchan);
-    }
-
-    void _update(Modifiable& stackchan) override
-    {
-        // Sleep/skits/conversation take priority over the legacy shake
-        // reaction. Clear a pre-existing reaction as well as new events;
-        // otherwise it can keep rotating the mouth and command goHome().
-        if (stage1::IsAutonomousSceneActive() || stage1::IsConversationFaceActive()) {
-            _event_shake.store(false);
-            if (_is_reacting) restore_state(stackchan);
+    void _update(Modifiable& sc) override {
+        const uint32_t now = GetHAL().millis();
+        if (!sc.hasAvatar() || stage1::IsAutonomousSceneActive() || stage1::IsConversationFaceActive()) {
+            onFaceTakeover(sc);
             return;
         }
-        uint32_t now = GetHAL().millis();
-
-        // 收到晃动事件
-        if (_event_shake.exchange(false) &&
-            (_is_reacting || !stackchan.avatar().isModifyLocked())) {
-            handle_shake_start(stackchan, now);
-        }
-
-        // 如果处于晃动反应状态
-        if (_is_reacting) {
-            if (now >= _next_toggle_tick) {
-                _next_toggle_tick = now + 600;
-
-                _toggle_phase      = !_toggle_phase;
-                int mouth_rotation = _toggle_phase ? -25 : 25;
-
-                auto& avatar = stackchan.avatar();
-                avatar.mouth().setRotation(mouth_rotation);
-                avatar.mouth().setWeight(65);
-            }
-
-            //  Lock motion modify and move home
-            auto& motion = stackchan.motion();
-            if (!motion.isModifyLocked()) {
-                motion.setModifyLock(true);
-                _motion_lock_owned = true;
-                motion.goHome(300);
-            }
-
-            // 检查是否结束反应
-            if (now >= _restore_at) {
-                restore_state(stackchan);
-            }
-        }
+        if (pending_.exchange(false)) stage1::ImuReaction().Shake(sc, now, duration_);
+        stage1::ImuReaction().Tick(sc, now);
     }
-
 private:
-    void handle_shake_start(Modifiable& stackchan, uint32_t now)
-    {
-        if (!_is_reacting) {
-            // 首次触发时，记录状态以便恢复
-            _is_reacting = true;
-
-            auto& avatar = stackchan.avatar();
-
-            _saved_left_visible = avatar.leftEye().getVisible();
-            _saved_right_visible = avatar.rightEye().getVisible();
-            _saved_mouth_weight = avatar.mouth().getWeight();
-            _saved_mouth_rotation = avatar.mouth().getRotation();
-            avatar.setModifyLock(true);
-            _avatar_lock_owned = true;
-            avatar.leftEye().setVisible(false);
-            avatar.rightEye().setVisible(false);
-
-            stackchan.avatar().removeDecorator(_dizzy_decorator_id);
-            stackchan.avatar().removeDecorator(_shy_decorator_id);
-            _dizzy_decorator_id =
-                stackchan.avatar().addDecorator(std::make_unique<avatar::DizzyDecorator>(lv_screen_active(), 0, 300));
-            _shy_decorator_id =
-                stackchan.avatar().addDecorator(std::make_unique<avatar::ShyDecorator>(lv_screen_active(), 0));
-        }
-
-        // 刷新恢复时间和切换时间
-        _restore_at = now + _reaction_duration_ms;
-        if (_next_toggle_tick <= now) {
-            _next_toggle_tick = now;  // 立即触发第一次嘴巴动作
-        }
-    }
-
-    void restore_state(Modifiable& stackchan)
-    {
-        if (!_is_reacting) {
-            return;
-        }
-
-        auto& avatar = stackchan.avatar();
-        if (_avatar_lock_owned) avatar.setModifyLock(false);
-        _avatar_lock_owned = false;
-        avatar.leftEye().setVisible(_saved_left_visible);
-        avatar.rightEye().setVisible(_saved_right_visible);
-        avatar.mouth().setWeight(_saved_mouth_weight);
-        avatar.mouth().setRotation(_saved_mouth_rotation);
-
-        stackchan.avatar().removeDecorator(_dizzy_decorator_id);
-        stackchan.avatar().removeDecorator(_shy_decorator_id);
-        _dizzy_decorator_id = -1;
-        _shy_decorator_id   = -1;
-
-        auto& motion = stackchan.motion();
-        if (_motion_lock_owned) motion.setModifyLock(false);
-        _motion_lock_owned = false;
-        _is_reacting = false;
-    }
-
-    // 信号相关
-    int _signal_connection;
-    std::atomic_bool _event_shake{false};
-
-    // 状态控制
-    bool _is_reacting          = false;
-    bool _avatar_lock_owned = false;
-    bool _motion_lock_owned = false;
-    bool _saved_left_visible = true;
-    bool _saved_right_visible = true;
-    int _saved_mouth_weight = 0;
-    int _saved_mouth_rotation = 0;
-    bool _toggle_phase         = false;
-    uint32_t _restore_at       = 0;
-    uint32_t _next_toggle_tick = 0;
-    uint32_t _reaction_duration_ms;
-
-    int _dizzy_decorator_id = -1;
-    int _shy_decorator_id   = -1;
+    int connection_;
+    std::atomic_bool pending_{false};
+    uint32_t duration_;
 };
-
-}  // namespace stackchan
+} // namespace stackchan

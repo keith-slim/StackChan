@@ -370,7 +370,7 @@ const char* CategoryName(const Entry& entry) {
     else return "イベント（種類不明）";
     unsigned type = 0;
     if (std::sscanf(body, "phase=%*s event_id=%*u parent_id=%*u type=%u", &type) != 1 ||
-        type == 0 || type > events::Id(events::EventType::LowBattery))
+        type == 0 || type > events::Id(events::EventType::ImuShake))
         return "イベント（種類不明）";
     switch (static_cast<events::EventType>(type)) {
         case events::EventType::ManualSleep: return "手動睡眠要求";
@@ -401,6 +401,7 @@ const char* CategoryName(const Entry& entry) {
         case events::EventType::RgbTest: return "RGBテスト";
         case events::EventType::SetupQr: return "設定QR";
         case events::EventType::LowBattery: return "低バッテリー";
+        case events::EventType::ImuShake: return "IMU揺れ反応";
     }
     return "イベント（種類不明）";
 }

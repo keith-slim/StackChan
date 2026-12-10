@@ -47,7 +47,6 @@ struct WsTextMessage_t {
 enum class ImuMotionEvent {
     None = 0,
     Shake,
-    PickUp,
 };
 
 /**

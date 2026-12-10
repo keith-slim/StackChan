@@ -66,14 +66,6 @@ public:
         return false;
     }
 
-    // bool isPickUpDetected()
-    // {
-    //     if (_pickup_detected) {
-    //         _pickup_detected = false;
-    //         return true;
-    //     }
-    //     return false;
-    // }
 
 private:
     int _shake_count               = 0;
