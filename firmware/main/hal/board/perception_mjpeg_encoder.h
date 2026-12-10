@@ -82,7 +82,7 @@ public:
         // seconds. Don't disturb a healthy mono encoder without an actual
         // optional allocation and the existing reserve.
         bool reopened=false;
-        if(same && mode_==Mono && !fast_disabled_ &&
+        if(kEnableInternalBlock && same && mode_==Mono && !fast_disabled_ &&
            open_start>=next_block_probe_us_) {
             next_block_probe_us_=open_start+5000000;
             const size_t needed=jpeg_memory::BlockBytes(width,height,bytes);
@@ -103,7 +103,7 @@ public:
             if(!reopened) timing.reuse|=1;
         } else {
             CloseEncoder();
-            if(!Open(width,height,format,quality,bytes,!fast_disabled_)) {
+            if(!Open(width,height,format,quality,bytes,kEnableInternalBlock && !fast_disabled_)) {
                 timing.open_us=Elapsed(open_start); return Failure("jpeg_open");
             }
         }
@@ -156,6 +156,9 @@ private:
         UBaseType_t previous_;
         bool changed_;
     };
+    // A/B trial: the internal staging path reduced measured throughput.
+    // Keep mono encoding, scoped priority and PSRAM alignment unchanged.
+    static constexpr bool kEnableInternalBlock=false;
     enum Mode : unsigned { Mono=0, Block=2 };
     static constexpr uint32_t kInternal=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     static jpeg_memory::Available Available() {
