@@ -83,12 +83,36 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 .buttons{display:flex;flex-wrap:wrap;gap:8px}
 .status{min-height:1.6em;white-space:pre-wrap;overflow-wrap:anywhere;color:#465976;margin:8px 0 0}
 .save{margin:0 0 16px}.save button{font-weight:600}
-.face-monitor{container-type:inline-size}
+.app:has(#faceMonitor:not([hidden])){max-width:none}
+.app:has(#faceMonitor:not([hidden])) main{padding:8px}
+.face-monitor{container-type:inline-size;line-height:1.35}
+.face-monitor .card{padding:6px 8px;margin:0;border-radius:4px}
+.face-monitor h2{font-size:13px;margin:0 0 4px}
+.face-monitor small{font-size:10px;line-height:1.25}
+.face-monitor button,.face-monitor input[type=number],.face-monitor select{font-size:12px;min-height:24px;padding:2px 5px;border-radius:4px}
+.face-monitor .buttons{gap:4px}
+.face-monitor .status{margin:3px 0;min-height:0}
+.dt-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,390px);gap:6px;align-items:start}
+.dt-side{display:grid;gap:5px;min-width:0}
+.dt-top{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-bottom:5px!important}
+.dt-top h2,.dt-top label{margin:0}
+.dt-top label{display:inline-flex;align-items:center;gap:4px}
+.dt-top small{flex-basis:100%}
+.dt-field{display:grid;grid-template-columns:minmax(0,1fr) 56px auto;gap:1px 5px;align-items:center;padding:3px 0;border-bottom:1px solid #e6eaf0}
+.dt-field label{margin:0;font-size:12px}
+.dt-field input[type=number]{width:100%;min-width:0}
+.dt-field small{grid-column:1/-1}
+.dt-field .dt-current{grid-column:1/-1;color:#465976}
+.dt-side .monitor-fps{gap:3px 6px}
+.dt-side .monitor-fps input[type=number]{width:65px}
+.dt-side .monitor-fps small{flex-basis:100%}
+@container(max-width:760px){.dt-layout{grid-template-columns:minmax(0,1fr)}.face-monitor iframe{height:max(340px,75cqw)}}
+
 .monitor-fps{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px}
 .monitor-fps label{margin:0}
 .monitor-fps select{font:inherit;min-height:30px;padding:4px 8px;border:1px solid #bac5d6;border-radius:7px;background:white;color:inherit}
 .monitor-fps .status{margin:0}
-.face-monitor iframe{display:block;width:100%;height:max(calc(100dvh - 36px),calc(75cqw + 130px));border:0;border-radius:8px;background:#12171c}
+.face-monitor iframe{display:block;width:100%;height:max(320px,calc(100dvh - 120px));border:0;border-radius:4px;background:#12171c}
 .log-controls{margin-bottom:10px}.log-controls button[aria-pressed=false]{background:#62738d}
 .log-scroll{overflow:auto;max-height:65vh;border:1px solid #d6dce7;border-radius:6px}
 .log-table{width:100%;border-collapse:collapse;text-align:left}.log-table th,.log-table td{padding:6px 8px;vertical-align:top;border-bottom:1px solid #e6eaf0}
@@ -283,21 +307,24 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 </div><p id="rgbStatus" class="status" role="status">待機中</p></section>
 </div>
 <div class="settings-page face-monitor" id="faceMonitor" data-settings-page="face-monitor" hidden>
-<section class="card" id="detectionTest">
-<h2>検知テストモード</h2>
-<small>AIアプリの待機中のみ開始できます。会話・自動動作を一時停止し、選択した検知対象へ追従します。探索旋回とDOAは行いません。</small>
-<div class="buttons"><button id="dtStart" type="button" disabled>開始</button><button id="dtStop" type="button" disabled>停止</button></div>
-<p id="dtStatus" class="status" role="status">読み込み中…</p>
-<div id="dtControls">
+<section class="card dt-top" id="detectionTest">
+<h2>検知テスト</h2>
 <label><input id="dtBody" type="checkbox" checked> 身体検知</label>
 <label><input id="dtFace" type="checkbox" checked> 顔検知</label>
 <label><input id="dtGaze" type="checkbox" checked> 目線検知</label>
-<small>複数選択可。目線には内部の顔検出が必要です。顔・身体を選択していない場合はサーボ追従しません。</small>
+<div class="buttons"><button id="dtStart" type="button" disabled>開始</button><button id="dtStop" type="button" disabled>停止</button></div>
+<span id="dtStatus" class="status" role="status">読み込み中…</span>
+<small>AI待機中のみ開始。会話・自動動作・探索旋回・DOAを停止。複数選択可。目線には内部顔検出が必要。顔・身体ともOFFの場合は追従しません。</small>
+</section>
+<div class="dt-layout">
+<div id="faceMonitorFrame"></div>
+<div class="dt-side" id="dtControls">
+<section class="card">
+<h2>検知パラメータ</h2>
 <div id="dtFields"></div>
 <div class="buttons"><button id="dtApply" type="button" disabled>設定を適用</button><button id="dtReset" type="button">全項目を初期値に</button><button id="dtStatsReset" type="button" disabled>集計をリセット</button></div>
 <small>値はテスト中のみ有効です。適用すると新しい条件で集計を開始します。通常設定には保存されません。画面を離れると停止します。</small>
-</div></section>
-<div id="faceMonitorFrame"></div>
+</section>
 <section class="card monitor-fps" aria-label="映像フレームレート設定">
 <label for="monitorFps">最大フレームレート</label><select id="monitorFps" disabled></select>
 <button id="monitorFpsSave" type="button" disabled>適用・保存</button>
@@ -311,6 +338,7 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <span id="monitorCodecStatus" class="status" role="status">読み込み中…</span>
 <small>解像度は照度・カメラ設定に従います。</small>
 </section>
+</div></div>
 </div>
 <div class="settings-page" data-settings-page="sensors" hidden>
 <section class="card"><h2>LTR553・GC0308 モニター</h2>
@@ -494,13 +522,13 @@ const dtSpecs=[
 ];
 const dtInputs={};
 for(const [key,name,def,min,max,unit,desc] of dtSpecs){
- const row=document.createElement('div');row.style.margin='12px 0';
+ const row=document.createElement('div');row.className='dt-field';
  const label=document.createElement('label');label.textContent=name+'（'+unit+'）';
  const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;field.style.maxWidth='7rem';dtInputs[key]=field;
- label.append(field);row.append(label);
+ field.id='dtInput_'+key;label.htmlFor=field.id;row.append(label,field);
  const reset=document.createElement('button');reset.type='button';reset.textContent='初期値';reset.onclick=()=>{field.value=def;};row.append(reset);
  const info=document.createElement('small');info.textContent=desc+' 初期値 '+def+unit+' / 範囲 '+min+'〜'+max+unit;row.append(info);
- const current=document.createElement('small');current.id='dtCurrent_'+key;row.append(current);
+ const current=document.createElement('small');current.className='dt-current';current.id='dtCurrent_'+key;row.append(current);
  document.getElementById('dtFields').append(row);
 }
 document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);};
