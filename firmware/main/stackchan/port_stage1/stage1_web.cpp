@@ -525,18 +525,19 @@ const dtSpecs=[
 const dtInputs={};
 let dtHydrated=false,dtEdited=false;
 const dtSaveNormal=document.getElementById('dtSaveNormal'),dtLoadNormal=document.getElementById('dtLoadNormal'),dtSaveStatus=document.getElementById('dtSaveStatus');
-dtChecks.forEach(c=>c.addEventListener('change',()=>dtEdited=true));
+function dtMarkEdited(){dtEdited=true;dtSaveStatus.textContent='入力値変更・未保存';}
+dtChecks.forEach(c=>c.addEventListener('change',dtMarkEdited));
 for(const [key,name,def,min,max,unit,desc] of dtSpecs){
  const row=document.createElement('div');row.className='dt-field';
  const label=document.createElement('label');label.textContent=name+'（'+unit+'）';
- const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;dtInputs[key]=field;field.addEventListener('input',()=>dtEdited=true);
+ const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;dtInputs[key]=field;field.addEventListener('input',dtMarkEdited);
  field.id='dtInput_'+key;label.htmlFor=field.id;row.append(label,field);
- const reset=document.createElement('button');reset.type='button';reset.textContent='初期値';reset.onclick=()=>{field.value=def;dtEdited=true;};row.append(reset);
+ const reset=document.createElement('button');reset.type='button';reset.textContent='初期値';reset.onclick=()=>{field.value=def;dtMarkEdited();};row.append(reset);
  const info=document.createElement('small');info.className='dt-info';info.title=desc;info.textContent='初期 '+def+unit+' / 範囲 '+min+'〜'+max+unit;label.title=desc;row.append(info);
  const current=document.createElement('small');current.className='dt-current';current.id='dtCurrent_'+key;info.append('　',current);
  document.getElementById('dtFields').append(row);
 }
-document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);dtEdited=true;};
+document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);dtMarkEdited();};
 const dtClient=(Math.floor(Math.random()*2147483646)+1);
 let dtSelected=false,dtTimer=null,dtBusy=false,dtOwned=false,dtState=0,dtAvailable=false,dtApplied=null;
 let dtPending=null,dtKnown=false,dtOwner=0,dtLeaving=false;
@@ -553,8 +554,8 @@ function dtReservationStatus(){
  if(!dtPending)return;
  dtStatus.textContent=dtPending.action==='start'?'開始予約中：AI待機・操作可能になると自動開始します':'停止予約中：処理可能になり次第停止します';
 }
-function dtValues(){
- const mask=dtChecks.reduce((n,c,i)=>n|(c.checked?1<<i:0),0);
+function dtValues(normal=false){
+ const mask=normal?7:dtChecks.reduce((n,c,i)=>n|(c.checked?1<<i:0),0);
  if(!mask)throw Error('検知対象を1つ以上選択してください');
  const values={mask};
  for(const [key,,def,min,max] of dtSpecs){
@@ -568,7 +569,7 @@ function dtValues(){
 function dtControls(){
  dtStart.disabled=false;
  dtStop.disabled=false;
- const permitted=dtKnown&&(dtState===0||(dtOwned&&dtState===2));
+ const permitted=dtHydrated&&dtKnown&&(dtState===0||(dtOwned&&dtState===2));
  dtApply.disabled=!permitted;
  dtSaveNormal.disabled=!permitted;
  dtLoadNormal.disabled=false;
@@ -580,7 +581,9 @@ function dtRender(d){
  if(!dtHydrated){
   if(!dtEdited)dtFill(d.config,true);
   dtHydrated=true;
-  if(dtPending?.action==='start'&&!dtPending.values)dtPending.values=dtValues();
+ }
+ if(dtPending?.action==='start'&&!dtPending.values){
+  try{dtPending.values=dtValues();}catch(e){dtPending=null;dtSaveStatus.textContent=e.message;}
  }
  const labels=['停止中','起動要求中','検知テスト中','停止処理中'];
  dtStatus.textContent=labels[dtState]||'不明';
@@ -681,7 +684,7 @@ dtApply.onclick=()=>{try{
  dtQueue('apply',values);
 }catch(e){dtSaveStatus.textContent=e.message;}};
 dtStatsReset.onclick=()=>{if(dtApplied)dtQueue('apply',dtApplied);};
-dtSaveNormal.onclick=()=>{try{dtQueue('save_normal',dtValues());}catch(e){dtSaveStatus.textContent=e.message;}};
+dtSaveNormal.onclick=()=>{try{dtQueue('save_normal',dtValues(true));}catch(e){dtSaveStatus.textContent=e.message;}};
 dtLoadNormal.onclick=()=>dtQueue('load_normal');
 document.addEventListener('visibilitychange',()=>{if(document.hidden)dtLeave();else if(dtSelected)dtPoll();});
 window.addEventListener('pagehide',dtLeave);
