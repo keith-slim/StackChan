@@ -176,9 +176,30 @@ std::string StackChanPerception::MonitorUrl()
 bool StackChanPerception::NormalVisionConfig(const std::string& request, std::string& response)
 {
     const bool write=!request.empty();
-    return Post(Endpoint("/v1/config"),write?"application/json":nullptr,
-                write?request.data():nullptr,request.size(),1800,4096,{},response,nullptr,
-                write?"POST":"GET");
+    // The same hardware identifier as the RTP metadata and monitor URL.
+    // Never use an IP address, browser client ID, or session ID as a key.
+    std::string device=SystemInfo::GetMacAddress();
+    if(device.size()!=17) return false;
+    for(size_t i=0;i<device.size();++i) {
+        auto& ch=device[i];
+        if(i%3==2) { if(ch!=':') return false; continue; }
+        if(ch>='A' && ch<='F') ch=static_cast<char>(ch-'A'+'a');
+        if(!((ch>='0' && ch<='9') || (ch>='a' && ch<='f'))) return false;
+    }
+    // A distinct path is deliberate: older servers ignored query strings
+    // on /v1/config and would otherwise overwrite the shared configuration.
+    if(!Post(Endpoint("/v1/config/device?device=")+device,write?"application/json":nullptr,
+             write?request.data():nullptr,request.size(),1800,4096,{},response,nullptr,
+             write?"POST":"GET")) return false;
+    cJSON* root=cJSON_ParseWithLength(response.data(),response.size());
+    const char* returned=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root,"device"));
+    const bool same=returned && device==returned;
+    cJSON_Delete(root);
+    if(!same) {
+        response.clear();
+        ESP_LOGW(kTag,"Device vision config identity mismatch");
+    }
+    return same;
 }
 
 StackChanPerception* StackChanPerception::instance_ = nullptr;

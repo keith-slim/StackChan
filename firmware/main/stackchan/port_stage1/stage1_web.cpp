@@ -325,7 +325,7 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="buttons"><button id="dtApply" type="button">テスト設定を適用・保存</button><button id="dtReset" type="button">全項目を初期値に</button><button id="dtStatsReset" type="button" disabled>集計をリセット</button></div>
 <div class="buttons"><button id="dtSaveNormal" type="button">通常設定として保存</button><button id="dtLoadNormal" type="button">通常設定を読み込む</button></div>
 <span id="dtSaveStatus" class="status" role="status"></span>
-<small>テスト開始・適用でテスト値を本体に保存し、次回復元します。通常設定として保存すると、入力中の8項目をサーバーに保存し通常検知・追従に反映します。検知対象のON/OFFはテスト専用です。適用で集計をリセット。画面を離れるとテストを停止します。</small>
+<small>テスト開始・適用でテスト値を本体に保存し、次回復元します。通常設定として保存すると、入力中の8項目をサーバーに端末別（MAC）で保存し、この端末の通常検知・追従だけに反映します。検知対象のON/OFFはテスト専用です。適用で集計をリセット。画面を離れるとテストを停止します。</small>
 </section>
 <section class="card monitor-fps" aria-label="映像フレームレート設定">
 <label for="monitorFps">最大フレームレート</label><select id="monitorFps" disabled></select>
@@ -607,9 +607,9 @@ async function dtRequest(action,values){
   }
   const d=await res.json();
   if(action==='load_normal'||action==='save_normal'){
-   if(!d.vision||dtSpecs.some(([key,,def,min,max])=>!Number.isInteger(d.vision[key])||d.vision[key]<min||d.vision[key]>max))throw Error('invalid normal settings');
+   if(typeof d.device!=='string'||!d.vision||dtSpecs.some(([key,,def,min,max])=>!Number.isInteger(d.vision[key])||d.vision[key]<min||d.vision[key]>max))throw Error('invalid normal settings');
    if(action==='load_normal'){dtFill(d.vision,false);dtEdited=true;}
-   dtSaveStatus.textContent=action==='save_normal'?'通常設定をサーバーに保存済み':'通常設定を入力欄へ読み込みました';
+   dtSaveStatus.textContent=(action==='save_normal'?'この端末の通常設定を保存済み':'この端末の通常設定を読み込みました')+'（'+d.device+'）';
    return true;
   }
   if(!Number.isInteger(d.state)||!d.config)throw Error('invalid test status');
