@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <array>
 
 namespace stackchan::stage1 {
 struct DetectionTestConfig {
@@ -8,6 +9,14 @@ struct DetectionTestConfig {
     uint8_t mask=7, body_threshold=35, body_follow=50, face_threshold=55, face_follow=55;
     uint8_t nms=40, min_face=48, contact=22, away=28;
     uint32_t revision=0;
+    // Stable NVS representation; revision is session-local, not persisted.
+    using Stored = std::array<uint8_t,9>;
+    constexpr Stored Values() const {
+        return {mask,body_threshold,body_follow,face_threshold,face_follow,nms,min_face,contact,away};
+    }
+    static constexpr DetectionTestConfig FromValues(const Stored& v) {
+        return {v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],0};
+    }
     constexpr bool Body() const { return mask & 1; }
     constexpr bool Face() const { return mask & 2; }
     constexpr bool Gaze() const { return mask & 4; }

@@ -59,6 +59,7 @@ std::atomic<bool> enabled{false};
 std::atomic<DetectionTestState> detection_test_state{DetectionTestState::Idle};
 std::mutex detection_test_config_mutex;
 DetectionTestConfig detection_test_config;
+bool detection_test_loaded=false;
 uint32_t detection_test_owner=0, detection_test_refresh=0, detection_test_revision=0;
 bool detection_test_end_queued=false, detection_test_hold_pending=false;
 // Read by the audio/WebSocket task without touching Stage1's LVGL-owned clock.
@@ -1647,6 +1648,10 @@ DetectionTestState GetDetectionTestState() { return detection_test_state.load();
 uint32_t DetectionTestOwner() { return detection_test_owner; }
 DetectionTestConfig GetDetectionTestConfig() {
     std::lock_guard<std::mutex> lock(detection_test_config_mutex);
+    if(!detection_test_loaded) {
+        detection_test_config=SettingsManager::LoadDetectionTest();
+        detection_test_loaded=true;
+    }
     return detection_test_config;
 }
 static void SetDetectionTestConfig(DetectionTestConfig config) {
@@ -1654,6 +1659,7 @@ static void SetDetectionTestConfig(DetectionTestConfig config) {
     if (++detection_test_revision==0) ++detection_test_revision;
     config.revision=detection_test_revision;
     detection_test_config=config;
+    detection_test_loaded=true;
 }
 static bool TestAdmission() {
 #if CONFIG_STACKCHAN_PERCEPTION_ENABLED
@@ -1684,6 +1690,7 @@ static void ClearDetectionTest() {
 }
 bool StartDetectionTest(uint32_t client, const DetectionTestConfig& config) {
     if (!client || !config.Valid() || !CanStartDetectionTest()) return false;
+    if (!SettingsManager::SaveDetectionTest(config)) return false;
     detection_test_owner=client;
     detection_test_refresh=GetHAL().millis();
     SetDetectionTestConfig(config);
@@ -1725,6 +1732,7 @@ bool RefreshDetectionTest(uint32_t client) {
 }
 bool UpdateDetectionTest(uint32_t client, const DetectionTestConfig& config) {
     if (!DetectionTestActive() || !config.Valid() || !RefreshDetectionTest(client)) return false;
+    if (!SettingsManager::SaveDetectionTest(config)) return false;
     SetDetectionTestConfig(config);
     tracking_controller.Invalidate();
     detection_test_hold_pending=true;

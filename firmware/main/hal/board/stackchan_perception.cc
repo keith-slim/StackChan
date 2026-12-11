@@ -45,7 +45,6 @@ constexpr int kTrackingIntervalMs     = PerceptionStream::IdlePollIntervalMs;
 constexpr int kTrackingStartGraceMs   = 3000;
 constexpr float kMinimumDoaConfidence = 0.04f;
 using stackchan::perception::kMinimumFaceScore;
-constexpr float kMinimumBodyScore     = 0.50f;
 
 std::string Endpoint(const char* path)
 {
@@ -62,7 +61,7 @@ struct HttpTrace {
 
 bool Post(const std::string& endpoint, const char* content_type, const void* body, size_t body_size, int timeout_ms,
           size_t response_limit, const std::initializer_list<std::pair<const char*, const char*>>& headers,
-          std::string& response, HttpTrace* trace = nullptr)
+          std::string& response, HttpTrace* trace = nullptr, const char* method = "POST")
 {
     const auto finish = [trace](const char* result, bool ok = false) {
         if (trace) trace->result = result;
@@ -70,18 +69,18 @@ bool Post(const std::string& endpoint, const char* content_type, const void* bod
     };
     response.clear();
     auto network = Board::GetInstance().GetNetwork();
-    if (!network || body == nullptr || body_size == 0) return finish("network_body");
+    if (!network || (std::strcmp(method,"POST")==0 && (body == nullptr || body_size == 0))) return finish("network_body");
     auto http = network->CreateHttp(3);
     if (!http) return finish("http_alloc");
 
     http->SetTimeout(timeout_ms);
-    http->SetHeader("Content-Type", content_type);
+    if (content_type) http->SetHeader("Content-Type", content_type);
     for (const auto& header : headers) http->SetHeader(header.first, header.second);
 
     // HttpClient adds Content-Length for SetContent. The body and request
     // buffers exceed the allocator threshold and therefore live in PSRAM.
-    http->SetContent(std::string(static_cast<const char*>(body), body_size));
-    if (auto opened = http->Open("POST", endpoint); !opened) {
+    if (body && body_size) http->SetContent(std::string(static_cast<const char*>(body), body_size));
+    if (auto opened = http->Open(method, endpoint); !opened) {
         ESP_LOGW(kTag, "POST open failed: %s", endpoint.c_str());
         http->Close();
         return finish("http_open");
@@ -172,6 +171,14 @@ bool LaunchWakeDoa(stackchan::stage1::WakeDoaJob* job)
 std::string StackChanPerception::MonitorUrl()
 {
     return Endpoint("/monitor?device=") + SystemInfo::GetMacAddress();
+}
+
+bool StackChanPerception::NormalVisionConfig(const std::string& request, std::string& response)
+{
+    const bool write=!request.empty();
+    return Post(Endpoint("/v1/config"),write?"application/json":nullptr,
+                write?request.data():nullptr,request.size(),1800,4096,{},response,nullptr,
+                write?"POST":"GET");
 }
 
 StackChanPerception* StackChanPerception::instance_ = nullptr;
@@ -543,8 +550,8 @@ void StackChanPerception::RunWorker(uint64_t snapshot_end, bool test)
         }
 
         const auto& context = result.context;
-        const float minimum_face = test ? context.test.face_follow/100.0f : kMinimumFaceScore;
-        const float minimum_body = test ? context.test.body_follow/100.0f : kMinimumBodyScore;
+        const float minimum_face = context.test.face_follow/100.0f;
+        const float minimum_body = context.test.body_follow/100.0f;
         frame_started_us = context.started_us;
         const auto mode_at_capture = context.observe_only ? ConversationPerceptionMode::ObserveOnly : ConversationPerceptionMode::Track;
         const bool was_searching = context.was_searching;

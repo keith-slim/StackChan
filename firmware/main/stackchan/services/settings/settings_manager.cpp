@@ -64,6 +64,43 @@ int LoadPerceptionFpsLocked() {
     return fps;
 }
 }
+DetectionTestConfig SettingsManager::LoadDetectionTest() {
+    std::lock_guard<std::mutex> lock(perception_settings_mutex);
+    DetectionTestConfig::Stored data{};
+    size_t size=data.size();
+    nvs_handle_t handle;
+    if(nvs_open(CONFIG_NS,NVS_READONLY,&handle)==ESP_OK) {
+        const auto rc=nvs_get_blob(handle,"detect_test",data.data(),&size);
+        nvs_close(handle);
+        if(rc==ESP_OK && size==data.size()) {
+            const auto config=DetectionTestConfig::FromValues(data);
+            if(config.Valid()) return config;
+        }
+    }
+    return {};
+}
+bool SettingsManager::SaveDetectionTest(const DetectionTestConfig& config) {
+    if(!config.Valid()) return false;
+    const auto data=config.Values();
+    {
+        std::lock_guard<std::mutex> lock(perception_settings_mutex);
+        nvs_handle_t handle;
+        auto rc=nvs_open(CONFIG_NS,NVS_READWRITE,&handle);
+        if(rc!=ESP_OK) return false;
+        DetectionTestConfig::Stored old{};
+        size_t size=old.size();
+        if(nvs_get_blob(handle,"detect_test",old.data(),&size)==ESP_OK && size==old.size() && old==data) {
+            nvs_close(handle);
+            return true;
+        }
+        rc=nvs_set_blob(handle,"detect_test",data.data(),data.size());
+        if(rc==ESP_OK) rc=nvs_commit(handle);
+        nvs_close(handle);
+        if(rc!=ESP_OK) return false;
+    }
+    stackchan_nvs_commit_observer();
+    return true;
+}
 Config SettingsManager::Load() {
     (void)PerceptionFps(); // Cache the tracking limit before the conversation worker starts.
     (void)PerceptionJpegQuality();

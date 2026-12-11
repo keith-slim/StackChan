@@ -434,7 +434,18 @@ bool PerceptionStream::Take(Result& result)
                             result.vision=stackchan::perception::ReadVision(root,context.request_gaze,
                                 context.test.face_follow/100.0f,context.test.Face(),context.test.Body());
                         else result.vision={}; // Old/incompatible server must never drive the test servos.
-                    } else result.vision=stackchan::perception::ReadVision(root,context.request_gaze);
+                    } else {
+                        // Follow thresholds belong to the exact server inference
+                        // snapshot. Legacy servers omit them and use old defaults.
+                        float face=0,body=0;
+                        if(stackchan::perception::JsonNumber(cJSON_GetObjectItemCaseSensitive(root,"face_follow"),1,100,face) &&
+                           stackchan::perception::JsonNumber(cJSON_GetObjectItemCaseSensitive(root,"body_follow"),1,100,body)) {
+                            result.context.test.face_follow=static_cast<uint8_t>(face);
+                            result.context.test.body_follow=static_cast<uint8_t>(body);
+                        }
+                        result.vision=stackchan::perception::ReadVision(root,context.request_gaze,
+                            result.context.test.face_follow/100.0f);
+                    }
                     newest=id;
                 }
             }

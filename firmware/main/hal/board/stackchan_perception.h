@@ -21,6 +21,8 @@ public:
     void OnWakeWordDetected();
     void OnConversationEnded();
     static std::string MonitorUrl();
+    // Web owner only, without the LVGL lock. Read/write the server's normal policy.
+    static bool NormalVisionConfig(const std::string& request, std::string& response);
     static bool StartTest();
     static void StopTest();
     static bool TestWorkerRunning();
