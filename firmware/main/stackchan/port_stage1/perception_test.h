@@ -42,6 +42,7 @@ DetectionTestState GetDetectionTestState();
 uint32_t DetectionTestOwner();
 bool StartDetectionTest(uint32_t client, const DetectionTestConfig& config);
 bool UpdateDetectionTest(uint32_t client, const DetectionTestConfig& config);
+bool SaveDetectionTestDraft(const DetectionTestConfig& config);
 bool RefreshDetectionTest(uint32_t client);
 bool StopDetectionTest(uint32_t client);
 }

@@ -1730,6 +1730,11 @@ bool RefreshDetectionTest(uint32_t client) {
     detection_test_refresh=GetHAL().millis();
     return true;
 }
+bool SaveDetectionTestDraft(const DetectionTestConfig& config) {
+    if (DetectionTestBusy() || !config.Valid() || !SettingsManager::SaveDetectionTest(config)) return false;
+    SetDetectionTestConfig(config);
+    return true;
+}
 bool UpdateDetectionTest(uint32_t client, const DetectionTestConfig& config) {
     if (!DetectionTestActive() || !config.Valid() || !RefreshDetectionTest(client)) return false;
     if (!SettingsManager::SaveDetectionTest(config)) return false;

@@ -22,4 +22,10 @@ int main() {
     assert(DetectionTestExpired(6000,0));
     assert(!DetectionTestExpired(4998,UINT32_MAX-1000));
     assert(DetectionTestExpired(4999,UINT32_MAX-1000));
+    DetectionTestConfig custom;
+    custom.body_threshold=27; custom.body_follow=44; custom.face_threshold=49;
+    custom.face_follow=61; custom.nms=32; custom.min_face=39; custom.contact=18; custom.away=30;
+    custom.mask=5; custom.revision=123;
+    const auto restored=DetectionTestConfig::FromValues(custom.Values());
+    assert(restored.Valid() && restored.Values()==custom.Values() && restored.revision==0);
 }

@@ -322,8 +322,10 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <section class="card">
 <h2>検知パラメータ</h2>
 <div id="dtFields"></div>
-<div class="buttons"><button id="dtApply" type="button" disabled>設定を適用</button><button id="dtReset" type="button">全項目を初期値に</button><button id="dtStatsReset" type="button" disabled>集計をリセット</button></div>
-<small>値はテスト中のみ有効です。適用すると新しい条件で集計を開始します。通常設定には保存されません。画面を離れると停止します。</small>
+<div class="buttons"><button id="dtApply" type="button">テスト設定を適用・保存</button><button id="dtReset" type="button">全項目を初期値に</button><button id="dtStatsReset" type="button" disabled>集計をリセット</button></div>
+<div class="buttons"><button id="dtSaveNormal" type="button">通常設定として保存</button><button id="dtLoadNormal" type="button">通常設定を読み込む</button></div>
+<span id="dtSaveStatus" class="status" role="status"></span>
+<small>テスト開始・適用でテスト値を本体に保存し、次回復元します。通常設定として保存すると、入力中の8項目をサーバーに保存し通常検知・追従に反映します。検知対象のON/OFFはテスト専用です。適用で集計をリセット。画面を離れるとテストを停止します。</small>
 </section>
 <section class="card monitor-fps" aria-label="映像フレームレート設定">
 <label for="monitorFps">最大フレームレート</label><select id="monitorFps" disabled></select>
@@ -521,20 +523,32 @@ const dtSpecs=[
  ['away','目線・離脱角度',28,1,90,'°','視線の正面からの角度がこの値以上なら離脱。大きいほど離脱条件が厳しくなります。一致角度より大きくします。']
 ];
 const dtInputs={};
+let dtHydrated=false,dtEdited=false;
+const dtSaveNormal=document.getElementById('dtSaveNormal'),dtLoadNormal=document.getElementById('dtLoadNormal'),dtSaveStatus=document.getElementById('dtSaveStatus');
+dtChecks.forEach(c=>c.addEventListener('change',()=>dtEdited=true));
 for(const [key,name,def,min,max,unit,desc] of dtSpecs){
  const row=document.createElement('div');row.className='dt-field';
  const label=document.createElement('label');label.textContent=name+'（'+unit+'）';
- const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;dtInputs[key]=field;
+ const field=document.createElement('input');field.type='number';field.min=min;field.max=max;field.step=1;field.value=def;dtInputs[key]=field;field.addEventListener('input',()=>dtEdited=true);
  field.id='dtInput_'+key;label.htmlFor=field.id;row.append(label,field);
- const reset=document.createElement('button');reset.type='button';reset.textContent='初期値';reset.onclick=()=>{field.value=def;};row.append(reset);
+ const reset=document.createElement('button');reset.type='button';reset.textContent='初期値';reset.onclick=()=>{field.value=def;dtEdited=true;};row.append(reset);
  const info=document.createElement('small');info.className='dt-info';info.title=desc;info.textContent='初期 '+def+unit+' / 範囲 '+min+'〜'+max+unit;label.title=desc;row.append(info);
  const current=document.createElement('small');current.className='dt-current';current.id='dtCurrent_'+key;info.append('　',current);
  document.getElementById('dtFields').append(row);
 }
-document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);};
+document.getElementById('dtReset').onclick=()=>{for(const [key,,def] of dtSpecs)dtInputs[key].value=def;dtChecks.forEach(c=>c.checked=true);dtEdited=true;};
 const dtClient=(Math.floor(Math.random()*2147483646)+1);
 let dtSelected=false,dtTimer=null,dtBusy=false,dtOwned=false,dtState=0,dtAvailable=false,dtApplied=null;
 let dtPending=null,dtKnown=false,dtOwner=0,dtLeaving=false;
+const dtActions=[];
+function dtFill(config,mask){
+ for(const [key] of dtSpecs)dtInputs[key].value=config[key];
+ if(mask)dtChecks.forEach((c,i)=>c.checked=Boolean(config.mask&(1<<i)));
+}
+function dtQueue(action,values){
+ if(dtActions.length>=8){dtSaveStatus.textContent='設定要求が混雑しています。再度操作してください';return;}
+ dtActions.push({action,values});dtSaveStatus.textContent='設定要求を受付';dtWakePoll();
+}
 function dtReservationStatus(){
  if(!dtPending)return;
  dtStatus.textContent=dtPending.action==='start'?'開始予約中：AI待機・操作可能になると自動開始します':'停止予約中：処理可能になり次第停止します';
@@ -554,12 +568,20 @@ function dtValues(){
 function dtControls(){
  dtStart.disabled=false;
  dtStop.disabled=false;
- dtApply.disabled=dtBusy||!dtOwned||dtState!==2;
- dtStatsReset.disabled=dtApply.disabled;
+ const permitted=dtKnown&&(dtState===0||(dtOwned&&dtState===2));
+ dtApply.disabled=!permitted;
+ dtSaveNormal.disabled=!permitted;
+ dtLoadNormal.disabled=false;
+ dtStatsReset.disabled=!(dtKnown&&dtOwned&&dtState===2);
 }
 function dtRender(d){
  dtKnown=true;dtOwner=d.owner;dtState=d.state;dtAvailable=Boolean(d.available);dtOwned=d.owner===dtClient&&dtState!==0;
  dtApplied=d.config;
+ if(!dtHydrated){
+  if(!dtEdited)dtFill(d.config,true);
+  dtHydrated=true;
+  if(dtPending?.action==='start'&&!dtPending.values)dtPending.values=dtValues();
+ }
  const labels=['停止中','起動要求中','検知テスト中','停止処理中'];
  dtStatus.textContent=labels[dtState]||'不明';
  if(dtState===0)dtStatus.textContent+=dtAvailable?'：開始できます':'：AIが待機状態になるまでお待ちください';
@@ -581,10 +603,22 @@ async function dtRequest(action,values){
    throw Error('HTTP '+res.status);
   }
   const d=await res.json();
+  if(action==='load_normal'||action==='save_normal'){
+   if(!d.vision||dtSpecs.some(([key,,def,min,max])=>!Number.isInteger(d.vision[key])||d.vision[key]<min||d.vision[key]>max))throw Error('invalid normal settings');
+   if(action==='load_normal'){dtFill(d.vision,false);dtEdited=true;}
+   dtSaveStatus.textContent=action==='save_normal'?'通常設定をサーバーに保存済み':'通常設定を入力欄へ読み込みました';
+   return true;
+  }
   if(!Number.isInteger(d.state)||!d.config)throw Error('invalid test status');
   dtRender(d);
+  if(action==='apply')dtSaveStatus.textContent='テスト設定を本体に保存済み';
+  if(action==='start')dtSaveStatus.textContent='テスト設定を本体に保存済み';
   return true;
- }catch(e){dtStatus.textContent='検知テスト要求失敗・未確認：'+e.message;dtAvailable=false;dtKnown=false;return false;}
+ }catch(e){
+  if(action==='load_normal'||action==='save_normal'||action==='apply')dtSaveStatus.textContent='設定要求失敗・未確認：'+e.message+'（通常設定は読み込みで確認できます）';
+  else dtStatus.textContent='検知テスト要求失敗・未確認：'+e.message;
+  dtAvailable=false;dtKnown=false;return false;
+ }
  finally{
   clearTimeout(timeout);dtBusy=false;dtControls();
   if(dtLeaving){
@@ -612,6 +646,16 @@ async function dtPoll(){
    if(ok&&dtPending===pending&&((pending.action==='start'&&dtOwned&&dtState===2)||(pending.action==='stop'&&dtState===0)))dtPending=null;
   }
  }
+ if(dtSelected&&!document.hidden&&!dtBusy&&dtActions.length){
+  const next=dtActions[0];
+  const normalRead=next.action==='load_normal';
+  if(normalRead||(dtKnown&&(dtState===0||(dtOwned&&dtState===2)))){
+   dtActions.shift();
+   await dtRequest(next.action,next.values);
+  }else if(dtKnown&&dtState===2&&!dtOwned){
+   dtActions.shift();dtSaveStatus.textContent='別の画面がテストを操作中です';
+  }
+ }
  if(dtSelected&&!document.hidden&&!dtBusy)await dtRequest(dtOwned?'heartbeat':null);
  dtReservationStatus();
  if(dtSelected&&!document.hidden)dtTimer=setTimeout(dtPoll,1000);
@@ -625,14 +669,20 @@ function dtWakePoll(){
  },0);
 }
 function dtLeave(){
- clearTimeout(dtTimer);dtPending=null;dtKnown=false;
+ clearTimeout(dtTimer);dtPending=null;dtActions.length=0;dtKnown=false;
  if(dtBusy)dtLeaving=true;
  if(dtOwned||dtBusy)dtSendStopBeacon();
 }
-dtStart.onclick=()=>{try{dtPending={action:'start',values:dtValues()};dtReservationStatus();dtWakePoll();}catch(e){dtStatus.textContent=e.message;}};
+dtStart.onclick=()=>{try{dtPending={action:'start',values:dtHydrated||dtEdited?dtValues():null};dtReservationStatus();dtWakePoll();}catch(e){dtStatus.textContent=e.message;}};
 dtStop.onclick=()=>{dtPending={action:'stop'};dtReservationStatus();dtWakePoll();};
-dtApply.onclick=()=>{try{dtRequest('apply',dtValues());}catch(e){dtStatus.textContent=e.message;}};
-dtStatsReset.onclick=()=>{if(dtApplied)dtRequest('apply',dtApplied);};
+dtApply.onclick=()=>{try{
+ const values=dtValues();
+ if(dtPending?.action==='start')dtPending.values=values;
+ dtQueue('apply',values);
+}catch(e){dtSaveStatus.textContent=e.message;}};
+dtStatsReset.onclick=()=>{if(dtApplied)dtQueue('apply',dtApplied);};
+dtSaveNormal.onclick=()=>{try{dtQueue('save_normal',dtValues());}catch(e){dtSaveStatus.textContent=e.message;}};
+dtLoadNormal.onclick=()=>dtQueue('load_normal');
 document.addEventListener('visibilitychange',()=>{if(document.hidden)dtLeave();else if(dtSelected)dtPoll();});
 window.addEventListener('pagehide',dtLeave);
 function showSettingsPage(){
@@ -2704,25 +2754,71 @@ esp_err_t WriteDetectionTest(httpd_req_t* req) {
     const char* action=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root,"action"));
     bool valid=cJSON_IsObject(root) && action && Uint(root,"client",1,2147483647,1,client);
     bool accepted=false;
+    const bool normal_read=valid && std::strcmp(action,"load_normal")==0;
+    const bool normal_write=valid && std::strcmp(action,"save_normal")==0;
+    DetectionTestConfig c;
+    if (valid && (normal_write || std::strcmp(action,"start")==0 || std::strcmp(action,"apply")==0)) {
+        const auto read=[&](const char* key,int lo,int hi,uint8_t& out) {
+            int n=0;
+            if (!Uint(root,key,lo,hi,1,n)) return false;
+            out=static_cast<uint8_t>(n);
+            return true;
+        };
+        valid=read("mask",1,7,c.mask) &&
+            read("body_threshold",1,100,c.body_threshold) && read("body_follow",1,100,c.body_follow) &&
+            read("face_threshold",1,100,c.face_threshold) && read("face_follow",1,100,c.face_follow) &&
+            read("nms",1,100,c.nms) && read("min_face",16,120,c.min_face) &&
+            read("contact",1,60,c.contact) && read("away",1,90,c.away) && c.Valid();
+    }
+    if(valid && (normal_read || normal_write)) {
+        bool allowed=normal_read;
+        if(normal_write) {
+            LvglLockGuard lock;
+            allowed=!DetectionTestBusy() || (DetectionTestActive() && DetectionTestOwner()==static_cast<uint32_t>(client));
+            if(allowed && DetectionTestActive()) RefreshDetectionTest(client);
+        }
+        cJSON_Delete(root);
+        if(!allowed) { Reply(req,"409 Conflict","{\"error\":\"test owned by another client\"}"); return ESP_OK; }
+        char json[256]{};
+        if(normal_write) std::snprintf(json,sizeof(json),
+            "{\"body_threshold\":%d,\"body_follow\":%d,\"face_threshold\":%d,\"face_follow\":%d,"
+            "\"nms\":%d,\"min_face\":%d,\"contact\":%d,\"away\":%d}",
+            c.body_threshold,c.body_follow,c.face_threshold,c.face_follow,c.nms,c.min_face,c.contact,c.away);
+        // Server I/O never holds LVGL or the motion/resource locks.
+        std::string response;
+        if(!StackChanPerception::NormalVisionConfig(json,response)) {
+            Reply(req,"502 Bad Gateway","{\"error\":\"server config request failed; reload to verify\"}"); return ESP_OK;
+        }
+        cJSON* returned=cJSON_Parse(response.c_str());
+        const cJSON* vision=cJSON_GetObjectItemCaseSensitive(returned,"vision");
+        DetectionTestConfig received;
+        const auto get=[&](const char* key,int lo,int hi,uint8_t& out) {
+            int value=0;
+            if(!Uint(vision,key,lo,hi,1,value)) return false;
+            out=static_cast<uint8_t>(value);
+            return true;
+        };
+        const bool ok=cJSON_IsObject(vision) &&
+            get("body_threshold",1,100,received.body_threshold) && get("body_follow",1,100,received.body_follow) &&
+            get("face_threshold",1,100,received.face_threshold) && get("face_follow",1,100,received.face_follow) &&
+            get("nms",1,100,received.nms) && get("min_face",16,120,received.min_face) &&
+            get("contact",1,60,received.contact) && get("away",1,90,received.away) && received.Valid();
+        received.mask=c.mask;
+        cJSON_Delete(returned);
+        if(!ok || (normal_write && received.Values()!=c.Values())) {
+            Reply(req,"502 Bad Gateway","{\"error\":\"server config not verified\"}"); return ESP_OK;
+        }
+        Reply(req,"200 OK",response.c_str());
+        return ESP_OK;
+    }
     if (valid) {
         LvglLockGuard lock;
         if (std::strcmp(action,"stop")==0) accepted=StopDetectionTest(client);
         else if (std::strcmp(action,"heartbeat")==0) accepted=RefreshDetectionTest(client);
-        else if (std::strcmp(action,"start")==0 || std::strcmp(action,"apply")==0) {
-            DetectionTestConfig c;
-            const auto read=[&](const char* key,int lo,int hi,uint8_t& out) {
-                int n=0;
-                if (!Uint(root,key,lo,hi,1,n)) return false;
-                out=static_cast<uint8_t>(n);
-                return true;
-            };
-            valid=read("mask",1,7,c.mask) &&
-                read("body_threshold",1,100,c.body_threshold) && read("body_follow",1,100,c.body_follow) &&
-                read("face_threshold",1,100,c.face_threshold) && read("face_follow",1,100,c.face_follow) &&
-                read("nms",1,100,c.nms) && read("min_face",16,120,c.min_face) &&
-                read("contact",1,60,c.contact) && read("away",1,90,c.away) && c.Valid();
-            if (valid) accepted=std::strcmp(action,"start")==0?StartDetectionTest(client,c):UpdateDetectionTest(client,c);
-        } else valid=false;
+        else if (std::strcmp(action,"start")==0) accepted=StartDetectionTest(client,c);
+        else if (std::strcmp(action,"apply")==0)
+            accepted=DetectionTestBusy()?UpdateDetectionTest(client,c):SaveDetectionTestDraft(c);
+        else valid=false;
     }
     cJSON_Delete(root);
     if (!valid) Reply(req,"400 Bad Request","{\"error\":\"invalid detection test request\"}");
