@@ -47,8 +47,9 @@ managed_components/
 .vscode/
 .cache/
 
-# Python virtual environment
+# Python
 .venv/
+/__pycache__/
 
 # Debug / Release files
 Debug/
