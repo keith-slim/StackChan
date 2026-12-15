@@ -19,6 +19,14 @@ constexpr ConversationPerceptionMode ResolveConversationPerception(
 constexpr bool WakeFaceMayShow(DeviceState state, bool standalone) {
     return !standalone && (state == kDeviceStateListening || state == kDeviceStateSpeaking);
 }
+// A sleep wake greeting is standalone speech that returns to Idle before
+// the wake word hands off to listening. That intermediate Idle is not the
+// end of the conversation the wake word started, so it must not stop the
+// perception worker; the worker waits for the handoff, and its existing
+// start timeout still ends it if the handoff is abandoned.
+constexpr bool StopPerceptionOnConversationEnd(bool wake_handoff_pending) {
+    return !wake_handoff_pending;
+}
 // Reserve neck control for search/tracking throughout the conversation,
 // including the intervals between face/body corrections.
 constexpr bool SpeechNeckYieldsToTracking(DeviceState state, bool standalone) {

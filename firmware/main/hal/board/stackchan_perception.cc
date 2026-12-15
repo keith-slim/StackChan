@@ -306,6 +306,11 @@ bool StackChanPerception::TestWorkerRunning()
 
 void StackChanPerception::OnConversationEnded()
 {
+    if (!stackchan::stage1::StopPerceptionOnConversationEnd(
+            Application::GetInstance().IsWakeWordHandoffPending())) {
+        ESP_LOGI(kTag, "Wake handoff pending; keeping face tracking worker");
+        return;
+    }
     std::lock_guard<std::mutex> lock(worker_mutex_);
     if (worker_test_) return;
     stop_requested_.store(true, std::memory_order_release);

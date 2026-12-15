@@ -4,6 +4,10 @@
 
 using namespace stackchan::stage1;
 int main() {
+    // The Idle between a sleep wake greeting and the listening handoff
+    // must not stop the perception worker the wake word started.
+    assert(!StopPerceptionOnConversationEnd(true));
+    assert(StopPerceptionOnConversationEnd(false));
     for (int i=kDeviceStateUnknown; i<=kDeviceStateFatalError; ++i) {
         const auto state = static_cast<DeviceState>(i);
         assert(ConversationPerceptionAllowed(state, false) ==
