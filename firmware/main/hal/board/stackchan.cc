@@ -530,6 +530,7 @@ private:
             if (!last_charge_error_)
                 ESP_LOGW(TAG, "Charge protection I2C failed: %s; retry on next check", esp_err_to_name(err));
             last_charge_error_ = true;
+            last_charge_check_ms_ = now_ms - 30000;  // retry on the next poll
             return;
         }
         const int previous = charge::Applied();
@@ -566,10 +567,14 @@ private:
                 power_state_.charging           = charging;
                 power_state_.discharging        = discharging;
                 power_state_.status_valid       = true;
+            } else {
+                power_state_.status_valid = false;
             }
             if (level_err == ESP_OK) {
                 power_state_.battery_level       = battery_level;
                 power_state_.battery_level_valid = true;
+            } else {
+                power_state_.battery_level_valid = false;
             }
         }
 
@@ -996,10 +1001,12 @@ uint8_t hal_bridge::board_get_speaker_volume()
     int volume = 70;
     Settings settings("audio", false);
     volume = settings.GetInt("output_volume", volume);
-    if (volume <= 0) {
-        volume = 10;
+    if (volume < 0) {
+        volume = 0;
+    } else if (volume > 100) {
+        volume = 100;
     }
-    return volume;
+    return static_cast<uint8_t>(volume);
 }
 
 void hal_bridge::toggle_xiaozhi_chat_state()

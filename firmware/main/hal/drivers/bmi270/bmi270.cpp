@@ -106,25 +106,9 @@ bool BMI270::begin()
         return false;
     }
 
-    // Configure Gyro
-    config.type = BMI2_GYRO;
-    rslt        = bmi2_get_sensor_config(&config, 1, &_bmi);
-    if (rslt == BMI2_OK) {
-        config.cfg.gyr.odr         = BMI2_GYR_ODR_100HZ;
-        config.cfg.gyr.range       = BMI2_GYR_RANGE_2000;
-        config.cfg.gyr.bwp         = BMI2_GYR_NORMAL_MODE;
-        config.cfg.gyr.filter_perf = BMI2_PERF_OPT_MODE;
-        config.cfg.gyr.noise_perf  = BMI2_PERF_OPT_MODE;
-        rslt                       = bmi2_set_sensor_config(&config, 1, &_bmi);
-    }
-    if (rslt != BMI2_OK) {
-        ESP_LOGE(TAG, "Gyro config failed: %d", rslt);
-        return false;
-    }
-
-    // Enable sensors
-    uint8_t sensor_list[2] = {BMI2_ACCEL, BMI2_GYRO};
-    rslt                   = bmi2_sensor_enable(sensor_list, 2, &_bmi);
+    // Gyro stays off: nothing consumes it, and shake detection is accel-only.
+    uint8_t sensor_list[1] = {BMI2_ACCEL};
+    rslt                   = bmi2_sensor_enable(sensor_list, 1, &_bmi);
     if (rslt != BMI2_OK) {
         ESP_LOGE(TAG, "Sensor enable failed: %d", rslt);
         return false;
@@ -148,11 +132,7 @@ bool BMI270::update()
         _data.accel_y = lsb_to_mps2(sens_data.acc.y, 2.0f, 16);
         _data.accel_z = lsb_to_mps2(sens_data.acc.z, 2.0f, 16);
 
-        // Convert Gyro
-        // Assuming 2000dps range and 16-bit resolution
-        _data.gyro_x = lsb_to_dps(sens_data.gyr.x, 2000.0f, 16);
-        _data.gyro_y = lsb_to_dps(sens_data.gyr.y, 2000.0f, 16);
-        _data.gyro_z = lsb_to_dps(sens_data.gyr.z, 2000.0f, 16);
+        _data.gyro_x = _data.gyro_y = _data.gyro_z = 0.0f;
 
         return true;
     }

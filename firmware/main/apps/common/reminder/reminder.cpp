@@ -58,7 +58,7 @@ public:
         uint32_t now = GetHAL().millis();
 
         for (auto it = _reminders.begin(); it != _reminders.end();) {
-            if (now >= it->triggerAt) {
+            if (static_cast<int32_t>(now - it->triggerAt) >= 0) {
                 onReminderTriggered.emit(it->id, it->message);
                 if (it->repeat) {
                     it->triggerAt = now + it->duration;

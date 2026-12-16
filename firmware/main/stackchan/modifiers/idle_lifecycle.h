@@ -17,6 +17,9 @@ struct State {
     bool conversation_active;
     bool wake_active;
     bool explicit_sleep;
+    // Sleep wake greeting still handing off to listening: the intermediate
+    // Idle is not the end of the conversation the wake word started.
+    bool wake_handoff_pending = false;
 };
 
 // Add future idle/scene/decoration decisions here rather than duplicating
@@ -29,7 +32,8 @@ struct Decision {
 
 inline Decision Resolve(const State& state)
 {
-    const bool finished = state.device_idle && !state.announcement_active;
+    const bool finished = state.device_idle && !state.announcement_active &&
+                          !state.wake_handoff_pending;
     const bool restore_conversation =
         finished && state.conversation_active &&
         !state.scene_active && !state.wake_active;

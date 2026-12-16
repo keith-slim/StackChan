@@ -164,8 +164,10 @@ XiaozhiConfig_t get_xiaozhi_config()
     XiaozhiConfig_t config;
 
     Settings settings(_xiaozhi_config_nvs_ns.data(), false);
-    config.idleRandomMovementLevel =
+    const int idle_level =
         settings.GetInt(_xiaozhi_config_idle_random_movement_key.data(), config.idleRandomMovementLevel);
+    config.idleRandomMovementLevel =
+        static_cast<uint8_t>(idle_level < 0 ? 0 : (idle_level > 3 ? 3 : idle_level));
     config.startAiAgentOnBoot =
         settings.GetBool(_xiaozhi_config_start_ai_agent_on_boot_key.data(), config.startAiAgentOnBoot);
 

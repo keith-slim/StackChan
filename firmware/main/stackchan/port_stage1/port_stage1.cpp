@@ -1067,6 +1067,9 @@ SpeechEffectsRuntime speech_effects;
 void DreamRemarkTick(StackChan& sc, const State& state, uint32_t now, bool interrupted_by_user) {
     if (!voice::FollowupActive()) {
         dream_remark_motif = avatar_dream::Motif::None;
+        // A cancel requested outside a followup must not leak into the next
+        // dream remark episode.
+        dream_remark_cancel_requested.store(false);
         if (state.phase != Phase::NapSleep) completed_dream.Clear();
         return;
     }
@@ -1796,7 +1799,7 @@ static bool TickDetectionTest(StackChan& sc, uint32_t now) {
     // Keep independent deadlines from accumulating stale work while testing.
     std::time_t epoch=std::time(nullptr);
     std::tm local{};
-    const bool valid=epoch>1700000000 && localtime_r(&epoch,&local) && local.tm_year>=124;
+    const bool valid=epoch>1700000000 && epoch<=4102444800LL && localtime_r(&epoch,&local) && local.tm_year>=124;
     r.schedule.MaintainNapSchedule(now,static_cast<uint16_t>(local.tm_hour*60+local.tm_min),valid,esp_random(),true);
     r.schedule.DiscardDueTheatre(now,esp_random());
     if (const auto* cfg=voice::Current()) voice::PollMonologue(*cfg,r.phase,false,now);
@@ -1893,7 +1896,7 @@ void Update(StackChan& sc) {
     }
     std::time_t epoch = std::time(nullptr);
     std::tm local{};
-    const bool valid = epoch > 1700000000 && localtime_r(&epoch, &local) && local.tm_year >= 124;
+    const bool valid = epoch > 1700000000 && epoch <= 4102444800LL && localtime_r(&epoch, &local) && local.tm_year >= 124;
     const auto minute = static_cast<uint16_t>(valid ? local.tm_hour * 60 + local.tm_min : 0);
     if (r.cue_active) {
         r.schedule.MaintainNapSchedule(now, minute, valid, esp_random(), true);

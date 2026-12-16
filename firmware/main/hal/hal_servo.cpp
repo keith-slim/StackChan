@@ -447,17 +447,20 @@ public:
             }
             _sweep_hold_raw = -1;
         }
-        _torque_command_known = true;
         _move_read_failed = false;
         _feedback_position = -1;
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
         const auto receipt = enabled ? (_enabling_for_command ? _command_identity : CommandIdentity{}) : feedback_identity();
-        if (_scs_bus.EnableTorque(_config.id, enabled ? 1 : 0) != 1)
+        const bool torque_sent = _scs_bus.EnableTorque(_config.id, enabled ? 1 : 0) == 1;
+        if (!torque_sent)
             fault(FaultOp::Write, receipt, -1, kTxFailed);
         observe_protocol(receipt, -1);
         if (!enabled) { _monitor_target = -1; _physical_identity = {}; reset_stall_detection(); }
-        Servo::setTorqueEnabled(enabled);
+        // Only cache the commanded state once the write actually went out;
+        // a failed TX must be retried by the next call, not remembered.
+        _torque_command_known = torque_sent;
+        if (torque_sent) Servo::setTorqueEnabled(enabled);
         bus_lock.unlock();
     }
 
@@ -937,10 +940,11 @@ private:
         _last_tracking_raw = -1;
         _last_ack_raw = -1;
         const auto receipt = targetMode == Mode::Position ? _command_identity : CommandIdentity{};
-        if (_scs_bus.SwitchMode(_config.id, static_cast<uint8_t>(targetMode)) < 0)
+        const bool mode_sent = _scs_bus.SwitchMode(_config.id, static_cast<uint8_t>(targetMode)) >= 0;
+        if (!mode_sent)
             fault(FaultOp::Write, receipt, -1, kModeFailed);
         observe_protocol(receipt, -1);
-        _current_mode = targetMode;
+        if (mode_sent) _current_mode = targetMode;
     }
 };
 

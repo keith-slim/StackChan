@@ -26,6 +26,7 @@ namespace {
 constexpr char kTag[] = "NVS-SD";
 constexpr char kFormat[] = "stackchan-nvs-v1";
 constexpr char kRestoreNamespace[] = "sc_restore";
+constexpr char kFactoryResetNamespace[] = "sc_reset";
 constexpr char kRestoreKey[] = "pending";
 constexpr size_t kChecksumSize = 17;
 constexpr size_t kMaxItems = 512;
@@ -196,7 +197,8 @@ bool BuildSnapshot(std::string& out) {
     while(err==ESP_OK) {
         nvs_entry_info_t info={};
         if(nvs_entry_info(it,&info)!=ESP_OK){err=ESP_FAIL;break;}
-        if (std::strcmp(info.namespace_name, kRestoreNamespace) == 0) {
+        if (std::strcmp(info.namespace_name, kRestoreNamespace) == 0 ||
+            std::strcmp(info.namespace_name, kFactoryResetNamespace) == 0) {
             err = nvs_entry_next(&it);
             continue;
         }
@@ -278,6 +280,9 @@ bool ParseSnapshot(const std::string& text, std::vector<Item>& items,
             const auto* value=cJSON_GetObjectItemCaseSensitive(row,"value");
             if(!cJSON_IsString(ns)||!cJSON_IsString(key)||
                !cJSON_IsNumber(type)||!cJSON_IsString(value)) {ok=false;break;}
+            // Snapshots written before sc_reset was excluded must not
+            // resurrect a pending factory reset on restore.
+            if (std::strcmp(ns->valuestring, kFactoryResetNamespace) == 0) continue;
             Item item{ns->valuestring,key->valuestring,value->valuestring,
                       static_cast<nvs_type_t>(type->valueint)};
             if(!ValidName(item.ns)||item.ns==kRestoreNamespace||!ValidName(item.key)||!ValidValue(item)) {ok=false;break;}

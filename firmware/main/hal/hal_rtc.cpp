@@ -49,6 +49,21 @@ void Hal::syncRtcTimeToSystem()
     m5::rtc_date_t date;
     m5::rtc_time_t time;
     if (_pcf8563->getDateTime(&date, &time)) {
+        // A dead backup battery leaves VL set and garbage in the registers;
+        // mktime would silently normalize that into a plausible future date.
+        const bool plausible = !_pcf8563->getVoltLow() &&
+                               date.year >= 2024 && date.year <= 2099 &&
+                               date.month >= 1 && date.month <= 12 &&
+                               date.date >= 1 && date.date <= 31 &&
+                               time.hours >= 0 && time.hours <= 23 &&
+                               time.minutes >= 0 && time.minutes <= 59 &&
+                               time.seconds >= 0 && time.seconds <= 59;
+        if (!plausible) {
+            mclog::tagError(_tag, "rtc time implausible (vl={}, {:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}); not syncing",
+                            _pcf8563->getVoltLow(), date.year, date.month, date.date,
+                            time.hours, time.minutes, time.seconds);
+            return;
+        }
         struct tm tm_curr = {0};
         tm_curr.tm_year   = date.year - 1900;
         tm_curr.tm_mon    = date.month - 1;
@@ -64,6 +79,16 @@ void Hal::syncRtcTimeToSystem()
         tzset();
 
         time_t t = mktime(&tm_curr);
+        struct tm roundtrip = {0};
+        if (t <= 0 || !gmtime_r(&t, &roundtrip) ||
+            roundtrip.tm_year != date.year - 1900 || roundtrip.tm_mon != date.month - 1 ||
+            roundtrip.tm_mday != date.date || roundtrip.tm_hour != time.hours ||
+            roundtrip.tm_min != time.minutes || roundtrip.tm_sec != time.seconds) {
+            setenv("TZ", current_tz.empty() ? "UTC0" : current_tz.c_str(), 1);
+            tzset();
+            mclog::tagError(_tag, "rtc time failed roundtrip check; not syncing");
+            return;
+        }
 
         // Restore original TZ
         if (!current_tz.empty()) {

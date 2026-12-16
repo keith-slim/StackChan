@@ -133,6 +133,13 @@ void Hal::xiaozhi_mcp_init()
                            int speed = properties["speed"].value<int>();
                            int yaw   = properties["yaw"].value<int>();
                            int pitch = properties["pitch"].value<int>();
+                           // -9999 is the "unspecified" sentinel, so the schema
+                           // range cannot express the real limits; check here.
+                           if ((yaw != -9999 && (yaw < -128 || yaw > 128)) ||
+                               (pitch != -9999 && (pitch < 0 || pitch > 90))) {
+                               mclog::tagWarn(_tag, "set_head_angles out of range: yaw={}, pitch={}", yaw, pitch);
+                               return false;
+                           }
 
                            mclog::tagInfo(_tag, "motion set_angles: yaw: {}, pitch: {}, speed: {}", yaw, pitch, speed);
 

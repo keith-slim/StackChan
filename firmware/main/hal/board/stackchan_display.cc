@@ -59,7 +59,8 @@ stackchan::idle_lifecycle::State CurrentIdleState(bool device_idle, bool explici
             stackchan::stage1::IsAutonomousSceneActive(),
             stackchan::stage1::IsConversationFaceActive(),
             stackchan::stage1::IsWakeSequenceActive(),
-            explicit_sleep};
+            explicit_sleep,
+            Application::GetInstance().IsWakeWordHandoffPending()};
 }
 }
 
@@ -610,7 +611,8 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
     // end the temporary greeting before the normal speech emotion is saved.
     const bool wake_ui_neutral = expressions_.ConsumeWakeNeutral(strcmp(emotion, "neutral") == 0);
     if (wake_ui_neutral && expressions_.WakeFaceActive()) return true;
-    if (!wake_ui_neutral) EndWakeFaceSmile();
+    if (!wake_ui_neutral && !Application::GetInstance().IsWakeWordHandoffPending())
+        EndWakeFaceSmile();
 
     // Audio can enter idle and start a queued sleep scene before its final
     // neutral display callback arrives. Protect ALL shared sleep preparation
@@ -792,7 +794,8 @@ void StackChanAvatarDisplay::SetChatMessage(
         if (content[0] == '\0') return;
         // The cached reply subtitle is part of the wake prelude, not a
         // model answer that ends the face-discovery greeting.
-        if (!IsLocalWakeReply()) EndWakeFaceSmile();
+        if (!IsLocalWakeReply() && !Application::GetInstance().IsWakeWordHandoffPending())
+            EndWakeFaceSmile();
 
         // The existing protocol can stream TTS sentence text without an
         // llm.emotion packet. Match S3's conservative speech heuristics,
@@ -1097,7 +1100,10 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         stackchan::stage1::WakeFaceMayShow(Application::GetInstance().GetDeviceState(), standalone_speech);
     if (may_be_word && !standalone_speech) {
         expressions_.WaitWakeNeutral();
-    } else if (!conversation_speaking) {
+    } else if (!conversation_speaking &&
+               !Application::GetInstance().IsWakeWordHandoffPending()) {
+        // The standalone sleep wake greeting and its intermediate STANDBY
+        // must not consume the arm before listening starts.
         EndWakeFaceSmile();
     }
     const bool wake_handoff = may_be_word && !standalone_speech &&

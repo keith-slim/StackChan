@@ -57,6 +57,7 @@ std::string Hal::startMicTest(std::function<void(MicTestStatus)> onStatusUpdate)
         return "failed to allocate mic test buffer";
     }
 
+    const bool input_was_enabled = audio_codec->input_enabled();
     audio_codec->EnableInput(true);
     onStatusUpdate(MicTestStatus::Recording);
 
@@ -80,7 +81,7 @@ std::string Hal::startMicTest(std::function<void(MicTestStatus)> onStatusUpdate)
         recorded_frame_count += frames_to_read;
     }
 
-    audio_codec->EnableInput(false);
+    if (!input_was_enabled) audio_codec->EnableInput(false);
 
     if (recorded_frame_count == 0) {
         mclog::tagError(_tag, "mic test captured no audio");
@@ -127,11 +128,13 @@ void Hal::getMicWaveformFrame(std::vector<int16_t>& data)
 
     const size_t input_channels = std::max(audio_codec->input_channels(), 1);
     std::vector<int16_t> input_chunk(_mic_waveform_capture_frames * input_channels);
-    if (!audio_codec->input_enabled()) {
+    const bool input_was_enabled = audio_codec->input_enabled();
+    if (!input_was_enabled) {
         audio_codec->EnableInput(true);
     }
 
     const bool read_ok = audio_codec->InputData(input_chunk);
+    if (!input_was_enabled) audio_codec->EnableInput(false);
 
     if (!read_ok) {
         mclog::tagError(_tag, "mic waveform capture failed");
