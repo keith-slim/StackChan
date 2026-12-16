@@ -26,24 +26,6 @@ enum class HeadPetGesture { None, Press, Release, SwipeForward, SwipeBackward };
  * @brief
  *
  */
-enum class WsSignalSource {
-    Local = 0,
-    Remote,
-};
-
-/**
- * @brief
- *
- */
-struct WsTextMessage_t {
-    std::string name;
-    std::string content;
-};
-
-/**
- * @brief
- *
- */
 enum class ImuMotionEvent {
     None = 0,
     Shake,
@@ -54,33 +36,6 @@ enum class ImuMotionEvent {
  *
  */
 
-
-/**
- * @brief
- *
- */
-enum class CommonLogLevel {
-    Info = 0,
-    Warning,
-    Error,
-};
-
-/**
- * @brief
- *
- */
-namespace app_center {
-
-struct AppInfo_t {
-    std::string name;
-    std::string iconUrl;
-    std::string description;
-    std::string firmwareUrl;
-};
-
-using AppInfoList_t = std::vector<AppInfo_t>;
-
-};  // namespace app_center
 
 /**
  * @brief
@@ -202,14 +157,6 @@ public:
     XiaozhiConfig_t getXiaozhiConfig();
     void setXiaozhiConfig(XiaozhiConfig_t config);
 
-    /* ----------------------------------- BLE ---------------------------------- */
-    uitk::Signal<const char*> onBleMotionData;
-    uitk::Signal<const char*> onBleAvatarData;
-    uitk::Signal<const char*> onBleConfigData;
-    uitk::Signal<const char*> onBleRgbData;
-
-    void startBleServer();
-    bool isBleConnected();
     bool hasSavedWifi();
 
     /* --------------------------------- HeadPet -------------------------------- */
@@ -233,20 +180,6 @@ public:
     /* ---------------------------------- Power --------------------------------- */
     void setServoPowerEnabled(bool enabled);
 
-    /* -------------------------------- Websocket ------------------------------- */
-    uitk::Signal<std::string_view> onWsMotionData;
-    uitk::Signal<std::string_view> onWsAvatarData;
-    uitk::Signal<std::string> onWsCallRequest;
-    uitk::Signal<bool> onWsCallResponse;
-    uitk::Signal<WsSignalSource> onWsCallEnd;
-    uitk::Signal<const WsTextMessage_t&> onWsTextMessage;
-    uitk::Signal<bool> onWsVideoModeChange;
-    uitk::Signal<std::shared_ptr<LvglImage>> onWsVideoFrame;
-    uitk::Signal<std::string_view> onWsDanceData;
-    uitk::Signal<CommonLogLevel, std::string_view> onWsLog;
-
-    void startWebSocketAvatarService(std::function<void(std::string_view)> onStartLog);
-
     /* ----------------------------------- IMU ---------------------------------- */
     uitk::Signal<ImuMotionEvent> onImuMotionEvent;
 
@@ -256,12 +189,6 @@ public:
     void setTimezone(std::string_view tz);
     std::string getTimezone();
 
-    /* --------------------------------- EspNow --------------------------------- */
-    uitk::Signal<const std::vector<uint8_t>&> onEspNowData;
-    bool startEspNow(int channel);
-    bool espNowSend(const std::vector<uint8_t>& data, const uint8_t* destAddr = nullptr);
-    void setLaserEnabled(bool enabled);
-
     /* ------------------------------- Warm Reboot ------------------------------ */
     void requestWarmReboot(int appIndex);
     int getWarmRebootTarget();
@@ -270,17 +197,8 @@ public:
     bool consumeAppSetupRequest();
 
     /* --------------------------------- Network -------------------------------- */
-    void startNetwork(std::function<void(std::string_view)> onLog);
     WifiStatus getWifiStatus();
     void startSntp();
-
-    /* -------------------------------- App center ------------------------------- */
-    app_center::AppInfoList_t fetchAppList();
-    void launchApp(std::string_view url, std::function<void(int)> onProgress);
-
-    /* --------------------------------- EzData --------------------------------- */
-    void startEzDataService(std::function<void(std::string_view)> onStartLog);
-    uitk::Signal<std::string_view> onEzdataPairCode;
 
     /* ---------------------------------- Audio --------------------------------- */
     void setSpeakerVolume(uint8_t volume, bool permanent = false);
@@ -295,7 +213,6 @@ private:
     void xiaozhi_board_init();
     void lvgl_init();
     void xiaozhi_mcp_init();
-    void ble_init(bool useAltUuid);
     void servo_init();
     void head_touch_init();
     void io_expander_init();

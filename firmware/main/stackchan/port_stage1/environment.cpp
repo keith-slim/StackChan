@@ -1,6 +1,6 @@
 #include "environment.h"
 
-#include <ArduinoJson.h>
+#include <cJSON.h>
 #include <board.h>
 #include <http.h>
 #include <network_interface.h>
@@ -79,22 +79,32 @@ uint64_t NowMs() {
     return static_cast<uint64_t>(esp_timer_get_time() / 1000);
 }
 
-class PsramJsonAllocator final : public ArduinoJson::Allocator {
-public:
-    void* allocate(size_t size) override {
-        return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    void deallocate(void* pointer) override { heap_caps_free(pointer); }
-    void* reallocate(void* pointer, size_t size) override {
-        return heap_caps_realloc(pointer, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-};
-
 bool CopyText(const char* source, char* output, size_t capacity) {
     if (!source || !output || capacity == 0) return false;
     const size_t length = std::strlen(source);
     if (length == 0 || length >= capacity) return false;
     std::memcpy(output, source, length + 1);
+    return true;
+}
+
+
+// cJSON allocations already go through the PSRAM-preferring hooks installed
+// in main.cpp, so parsing needs no custom allocator here.
+struct JsonDoc {
+    cJSON* root = nullptr;
+    explicit JsonDoc(const char* text) : root(cJSON_Parse(text)) {}
+    ~JsonDoc() { cJSON_Delete(root); }
+    JsonDoc(const JsonDoc&) = delete;
+    JsonDoc& operator=(const JsonDoc&) = delete;
+};
+const char* JsonString(const cJSON* object, const char* key) {
+    const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+    return cJSON_IsString(item) ? item->valuestring : "";
+}
+bool JsonNumber(const cJSON* object, const char* key, double& value) {
+    const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (!cJSON_IsNumber(item)) return false;
+    value = item->valuedouble;
     return true;
 }
 
@@ -154,18 +164,16 @@ bool FetchLocation(LocationInfo& output, int& status_code) {
     Buffer body(static_cast<char*>(heap_caps_malloc(1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
                 heap_caps_free);
     if (!body || !ReadUrl(URL, body.get(), 1024, status_code)) return false;
-    PsramJsonAllocator allocator;
-    ArduinoJson::JsonDocument document(&allocator);
-    if (ArduinoJson::deserializeJson(document, body.get())) return false;
-    const auto root = document.as<ArduinoJson::JsonObjectConst>();
-    const char* result = root["status"] | "";
-    const char* city = root["city"] | "";
-    const char* region = root["regionName"] | "";
-    if (std::strcmp(result, "success") != 0 || !root["lat"].is<double>() ||
-        !root["lon"].is<double>()) return false;
+    JsonDoc document(body.get());
+    const cJSON* root = document.root;
+    if (!cJSON_IsObject(root)) return false;
+    const char* result = JsonString(root, "status");
+    const char* city = JsonString(root, "city");
+    const char* region = JsonString(root, "regionName");
     LocationInfo updated;
-    updated.latitude = root["lat"].as<double>();
-    updated.longitude = root["lon"].as<double>();
+    if (std::strcmp(result, "success") != 0 ||
+        !JsonNumber(root, "lat", updated.latitude) ||
+        !JsonNumber(root, "lon", updated.longitude)) return false;
     if (!std::isfinite(updated.latitude) || !std::isfinite(updated.longitude) ||
         updated.latitude < -90 || updated.latitude > 90 ||
         updated.longitude < -180 || updated.longitude > 180 ||
@@ -191,22 +199,22 @@ bool FetchWeather(const LocationInfo& location, const char* api_key,
     std::memset(url, 0, sizeof(url));
     if (!read) return false;
 
-    PsramJsonAllocator allocator;
-    ArduinoJson::JsonDocument document(&allocator);
-    if (ArduinoJson::deserializeJson(document, body.get())) return false;
-    const auto root = document.as<ArduinoJson::JsonObjectConst>();
-    const auto main = root["main"].as<ArduinoJson::JsonObjectConst>();
-    const auto conditions = root["weather"].as<ArduinoJson::JsonArrayConst>();
-    if (main.isNull() || conditions.isNull() || conditions.size() == 0) return false;
-    const auto condition = conditions[0].as<ArduinoJson::JsonObjectConst>();
-    if (!main["temp"].is<double>() || !main["humidity"].is<double>() ||
-        !condition["id"].is<double>() || !root["timezone"].is<double>()) return false;
-    const double temperature = main["temp"].as<double>();
-    const double humidity = main["humidity"].as<double>();
-    const double code = condition["id"].as<double>();
-    const double offset = root["timezone"].as<double>();
-    const char* description = condition["description"] | "";
-    const char* icon = condition["icon"] | "";
+    JsonDoc document(body.get());
+    const cJSON* root = document.root;
+    if (!cJSON_IsObject(root)) return false;
+    const cJSON* main = cJSON_GetObjectItemCaseSensitive(root, "main");
+    const cJSON* conditions = cJSON_GetObjectItemCaseSensitive(root, "weather");
+    if (!cJSON_IsObject(main) || !cJSON_IsArray(conditions) ||
+        cJSON_GetArraySize(conditions) == 0) return false;
+    const cJSON* condition = cJSON_GetArrayItem(conditions, 0);
+    if (!cJSON_IsObject(condition)) return false;
+    double temperature = 0, humidity = 0, code = 0, offset = 0;
+    if (!JsonNumber(main, "temp", temperature) ||
+        !JsonNumber(main, "humidity", humidity) ||
+        !JsonNumber(condition, "id", code) ||
+        !JsonNumber(root, "timezone", offset)) return false;
+    const char* description = JsonString(condition, "description");
+    const char* icon = JsonString(condition, "icon");
     if (!std::isfinite(temperature) || humidity < 0 || humidity > 100 ||
         std::floor(humidity) != humidity || code < 0 || code > 999 ||
         std::floor(code) != code || offset < -86400 || offset > 86400 ||

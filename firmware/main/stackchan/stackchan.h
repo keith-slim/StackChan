@@ -6,7 +6,6 @@
 #pragma once
 #include "modifiable.h"
 #include "modifiers/modifiers.h"
-#include "json/json_helper.h"
 #include "port_stage1/port_stage1.h"
 #include "config/low_battery.h"
 #include <memory>
@@ -159,40 +158,6 @@ public:
 
         _left_neon_light.update();
         _right_neon_light.update();
-    }
-
-    /**
-     * @brief
-     *
-     * @param jsonContent
-     */
-    void updateAvatarFromJson(const char* jsonContent)
-    {
-        if (_avatar) {
-            avatar::update_from_json(_avatar.get(), jsonContent);
-        }
-    }
-
-    /**
-     * @brief
-     *
-     * @param jsonContent
-     */
-    void updateMotionFromJson(const char* jsonContent)
-    {
-        if (_motion) {
-            motion::update_from_json(_motion.get(), jsonContent);
-        }
-    }
-
-    /**
-     * @brief
-     *
-     * @param jsonContent
-     */
-    void updateNeonLightFromJson(const char* jsonContent)
-    {
-        addon::update_neon_light_from_json(&_left_neon_light, &_right_neon_light, jsonContent);
     }
 
 private:
