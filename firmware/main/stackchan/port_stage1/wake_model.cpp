@@ -187,6 +187,21 @@ bool stackchan_wake_micro_active() {
     return stackchan::stage1::wake_model::micro_active.load();
 }
 
+// Startup greeting call name override: only the custom micro model has
+// a registered name worth announcing. WakeNet keeps the existing
+// esp_srmodel wake words, including when micro fell back to WakeNet.
+bool stackchan_wake_display_name(char* name, size_t capacity) {
+    using namespace stackchan::stage1::wake_model;
+    if (name == nullptr || capacity == 0 || !micro_active.load()) return false;
+    std::lock_guard<std::mutex> lock(mutex);
+    micro_wake_word::Info info{};
+    if (!micro_wake_word::Registered(info) || info.name[0] == '\0') return false;
+    const size_t length = std::strlen(info.name);
+    if (length >= capacity) return false;
+    std::memcpy(name, info.name, length + 1);
+    return true;
+}
+
 uint32_t stackchan_wake_generation() {
     return stackchan::stage1::wake_model::generation.load();
 }
