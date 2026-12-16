@@ -12,6 +12,9 @@
 #include "sensor_monitor.h"
 #include <cmath>
 #include "setup_web.h"
+#if CONFIG_WAKE_WORD_SWITCHING
+#include "wake_model.h"
+#endif
 #include <stackchan/services/settings/settings_manager.h>
 #include <stackchan/config/perception_rate.h>
 #include <hal/board/perception_transport_policy.h>
@@ -224,7 +227,25 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <small>左（0.40）：高感度／右（0.90）：低感度。低いほど反応しやすくなりますが、誤検出も増える場合があります。WakeNetのみ対象です。</small>
 <div class="buttons"><button id="wakeThresholdSave" type="button" disabled>感度を保存</button></div>
 <p id="wakeThresholdStatus" class="status" role="status">読み込み中…</p>
-<small>保存後、次のウェイクワード待受処理で適用します。再起動は不要です。標準値に戻すこともできます。</small>
+<small>保存後、次のウェイクワード待受処理で適用します。再起動は不要です。標準値に戻すこともできます。microWakeWord選択時は標準値=0.60として使います。</small>
+</section>
+<section class="card"><h2>ウェイクワードモデル</h2>
+<label for="wakeModel">使用モデル</label>
+<select id="wakeModel" disabled>
+<option value="wn9l_histackchan_tts3">Hi StackChan（WakeNet）</option>
+<option value="wn9_hiesp">Hi ESP（WakeNet）</option>
+<option value="wn9l_ja_konnichihaesp_tts3">こんにちはESP（WakeNet）</option>
+<option value="micro_wake_word">自作モデル（microWakeWord）</option>
+</select>
+<small>WakeNet同士の切り替えは再起動後に反映します。自作モデルとの切り替えは即時反映します。失敗時はWakeNetで待受を続けます。</small>
+<div class="buttons"><button id="wakeModelSave" type="button" disabled>モデルを保存</button></div>
+<p id="wakeModelStatus" class="status" role="status">読み込み中…</p>
+<div id="microFields" hidden>
+<label for="microName">呼びかけ名称</label><input id="microName" maxlength="63" placeholder="スタックちゃん">
+<label for="microFile">モデルファイル（.tflite、120KiB以内）</label><input id="microFile" type="file" accept=".tflite">
+<div class="buttons"><button id="microUpload" type="button">検証して登録</button></div>
+<p id="microInfo" class="status" role="status"></p>
+</div>
 </section>
 <section id="conversation" class="card"><h2>会話時の音声入力設定</h2>
 <small>会話でAIサーバーへ送る音声を調整します。ウェイクワードの閾値・DOA・マイクのハードウェアゲインは変更しません。</small>
@@ -1145,6 +1166,45 @@ wakeThresholdSave.addEventListener('click',async()=>{
  }catch(e){wakeThresholdStatus.textContent='保存失敗または未確認: '+e.message;}
  finally{wakeThresholdDefault.disabled=false;wakeThresholdSave.disabled=false;updateWakeThreshold();}
 });
+const wakeModel=document.getElementById('wakeModel'),wakeModelSave=document.getElementById('wakeModelSave'),wakeModelStatus=document.getElementById('wakeModelStatus');
+const microFields=document.getElementById('microFields'),microName=document.getElementById('microName'),microFile=document.getElementById('microFile'),microUpload=document.getElementById('microUpload'),microInfo=document.getElementById('microInfo');
+function renderWakeModel(d){
+ wakeModel.value=d.selected;wakeModel.disabled=false;wakeModelSave.disabled=false;
+ microFields.hidden=wakeModel.value!=='micro_wake_word';
+ if(d.micro_registered&&!microName.value)microName.value=d.micro_name;
+ microInfo.textContent=d.micro_registered?('登録済み：'+d.micro_name+'（'+d.micro_size+' B）'):'未登録';
+ wakeModelStatus.textContent='選択中：'+d.selected+' ／ 使用中：'+d.active+(d.boot_blocked?' ／ 異常再起動のため自作モデル抑止中（保存で再試行）':'')+(d.reboot_required?' ／ 反映には再起動が必要です':'');
+}
+async function wakeModelLoad(){
+ try{const r=await fetch('/api/stage1/wake-model',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);renderWakeModel(await r.json());}
+ catch(e){wakeModelStatus.textContent='モデル情報の取得失敗: '+e.message;}
+}
+wakeModel.addEventListener('change',()=>{microFields.hidden=wakeModel.value!=='micro_wake_word';});
+wakeModelSave.addEventListener('click',async()=>{
+ wakeModelSave.disabled=true;wakeModelStatus.textContent='保存中…';
+ try{
+  const r=await fetch('/api/stage1/wake-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:wakeModel.value})});
+  if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());
+  renderWakeModel(await r.json());
+ }catch(e){wakeModelStatus.textContent='保存失敗: '+e.message;}
+ finally{wakeModelSave.disabled=false;}
+});
+microUpload.addEventListener('click',async()=>{
+ const label=microName.value.trim(),file=microFile.files[0];
+ try{
+  if(!label||!file)throw Error('呼びかけ名称と.tfliteファイルを指定してください。');
+  if(new TextEncoder().encode(label).length>63)throw Error('呼びかけ名称は63バイト以内にしてください。');
+  if(file.size<16||file.size>120*1024)throw Error('モデル容量は120KiB以内にしてください。');
+  microUpload.disabled=true;microInfo.textContent='検証してFlashに登録しています…';
+  const labelBytes=new TextEncoder().encode(label),bytes=new Uint8Array(1+labelBytes.length+file.size);
+  bytes[0]=labelBytes.length;bytes.set(labelBytes,1);bytes.set(new Uint8Array(await file.arrayBuffer()),1+labelBytes.length);
+  const r=await fetch('/api/stage1/wake-model/upload',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:bytes});
+  if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());
+  microFile.value='';renderWakeModel(await r.json());
+ }catch(e){microInfo.textContent='登録失敗: '+e.message;}
+ finally{microUpload.disabled=false;}
+});
+wakeModelLoad();
 const convGain=document.getElementById('convGain'),convVad=document.getElementById('convVad'),convAgc=document.getElementById('convAgc');
 const convSave=document.getElementById('convSave'),convReset=document.getElementById('convReset'),convStatus=document.getElementById('convStatus');
 const convResetButtons=[...document.querySelectorAll('[data-conv-reset]')];
@@ -3015,6 +3075,117 @@ esp_err_t TriggerVoiceTest(httpd_req_t* req) {
 
 // All POST endpoints share the same HTTPD task. Measure their worst-case stack
 // use without changing the established NVS save, SD backup or response paths.
+#if CONFIG_WAKE_WORD_SWITCHING
+esp_err_t SendWakeModel(httpd_req_t* req) {
+    const auto status = wake_model::GetStatus();
+    cJSON* json = cJSON_CreateObject();
+    if (!json) { Reply(req, "503 Service Unavailable", "{\"error\":\"low memory\"}"); return ESP_OK; }
+    cJSON_AddStringToObject(json, "selected", status.selected);
+    cJSON_AddStringToObject(json, "active", status.active);
+    cJSON_AddBoolToObject(json, "micro_registered", status.micro_registered);
+    cJSON_AddStringToObject(json, "micro_name", status.micro_name);
+    cJSON_AddNumberToObject(json, "micro_size", status.micro_size);
+    cJSON_AddNumberToObject(json, "micro_generation", status.micro_generation);
+    cJSON_AddBoolToObject(json, "boot_blocked", status.boot_blocked);
+    cJSON_AddBoolToObject(json, "reboot_required", status.reboot_required);
+    cJSON_AddNumberToObject(json, "score", status.metrics.score);
+    cJSON_AddNumberToObject(json, "average", status.metrics.average);
+    cJSON_AddNumberToObject(json, "peak", status.metrics.peak);
+    cJSON_AddNumberToObject(json, "arena_used", status.metrics.arena_used);
+    cJSON_AddNumberToObject(json, "arena_capacity", status.metrics.arena_capacity);
+    cJSON_AddNumberToObject(json, "invoke_us", status.metrics.invoke_us);
+    cJSON_AddNumberToObject(json, "max_invoke_us", status.metrics.max_invoke_us);
+    char* text = cJSON_PrintUnformatted(json);
+    cJSON_Delete(json);
+    if (!text) { Reply(req, "503 Service Unavailable", "{\"error\":\"low memory\"}"); return ESP_OK; }
+    Reply(req, "200 OK", text);
+    cJSON_free(text);
+    return ESP_OK;
+}
+esp_err_t ReadWakeModel(httpd_req_t* req) { return SendWakeModel(req); }
+esp_err_t WriteWakeModel(httpd_req_t* req) {
+    if (!stackchan::web::HasJsonContentType(req)) {
+        Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}"); return ESP_OK;
+    }
+    char body[128]{};
+    if (req->content_len < 1 || req->content_len >= sizeof(body) ||
+        !stackchan::web::ReadBody(req, body, sizeof(body))) {
+        Reply(req, "400 Bad Request", "{\"error\":\"invalid size\"}"); return ESP_OK;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, req->content_len);
+    const cJSON* model = root ? cJSON_GetObjectItemCaseSensitive(root, "model") : nullptr;
+    const bool valid = cJSON_IsString(model) && wake_model::IsSupportedModel(model->valuestring);
+    const bool saved = valid && wake_model::Select(model->valuestring);
+    cJSON_Delete(root);
+    if (!valid) { Reply(req, "400 Bad Request", "{\"error\":\"unsupported model\"}"); return ESP_OK; }
+    if (!saved) { Reply(req, "500 Internal Server Error", "{\"error\":\"NVS save failed\"}"); return ESP_OK; }
+    return SendWakeModel(req);
+}
+esp_err_t UploadWakeModel(httpd_req_t* req) {
+    // Body: 1-byte name length + name + .tflite bytes (same framing as S3).
+    constexpr size_t kMaxBody = 1 + 63 + micro_wake_word::MaxModelBytes;
+    if (req->content_len < 1 + 1 + 16 || req->content_len > kMaxBody) {
+        Reply(req, "413 Payload Too Large", "{\"error\":\"invalid size\"}"); return ESP_OK;
+    }
+    // Single PSRAM copy: receive the body at an offset that leaves the
+    // model bytes 16-byte aligned, so validation borrows this buffer
+    // instead of allocating a second aligned copy (S3 lesson).
+    auto* buf = static_cast<uint8_t*>(heap_caps_aligned_alloc(
+        16, req->content_len + 16, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) { Reply(req, "503 Service Unavailable", "{\"error\":\"PSRAM unavailable\"}"); return ESP_OK; }
+    const int64_t deadline = esp_timer_get_time() + 30000000;
+    auto recv_exact = [&](uint8_t* dest, size_t length) {
+        size_t received = 0;
+        while (received < length && esp_timer_get_time() < deadline) {
+            const int count = httpd_req_recv(req, reinterpret_cast<char*>(dest) + received,
+                                             length - received);
+            if (count == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            if (count <= 0) return false;
+            received += static_cast<size_t>(count);
+        }
+        return received == length;
+    };
+    uint8_t name_len_byte = 0;
+    if (!recv_exact(&name_len_byte, 1)) {
+        Reply(req, "408 Request Timeout", "{\"error\":\"request body timeout\"}");
+        heap_caps_free(buf);
+        return ESP_OK;
+    }
+    const size_t name_len = name_len_byte;
+    const size_t body_offset = (16 - ((1 + name_len) % 16)) % 16;
+    uint8_t* body = buf + body_offset;
+    body[0] = name_len_byte;
+    esp_err_t result = ESP_OK;
+    const char* detail = nullptr;
+    if (!recv_exact(body + 1, req->content_len - 1)) {
+        Reply(req, "408 Request Timeout", "{\"error\":\"request body timeout\"}");
+        heap_caps_free(buf);
+        return ESP_OK;
+    }
+    char name[micro_wake_word::NameBytes]{};
+    const bool framing = name_len >= 1 && name_len < sizeof(name) &&
+                         1 + name_len + 16 <= req->content_len;
+    if (framing) {
+        std::memcpy(name, body + 1, name_len);
+        name[name_len] = '\0';
+        const size_t model_size = req->content_len - (1 + name_len);
+        if (!wake_model::RegisterMicro(name, body + 1 + name_len, model_size, &detail))
+            result = ESP_FAIL;
+    } else {
+        detail = "framing";
+        result = ESP_FAIL;
+    }
+    heap_caps_free(buf);
+    if (result != ESP_OK) {
+        char response[128]{};
+        std::snprintf(response, sizeof(response), "{\"error\":\"model registration failed: %s\"}",
+                      detail ? detail : "unknown");
+        Reply(req, "400 Bad Request", response);
+        return ESP_OK;
+    }
+    return SendWakeModel(req);
+}
+#endif  // CONFIG_WAKE_WORD_SWITCHING
 struct MonitoredPost {
     const char* name;
     esp_err_t (*handler)(httpd_req_t*);
@@ -3076,7 +3247,11 @@ bool WebConfigController::Start() {
     // IDF 6.1 supports allocating the HTTP server task stack from PSRAM.
     // Keep the HTTPD/lwIP kernel and DMA-only allocations on their default heaps.
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#if CONFIG_WAKE_WORD_SWITCHING
+    config.max_uri_handlers = 26;
+#else
     config.max_uri_handlers = 23;
+#endif
     config.max_open_sockets = 4;
     const esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK) {
@@ -3102,6 +3277,10 @@ bool WebConfigController::Start() {
         {"perception", WritePerception},
         {"sensors", WriteSensors},
         {"detection_test", WriteDetectionTest},
+#if CONFIG_WAKE_WORD_SWITCHING
+        {"wake_model", WriteWakeModel},
+        {"wake_model_upload", UploadWakeModel},
+#endif
     };
     httpd_uri_t page{};
     page.uri = "/"; page.method = HTTP_GET; page.handler = Page;
@@ -3155,6 +3334,14 @@ bool WebConfigController::Start() {
     sensors_read.uri = "/api/stage1/sensors"; sensors_read.method = HTTP_GET; sensors_read.handler = ReadSensors;
     httpd_uri_t sensors_write{};
     sensors_write.uri = "/api/stage1/sensors"; sensors_write.method = HTTP_POST; sensors_write.handler = MonitorPost; sensors_write.user_ctx = &posts[9];
+#if CONFIG_WAKE_WORD_SWITCHING
+    httpd_uri_t wake_model_read{};
+    wake_model_read.uri = "/api/stage1/wake-model"; wake_model_read.method = HTTP_GET; wake_model_read.handler = ReadWakeModel;
+    httpd_uri_t wake_model_write{};
+    wake_model_write.uri = "/api/stage1/wake-model"; wake_model_write.method = HTTP_POST; wake_model_write.handler = MonitorPost; wake_model_write.user_ctx = &posts[11];
+    httpd_uri_t wake_model_upload{};
+    wake_model_upload.uri = "/api/stage1/wake-model/upload"; wake_model_upload.method = HTTP_POST; wake_model_upload.handler = MonitorPost; wake_model_upload.user_ctx = &posts[12];
+#endif
     if (httpd_register_uri_handler(server, &detection_test_read) != ESP_OK ||
         httpd_register_uri_handler(server, &detection_test_write) != ESP_OK ||
         httpd_register_uri_handler(server, &sensors_read) != ESP_OK ||
@@ -3177,7 +3364,13 @@ bool WebConfigController::Start() {
         httpd_register_uri_handler(server, &wifi_read) != ESP_OK ||
         httpd_register_uri_handler(server, &wifi_write) != ESP_OK ||
         httpd_register_uri_handler(server, &setup_read) != ESP_OK ||
-        httpd_register_uri_handler(server, &setup_write) != ESP_OK) {
+        httpd_register_uri_handler(server, &setup_write) != ESP_OK
+#if CONFIG_WAKE_WORD_SWITCHING
+        || httpd_register_uri_handler(server, &wake_model_read) != ESP_OK ||
+        httpd_register_uri_handler(server, &wake_model_write) != ESP_OK ||
+        httpd_register_uri_handler(server, &wake_model_upload) != ESP_OK
+#endif
+        ) {
         ESP_LOGE(TAG, "URI registration failed");
         httpd_stop(server);
         server = nullptr;

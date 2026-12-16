@@ -7,3 +7,5 @@ ota_0,    app,  ota_0,   0x20000,   0x4f0000,
 ota_1,    app,  ota_1,   ,          0x4f0000,
 assets,   data, spiffs,  0xA00000,  4M,
 coredump, data, coredump,,          0x10000,
+# Uploaded microWakeWord model: two 128KiB slots after coredump (0xE10000).
+wake_custom, data, 0x40,     0xE10000, 0x40000,

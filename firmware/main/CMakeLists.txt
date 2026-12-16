@@ -221,6 +221,11 @@ if(CONFIG_IDF_TARGET_ESP32S3)
     list(APPEND SOURCES "${XIAOZHI_MAIN_DIR}/boards/common/esp32_camera.cc")
 endif()
 
+set(WAKE_SWITCHING_REQUIRES "")
+if(CONFIG_WAKE_WORD_SWITCHING)
+    set(WAKE_SWITCHING_REQUIRES espressif__esp-tflite-micro esphome__esp-micro-speech-features)
+endif()
+
 idf_component_register(SRCS ${SOURCES}
                     EMBED_FILES ${LANG_SOUNDS} ${COMMON_SOUNDS}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
@@ -254,6 +259,7 @@ idf_component_register(SRCS ${SOURCES}
                         mooncake
                         mooncake_log
                         smooth_ui_toolkit
+                        ${WAKE_SWITCHING_REQUIRES}
                     )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_23)

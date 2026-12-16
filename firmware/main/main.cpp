@@ -14,6 +14,9 @@
 #include <esp_heap_caps.h>
 #include <esp_flash_dispatcher.h>
 #include <stackchan/port_stage1/event_log.h>
+#if CONFIG_WAKE_WORD_SWITCHING
+#include <stackchan/port_stage1/wake_model.h>
+#endif
 #include <cstdlib>
 
 using namespace mooncake;
@@ -25,6 +28,10 @@ extern "C" void app_main(void)
     mclog::set_level(mclog::level_info);
     mclog::set_time_format(mclog::time_format_unix_milliseconds);
     stackchan::stage1::event_log::Start();
+#if CONFIG_WAKE_WORD_SWITCHING
+    // Evaluate the microWakeWord crash breadcrumb before any detector runs.
+    stackchan::stage1::wake_model::ReportPreviousCrash();
+#endif
 
     // Run cache-disabling flash operations on the smallest dedicated internal
     // stack while keeping HTTP and other eligible task stacks in PSRAM.

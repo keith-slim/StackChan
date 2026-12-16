@@ -256,3 +256,8 @@ if(NODE_EXECUTABLE)
     add_test(NAME web_sensor_monitor_test
         COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/web_sensor_monitor_test.js)
 endif()
+
+add_executable(wake_model_settings_test wake_model_settings_test.cpp)
+target_include_directories(wake_model_settings_test PRIVATE ../main)
+target_compile_features(wake_model_settings_test PRIVATE cxx_std_17)
+add_test(NAME wake_model_settings_test COMMAND $<TARGET_FILE:wake_model_settings_test>)
