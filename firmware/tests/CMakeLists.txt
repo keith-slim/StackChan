@@ -225,3 +225,29 @@ add_executable(perception_test_config_test perception_test_config_test.cpp)
 target_include_directories(perception_test_config_test PRIVATE ../main)
 target_compile_features(perception_test_config_test PRIVATE cxx_std_17)
 add_test(NAME perception_test_config_test COMMAND perception_test_config_test)
+
+# Needs the pinned xiaozhi dependency's sleep-talk transcript header.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/sleep_talk_transcript.h")
+    add_executable(dream_remark_memory_test dream_remark_memory_test.cpp)
+    target_include_directories(dream_remark_memory_test PRIVATE dream_remark_stubs ../main ../xiaozhi-esp32/main)
+    target_compile_features(dream_remark_memory_test PRIVATE cxx_std_17)
+    add_test(NAME dream_remark_memory_test COMMAND $<TARGET_FILE:dream_remark_memory_test>)
+endif()
+
+add_executable(rtp_jpeg_packetizer_test rtp_jpeg_packetizer_test.cpp)
+target_include_directories(rtp_jpeg_packetizer_test PRIVATE ../main)
+target_compile_features(rtp_jpeg_packetizer_test PRIVATE cxx_std_17)
+add_test(NAME rtp_jpeg_packetizer_test COMMAND $<TARGET_FILE:rtp_jpeg_packetizer_test>)
+
+add_executable(stage1_quiet_test stage1/quiet_test.cpp)
+target_include_directories(stage1_quiet_test PRIVATE ../main/stackchan/port_stage1)
+target_compile_features(stage1_quiet_test PRIVATE cxx_std_17)
+add_test(NAME stage1_quiet_test COMMAND $<TARGET_FILE:stage1_quiet_test>)
+
+find_program(NODE_EXECUTABLE NAMES node nodejs)
+if(NODE_EXECUTABLE)
+    add_test(NAME web_lifecycle_log_test
+        COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/web_lifecycle_log_test.js)
+    add_test(NAME web_sensor_monitor_test
+        COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/web_sensor_monitor_test.js)
+endif()

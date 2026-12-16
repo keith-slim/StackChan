@@ -317,7 +317,7 @@ int main()
     assert(!TalkLocked());
     assert(Visible() == Motif::None);
     assert(Last() == Motif::Car); // available for a timer-wake remark
-    assert(Remark(Motif::Car) != nullptr);
+    assert(Name(Motif::Car) != nullptr);
     assert(End() == Motif::Car);
     assert(Last() == Motif::None); // never leak into a subsequent nap
 
