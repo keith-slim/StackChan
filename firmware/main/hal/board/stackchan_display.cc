@@ -376,11 +376,13 @@ void StackChanAvatarDisplay::SetupUI()
     ESP_LOGI(TAG, "Avatar created and started");
 }
 
-void StackChanAvatarDisplay::LvglLock()
+bool StackChanAvatarDisplay::LvglLock()
 {
     if (!Lock(30000)) {
         ESP_LOGE("Display", "Failed to lock display");
+        return false;
     }
+    return true;
 }
 
 void StackChanAvatarDisplay::LvglUnlock()

@@ -139,7 +139,7 @@ public:
     /* --------------------------------- Display -------------------------------- */
     lv_indev_t* lvTouchpad = nullptr;
     std::unique_ptr<BootLogo> bootLogo;
-    void lvglLock();
+    bool lvglLock();
     void lvglUnlock();
     void setBackLightBrightness(uint8_t brightness, bool permanent = false);
     uint8_t getBackLightBrightness();
@@ -228,12 +228,14 @@ Hal& GetHAL();
  */
 class LvglLockGuard {
 public:
-    LvglLockGuard()
-    {
-        GetHAL().lvglLock();
-    }
+    LvglLockGuard() : locked_(GetHAL().lvglLock()) {}
     ~LvglLockGuard()
     {
-        GetHAL().lvglUnlock();
+        // Never unlock a lock this guard failed to acquire: that would
+        // release another task's LVGL lock.
+        if (locked_) GetHAL().lvglUnlock();
     }
+    bool Locked() const { return locked_; }
+private:
+    bool locked_;
 };

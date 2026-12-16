@@ -283,6 +283,7 @@ static void _stackchan_update_task(void* param)
         }
 
         LvglLockGuard lock;
+        if (!lock.Locked()) continue;
         GetStackChan().update();
         const bool shutdown = stackchan::low_battery::Active();
         stackchan::stage1::TickRgbTest(!shutdown && stackchan::stage1::CanRunRgbTest(), shutdown);
@@ -322,6 +323,7 @@ void Hal::startXiaozhi()
         mclog::tagInfo(_tag, "reminder triggered: id: {}, msg: {}", id, msg);
         {
             LvglLockGuard lock;
+            if (!lock.Locked()) return;
             auto& avatar = GetStackChan().avatar();
             avatar.addDecorator(std::make_unique<view::ReminderView>(lv_screen_active(), msg));
         }
@@ -374,9 +376,9 @@ void Hal::factoryReset()
 /* -------------------------------------------------------------------------- */
 #include "board/hal_bridge.h"
 
-void Hal::lvglLock()
+bool Hal::lvglLock()
 {
-    hal_bridge::disply_lvgl_lock();
+    return hal_bridge::disply_lvgl_lock();
 }
 
 void Hal::lvglUnlock()
@@ -433,7 +435,7 @@ void Hal::lvgl_init()
 {
     mclog::tagInfo(_tag, "lvgl init");
 
-    hal_bridge::disply_lvgl_lock();
+    const bool locked = hal_bridge::disply_lvgl_lock();
 
     mclog::tagInfo(_tag, "create lvgl touchpad indev");
     lvTouchpad = lv_indev_create();
@@ -442,7 +444,7 @@ void Hal::lvgl_init()
     lv_indev_set_group(lvTouchpad, lv_group_get_default());
     lv_indev_set_display(lvTouchpad, hal_bridge::display_get_lvgl_display());
 
-    hal_bridge::disply_lvgl_unlock();
+    if (locked) hal_bridge::disply_lvgl_unlock();
 }
 
 /* -------------------------------------------------------------------------- */

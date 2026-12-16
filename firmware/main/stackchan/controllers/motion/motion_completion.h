@@ -6,9 +6,13 @@ namespace stackchan::stage1 {
 // retires the old owner's receipt; it never stops the replacement.
 class ServoCompletion {
 public:
+    // A stuck isMoving() report must not hold scene/event ownership
+    // forever. Real timed moves finish in a few seconds.
+    static constexpr uint32_t kDeadlineMs = 15000;
     template<class Servo>
     void Capture(Servo& servo, uint32_t now) {
         revision_ = servo.getCommandRevision();
+        captured_ms_ = now;
         next_poll_ = now;
         captured_ = active_ = servo.isMotionAvailable();
         failed_ = !active_;
@@ -22,6 +26,9 @@ public:
         if (active_ && !servo.isMotionAvailable()) { active_ = false; failed_ = true; }
         if (active_ && !OwnsCurrent(servo)) active_ = false;
         if (!active_) return true;
+        if (static_cast<int32_t>(now - captured_ms_) >= static_cast<int32_t>(kDeadlineMs)) {
+            active_ = false; failed_ = true; timed_out_ = true; return true;
+        }
         if (static_cast<int32_t>(now - next_poll_) < 0) return false;
         next_poll_ = now + 200; // existing tracking feedback cadence
         if (!servo.isMoving()) active_ = false;
@@ -30,10 +37,11 @@ public:
     }
     bool Active() const { return active_; }
     bool Failed() const { return failed_; }
-    void Reset() { captured_ = active_ = failed_ = false; }
+    bool TimedOut() const { return timed_out_; }
+    void Reset() { captured_ = active_ = failed_ = timed_out_ = false; }
 private:
-    uint32_t revision_ = 0, next_poll_ = 0;
-    bool captured_ = false, active_ = false, failed_ = false;
+    uint32_t revision_ = 0, next_poll_ = 0, captured_ms_ = 0;
+    bool captured_ = false, active_ = false, failed_ = false, timed_out_ = false;
 };
 
 class MotionCompletion {
@@ -60,6 +68,7 @@ public:
     }
     bool Active() const { return yaw_.Active() || pitch_.Active(); }
     bool Failed() const { return yaw_.Failed() || pitch_.Failed(); }
+    bool TimedOut() const { return yaw_.TimedOut() || pitch_.TimedOut(); }
     void Reset() { yaw_.Reset(); pitch_.Reset(); }
 private:
     ServoCompletion yaw_, pitch_;

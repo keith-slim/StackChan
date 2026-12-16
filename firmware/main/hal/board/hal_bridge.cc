@@ -124,10 +124,10 @@ lv_disp_t* display_get_lvgl_display()
     return display->GetLvglDisplay();
 }
 
-void disply_lvgl_lock()
+bool disply_lvgl_lock()
 {
     auto display = static_cast<DISPLAY_TYPE*>(Board::GetInstance().GetDisplay());
-    display->LvglLock();
+    return display->LvglLock();
 }
 
 void disply_lvgl_unlock()

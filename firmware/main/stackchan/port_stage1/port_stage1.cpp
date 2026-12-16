@@ -62,6 +62,7 @@ DetectionTestConfig detection_test_config;
 bool detection_test_loaded=false;
 uint32_t detection_test_owner=0, detection_test_refresh=0, detection_test_revision=0;
 bool detection_test_end_queued=false, detection_test_hold_pending=false;
+uint32_t detection_test_state_since=0;
 // Read by the audio/WebSocket task without touching Stage1's LVGL-owned clock.
 std::atomic<uint16_t> registered_wake_minute{6 * 60};
 std::atomic<bool> idle{false};
@@ -755,6 +756,8 @@ bool StopScene(void* owner, const events::Context& context, events::Result) {
         event_runtime.manager.ReleaseStoppedResources(context.token,
             SceneEvent::kFace | SceneEvent::kLight | SceneEvent::kBacklight);
     if (!scene_lease.motion.Poll(sc.motion(), context.now)) return false;
+    if (scene_lease.motion.TimedOut())
+        ESP_LOGW(LOG_TAG, "scene stop motion timed out; releasing ownership");
     scene_lease.token = {};
     scene_lease.motion.Reset();
     return true;
@@ -1696,6 +1699,7 @@ bool StartDetectionTest(uint32_t client, const DetectionTestConfig& config) {
     if (!SettingsManager::SaveDetectionTest(config)) return false;
     detection_test_owner=client;
     detection_test_refresh=GetHAL().millis();
+    detection_test_state_since=detection_test_refresh;
     SetDetectionTestConfig(config);
     detection_test_state.store(DetectionTestState::Starting);
     const auto revision=GetDetectionTestConfig().revision;
@@ -1752,6 +1756,7 @@ bool StopDetectionTest(uint32_t client) {
     if (GetDetectionTestState()==DetectionTestState::Stopping) return true;
     if (!DetectionTestActive()) return false;
     detection_test_state.store(DetectionTestState::Stopping);
+    detection_test_state_since=GetHAL().millis();
     tracking_controller.Invalidate();
     StackChanPerception::StopTest();
     detection_test_hold_pending=true;
@@ -1761,7 +1766,10 @@ static void FinishDetectionTest() {
     if (detection_test_end_queued) return;
     detection_test_end_queued=Application::GetInstance().Schedule([] {
         LvglLockGuard lock;
-        if (GetDetectionTestState()!=DetectionTestState::Stopping) return;
+        if (GetDetectionTestState()!=DetectionTestState::Stopping) {
+            detection_test_end_queued=false;
+            return;
+        }
         Application::GetInstance().EndPerceptionTest();
         ClearDetectionTest();
         ESP_LOGI(LOG_TAG,"[DETECTION_TEST] phase=stop");
@@ -1781,6 +1789,23 @@ static bool TickDetectionTest(StackChan& sc, uint32_t now) {
     if (detection_test_hold_pending && sc.hasAvatar()) {
         detection_test_hold_pending=false;
         tracking_controller.StopCorrections(sc);
+    }
+    // Bound Starting/Stopping so a stuck worker or a lost scheduled
+    // lambda cannot block wake/touch handling forever.
+    if ((GetDetectionTestState()==DetectionTestState::Starting ||
+         GetDetectionTestState()==DetectionTestState::Stopping) &&
+        static_cast<int32_t>(now-detection_test_state_since)>=10000) {
+        ESP_LOGW(LOG_TAG,"[DETECTION_TEST] phase=force_stop state=%d",
+                 static_cast<int>(GetDetectionTestState()));
+        if (GetDetectionTestState()==DetectionTestState::Starting) {
+            ClearDetectionTest();
+            return false;
+        }
+        // Do not rely on the scheduled lambda here: it is part of what
+        // may be stuck.
+        Application::GetInstance().EndPerceptionTest();
+        ClearDetectionTest();
+        return false;
     }
     if (GetDetectionTestState()==DetectionTestState::Stopping) {
         if (sc.hasAvatar() && !low_battery::Active()) {
