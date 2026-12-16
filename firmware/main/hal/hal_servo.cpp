@@ -648,6 +648,7 @@ private:
     int _last_stall_direction       = 0;
     int _stall_confirm_count        = 0;
     bool _last_stall_feedback_valid = false;
+    unsigned _stall_feedback_failures = 0;
 
     static const char* communication_error_name(uint8_t error)
     {
@@ -823,13 +824,16 @@ private:
         const auto receipt = feedback_identity();
         int feedback = _scs_bus.FeedBack(_config.id);
         observe_protocol(receipt, target_raw_pos);
-        // A single retry is useful only after an isolated lost sample.
-        // Do not double bus load throughout a persistent outage.
-        if (feedback < 0 && _last_stall_feedback_valid) {
+        // A single retry filters an isolated lost sample, including the
+        // first sample after a reset (motion start), which otherwise logs
+        // a fault on every move. Consecutive failures stop retrying so a
+        // persistent outage does not double bus load.
+        if (feedback < 0 && (_last_stall_feedback_valid || _stall_feedback_failures == 0)) {
             feedback = _scs_bus.FeedBack(_config.id);
             observe_protocol(receipt, target_raw_pos);
         }
         if (feedback < 0) {
+            ++_stall_feedback_failures;
             fault(FaultOp::Feedback, receipt, target_raw_pos, _scs_bus.getLastError());
             reset_stall_detection();
             return false;
@@ -844,6 +848,7 @@ private:
             reset_stall_detection();
             return false;
         }
+        _stall_feedback_failures = 0;
         cache_position(current_raw_pos, true);
         // Do not compare stale samples after a long interruption.
         if (_feedback_tick - _stall_last_valid_tick > 150) reset_stall_detection();
