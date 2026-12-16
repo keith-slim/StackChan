@@ -612,13 +612,17 @@ struct Runtime {
             else {
                 const uint8_t sleep_sound =
                     s.phase == Phase::NapSleep ? voice::SleepSoundPlaying() : 0;
-                // Snoring and sleep-talk reuse the same speaker PCM level
-                // as ordinary speech rather than an unrelated sine wave.
-                const uint8_t mouth = sleep_sound ? speech_mouth::Opening(GetHAL().millis()) : 0;
+                // Any speech over the sleep face (snore, sleep-talk, or a
+                // standalone announcement that started during nap) reuses
+                // the same speaker PCM level; the overlay mouth is the one
+                // actually visible, not the avatar mouth underneath.
+                const uint32_t mouth_now = GetHAL().millis();
+                const bool speaking = sleep_sound != 0 || speech_mouth::Fresh(mouth_now);
+                const uint8_t mouth = speaking ? speech_mouth::Opening(mouth_now) : 0;
                 rest->Render(startled_wake ? AvatarRestPose::Startled :
                              asleep ? AvatarRestPose::Sleeping : AvatarRestPose::Yawning,
-                             sleep_sound != 0, mouth, s.phase_elapsed_ms,
-                             sleep_sound != 0);
+                             speaking, mouth, s.phase_elapsed_ms,
+                             speaking);
             }
         } else rest.reset();
         if (s.phase == Phase::NapSleep || (s.phase == Phase::Theatre &&
@@ -2067,7 +2071,8 @@ void Update(StackChan& sc) {
                               state.phase == Phase::NightYawn);
     // Limit scene redraws: the app update loop may run faster than animations
     // need, while each render mutates multiple LVGL objects.
-    const uint32_t draw_interval_ms = voice::SleepSoundPlaying() ? 30 : 100;
+    const uint32_t draw_interval_ms =
+        voice::SleepSoundPlaying() || speech_mouth::Fresh(now) ? 30 : 100;
     if (r.own_face && (r.last_draw_at == 0 || now - r.last_draw_at >= draw_interval_ms)) {
         r.Draw(sc, state);
         r.theatre.ApplyTheatreFace(sc, state);

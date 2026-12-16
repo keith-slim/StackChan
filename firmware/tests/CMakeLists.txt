@@ -22,6 +22,11 @@ target_include_directories(timed_servo_move_test PRIVATE ../main)
 target_compile_features(timed_servo_move_test PRIVATE cxx_std_17)
 add_test(NAME timed_servo_move_test COMMAND $<TARGET_FILE:timed_servo_move_test>)
 
+add_executable(speech_mouth_test speech_mouth_test.cpp)
+target_include_directories(speech_mouth_test PRIVATE ../main)
+target_compile_features(speech_mouth_test PRIVATE cxx_std_17)
+add_test(NAME speech_mouth_test COMMAND $<TARGET_FILE:speech_mouth_test>)
+
 add_executable(motion_completion_test motion_completion_test.cpp)
 target_include_directories(motion_completion_test PRIVATE ../main)
 target_compile_features(motion_completion_test PRIVATE cxx_std_17)

@@ -61,7 +61,13 @@ public:
         // Reuse the existing mouth feature; actual speaker PCM controls
         // StackChan speech, while legacy callers retain timed animation.
         if (_follow_pcm) {
-            if (stage1::AcquireDisplayFace()) stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
+            // Permanent PCM follower: only claim the face while speaker PCM
+            // is actually flowing (plus one closing write when it stops),
+            // so idle/theatre/sleep faces keep their own mouth otherwise.
+            const bool fresh = speech_mouth::Fresh(now);
+            if ((fresh || _pcm_was_fresh) && stage1::AcquireDisplayFace())
+                stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
+            _pcm_was_fresh = fresh;
         } else if (_next_mouth_tick.Due(now)) {
             _next_mouth_tick.Arm(now, _mouth_interval_ms);
             animate_mouth(stackchan.avatar());
@@ -141,6 +147,7 @@ private:
 
     bool _enable_motion        = false;
     bool _follow_pcm            = false;
+    bool _pcm_was_fresh         = false;
     bool _is_mouth_open        = false;
     bool _need_get_prev_angles = true;
 

@@ -279,7 +279,8 @@ static void _stackchan_update_task(void* param)
         // Retain the existing task and audio/listening pacing. Speech
         // gets an approximately 30ms avatar update instead of 120ms.
         if (!hal_bridge::is_xiaozhi_idle()) {
-            vTaskDelay(pdMS_TO_TICKS(stackchan::speech_mouth::Playing() ? 10 : 100));
+            vTaskDelay(pdMS_TO_TICKS(stackchan::speech_mouth::Playing() ||
+                                     stackchan::speech_mouth::Fresh(now) ? 10 : 100));
         }
 
         LvglLockGuard lock;

@@ -15,19 +15,22 @@ inline bool SetPercent(unsigned v) {
 inline uint8_t GetPercent() { return percent.load(std::memory_order_relaxed); }
 inline bool Playing() { return playing.load(std::memory_order_relaxed); }
 inline void SetPlaying(bool v) {
-    average.store(0, std::memory_order_relaxed);
-    updated_at_ms.store(0, std::memory_order_relaxed);
+    // Status callbacks can be coalesced or arrive after PCM starts; they
+    // must not erase a live amplitude sample. Freshness bounds the mouth.
     playing.store(v, std::memory_order_relaxed);
 }
 inline void Observe(uint32_t pcm_average, uint32_t now_ms) {
-    if (!Playing()) return;
+    // Actual speaker PCM is the authority, independent of whether the
+    // SPEAKING status callback has been delivered yet (or at all).
     average.store(pcm_average, std::memory_order_relaxed);
     updated_at_ms.store(now_ms, std::memory_order_relaxed);
 }
-inline uint8_t Opening(uint32_t now_ms) {
-    if (!Playing()) return 0;
+inline bool Fresh(uint32_t now_ms) {
     const uint32_t t = updated_at_ms.load(std::memory_order_relaxed);
-    if (!t || static_cast<uint32_t>(now_ms-t)>250) return 0;
+    return t && static_cast<uint32_t>(now_ms-t)<=250;
+}
+inline uint8_t Opening(uint32_t now_ms) {
+    if (!Fresh(now_ms)) return 0;
     // Same S3 curve: PCM average * size percent / 5000, clamped to 100.
     const uint64_t scaled=static_cast<uint64_t>(average.load(std::memory_order_relaxed))*GetPercent()/5000;
     return static_cast<uint8_t>(scaled>=100?100:scaled);

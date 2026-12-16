@@ -339,6 +339,10 @@ void StackChanAvatarDisplay::SetupUI()
     stackchan::stage1::Start();
     stackchan.addModifier(std::make_unique<BreathModifier>());
     blink_modifier_id_ = stackchan.addModifier(std::make_unique<BlinkModifier>());
+    // Permanent PCM lip-sync follower; it only writes while speaker PCM
+    // is fresh, so a missed/coalesced SPEAKING status cannot silence it.
+    speaking_modifier_id_ = stackchan.addModifier(
+        std::make_unique<SpeakingModifier>(0, 180, false, true));
     stackchan.addModifier(std::make_unique<HeadPetModifier>());
     stackchan.addModifier(std::make_unique<ImuEventModifier>());
 
@@ -362,10 +366,10 @@ void StackChanAvatarDisplay::SetupUI()
             self->is_sleeping_));
         if (!decision.audio_finished) return;
         self->EndWakeFaceSmile();
-        if (self->speaking_modifier_id_ >= 0 || self->subtitles_.Speaking() ||
+        if (self->speaking_animation_active_ || self->subtitles_.Speaking() ||
             self->expressions_.Active()) {
             ESP_LOGW(TAG, "[IDLE_RECOVERY] completing missed speech end (mouth=%d subtitle=%d)",
-                     self->speaking_modifier_id_ >= 0, self->subtitles_.Speaking());
+                     self->speaking_animation_active_, self->subtitles_.Speaking());
             self->FinishSpeakingAnimation();
         }
         // Restore both idle modifiers and the StackChan update cadence.
@@ -479,7 +483,7 @@ void StackChanAvatarDisplay::FinishSpeakingAnimation()
     auto& stackchan = GetStackChan();
     auto& avatar = stackchan.avatar();
     stackchan::stage1::EndSpeechEffects(stackchan);
-    const bool needs_face = stackchan::stage1::IsNapSleepActive() || expressions_.Active() || speaking_modifier_id_ >= 0;
+    const bool needs_face = stackchan::stage1::IsNapSleepActive() || expressions_.Active() || speaking_animation_active_;
     const bool face = needs_face && stackchan::stage1::AcquireDisplayFace();
     if (face && stackchan::stage1::IsNapSleepActive() &&
         !stackchan::stage1::IsWakeSequenceActive()) {
@@ -501,9 +505,8 @@ void StackChanAvatarDisplay::FinishSpeakingAnimation()
     expressions_.ResetSpeech();
 
     subtitles_.FinishPlayback();
-    if (speaking_modifier_id_ >= 0) {
-        stackchan.removeModifier(speaking_modifier_id_);
-        speaking_modifier_id_ = -1;
+    if (speaking_animation_active_) {
+        speaking_animation_active_ = false;
         if (face) avatar.mouth().setWeight(0);
     }
     stackchan::stage1::ReleaseDisplayFace();
@@ -1071,10 +1074,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
             preview_image_cached_.reset();
         }
-        if (speaking_modifier_id_ >= 0) {
-            stackchan.removeModifier(speaking_modifier_id_);
-            speaking_modifier_id_ = -1;
-        }
+        speaking_animation_active_ = false;
         expressions_.ResetSpeech();
         stackchan::stage1::ReleaseDisplayFace();
         return;
@@ -1160,7 +1160,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         if (!stackchan::stage1::IsAutonomousSceneActive()) stackchan.prepareFaceTakeover();
         stackchan::stage1::AcquireDisplayFace();
         stackchan::speech_mouth::SetPlaying(true);
-        if (speaking_modifier_id_ < 0) {
+        speaking_animation_active_ = true;
+        if (speaking_modifier_id_ < 0 || !stackchan.getModifier(speaking_modifier_id_)) {
             speaking_modifier_id_ = stackchan.addModifier(
                 std::make_unique<SpeakingModifier>(0, 180, false, true));
         }
