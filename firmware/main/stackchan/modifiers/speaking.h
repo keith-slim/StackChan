@@ -62,21 +62,25 @@ public:
         // Reuse the existing mouth feature; actual speaker PCM controls
         // StackChan speech, while legacy callers retain timed animation.
         if (_follow_pcm) {
-            // Permanent PCM follower: only claim the face while speaker PCM
-            // is actually flowing (plus one closing write when it stops),
-            // so idle/theatre/sleep faces keep their own mouth otherwise.
+            // PCM is the signal, not an owner: the policy table decides
+            // the single mouth surface. Visibility belongs to scene
+            // enter/exit; this follower only writes mouth weight, and
+            // only when the avatar surface is the designated writer.
+            // Rest/thinking overlays draw their own mouth from the
+            // same PCM level, so speech is never double-mouthed.
             const bool fresh = speech_mouth::Fresh(now);
-            if (fresh || _pcm_was_fresh) {
-                if (stage1::AcquireDisplayFace()) {
-                    // A wake/startled scene may have hidden the avatar mouth;
-                    // speech must not animate an invisible mouth.
-                    if (fresh) stackchan.avatar().mouth().setVisible(true);
-                    stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
-                    _lease_warned = false;
-                } else if (fresh && !_lease_warned) {
-                    _lease_warned = true;
-                    ESP_LOGW("SPEAKING", "[LIP] face lease unavailable; mouth not driven");
+            const auto surface = stage1::CurrentMouthSurface(fresh, _pcm_was_fresh);
+            if (surface == stage1::MouthSurface::Avatar) {
+                if (fresh && !_lease_held)
+                    _lease_held = stage1::AcquireDisplayFace(stage1::FaceLeaseOwner::Speaking);
+                stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
+                if (!fresh && _lease_held) {
+                    stage1::ReleaseDisplayFace(stage1::FaceLeaseOwner::Speaking);
+                    _lease_held = false;
                 }
+            } else if (_lease_held) {
+                stage1::ReleaseDisplayFace(stage1::FaceLeaseOwner::Speaking);
+                _lease_held = false;
             }
             _pcm_was_fresh = fresh;
         } else if (_next_mouth_tick.Due(now)) {
@@ -159,7 +163,7 @@ private:
     bool _enable_motion        = false;
     bool _follow_pcm            = false;
     bool _pcm_was_fresh         = false;
-    bool _lease_warned          = false;
+    bool _lease_held            = false;
     bool _is_mouth_open        = false;
     bool _need_get_prev_angles = true;
 

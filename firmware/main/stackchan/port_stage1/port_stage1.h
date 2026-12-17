@@ -3,6 +3,7 @@
 // under the existing LVGL lock through StackChan::update(). No new task.
 #include <cstdint>
 #include "stage1_clock.h"
+#include "speech_face_policy.h"
 #include "person_search_policy.h"
 #include "../avatar/avatar/elements/emotion.h"
 
@@ -23,9 +24,12 @@ void EndSpeechEffects(StackChan& stackchan);
 bool IsConversationFaceActive();
 // Normal speech/listening presentation shares the same visual ledger.
 // Caller holds the existing LVGL lock; scene-owned visuals are delegated.
-bool AcquireDisplayFace();
+bool AcquireDisplayFace(FaceLeaseOwner who = FaceLeaseOwner::Display);
 bool DisplayFaceOwned();
-void ReleaseDisplayFace();
+void ReleaseDisplayFace(FaceLeaseOwner who = FaceLeaseOwner::Display);
+void ReleaseAllDisplayFace(); // Stop/low-battery teardown only.
+// Mouth arbitration: the single surface allowed to write the mouth now.
+MouthSurface CurrentMouthSurface(bool pcm_fresh, bool pcm_was_fresh);
 Config GetConfig(); // Call under LVGL lock after Start().
 bool SetConfig(const Config& config); // Persist to NVS and apply; caller holds LVGL lock.
 void Start();               // Called only after the Xiaozhi avatar is created.

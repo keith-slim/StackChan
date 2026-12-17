@@ -165,6 +165,15 @@ int main()
     s = step(naps, 630003, 500, false);
     assert(s.phase == Phase::NapWake && s.wake_reason == WakeReason::Word);
 
+    // Manual voice-test wake: same NapWake, distinct reason so no
+    // greeting caption is shown without matching audio.
+    naps.Reset(); step(naps, 0, 500); step(naps, 1, 500);
+    step(naps, 600002, 500); step(naps, 626502, 500);
+    step(naps, 630002, 500);
+    assert(naps.RequestWake(WakeReason::Manual, 630003));
+    s = step(naps, 630003, 500, false);
+    assert(s.phase == Phase::NapWake && s.wake_reason == WakeReason::Manual);
+
     // The S3 voice service may need several seconds to generate and play a
     // greeting. Sleep/wake animation must wait for it, not cut it at 2.8/3s.
     Clock voiced;

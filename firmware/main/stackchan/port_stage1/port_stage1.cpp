@@ -81,17 +81,14 @@ auto& manual_sleep = event_runtime.manual_sleep;
 auto& automatic_events = event_runtime.automatic_events;
 TrackingController tracking_controller(speech_motion_epoch);
 // LVGL is owned by Update(). Head pad/voice tasks only set these flags.
-std::atomic<uint8_t> wake_intents{0}; // touch=1, wake word=2
+std::atomic<uint8_t> wake_intents{0}; // touch=1, wake word=2, manual test=4
 std::atomic<bool> sleep_wake_eligible{false};
 std::atomic<bool> wake_reply_prepare_allowed{false};
 std::atomic<bool> wake_reply_play_allowed{false};
 std::atomic<bool> wake_sequence_active{false};
 // Manual Web voice test requested during sleep: wake first, then speak with
 // the awake face instead of speaking over the sleep face and waking after.
-bool pending_voice_test = false;
-bool pending_voice_test_monologue = false;
-char pending_voice_test_text[513] = {};
-uint32_t pending_voice_test_since = 0;
+PendingAnnouncement pending_voice_test;
 // Visual release can precede physical/child cleanup. Keep automatic admission
 // blocked until the exact WakeUp lifecycle is terminal.
 std::atomic<bool> wake_cleanup_active{false};
@@ -340,6 +337,7 @@ struct Runtime {
     }
     void EndConversation(StackChan& sc) {
         conversation.End(sc);
+        ReleaseDisplayFace(FaceLeaseOwner::Conversation);
     }
     void FinishInterruptedCue(uint32_t now) {
         cue_active = false;
@@ -360,7 +358,7 @@ struct Runtime {
             queued_cue.store(-1);
             phase = Phase::Boot;
             schedule.ResetScene();
-            if (!AcquireDisplayFace()) return;
+            if (!AcquireDisplayFace(FaceLeaseOwner::Conversation)) return;
             conversation.Capture(sc);
         }
         conversation.SetPose(pose, now);
@@ -574,13 +572,15 @@ struct Runtime {
             av.rightEye().setVisible(false);
             av.mouth().setVisible(false);
             startled_face_active = true;
-            // Touch wake subtitles now come only from the 12800 WebSocket,
-            // paced with the actual audio. Do not show the stored full text
-            // locally first; word/timer wake retain their original captions.
-            if (last_wake_reason == WakeReason::Word)
-                say(voice::Current() ? voice::Current()->wake_word : "あ、呼んだ？ 聞いてるよ。");
-            else if (last_wake_reason != WakeReason::Touch)
-                say(voice::Current() ? voice::Current()->timer : "よく寝た。そろそろ起きるね。");
+            // Caption only when the greeting policy pairs it with
+            // scheduled audio (speech_face_policy.h). Touch subtitles
+            // are audio-paced; manual test wake is silent.
+            if (GreetingFor(last_wake_reason, quiet_mode::Active()) == WakeGreeting::CaptionAudio) {
+                const auto* cfg = voice::Current();
+                say(PhraseFor(last_wake_reason) == GreetingPhrase::WakeWord
+                        ? (cfg ? cfg->wake_word : "あ、呼んだ？ 聞いてるよ。")
+                        : (cfg ? cfg->timer : "よく寝た。そろそろ起きるね。"));
+            }
             if (!scene_motion.Held()) {
                 scene_motion.Acquire(motion);
                 motion.moveRelativeFrom(motion.getCurrentAngles(), 0, 150, 330, token);
@@ -1131,11 +1131,25 @@ bool ScenePresentationOwns(events::ResourceMask mask) {
     };
     return r.own_face && (owns(scene_lease.token) || (r.cue_active && owns(r.cue_event)));
 }
-bool AcquireDisplayFace() {
-    return ScenePresentationOwns(SceneEvent::kFace) || display_face.Acquire(event_runtime.manager);
+bool AcquireDisplayFace(FaceLeaseOwner who) {
+    return ScenePresentationOwns(SceneEvent::kFace) ||
+           display_face.Acquire(event_runtime.manager, who);
 }
 bool DisplayFaceOwned() { return display_face.Held(); }
-void ReleaseDisplayFace() { display_face.Release(); }
+void ReleaseDisplayFace(FaceLeaseOwner who) { display_face.Release(who); }
+void ReleaseAllDisplayFace() { display_face.ReleaseAll(); }
+MouthSurface CurrentMouthSurface(bool pcm_fresh, bool pcm_was_fresh) {
+    MouthContext ctx;
+    ctx.rest_overlay = r.own_face && (Runtime::Sleeping(r.phase) ||
+        r.phase == Phase::NapWake || r.phase == Phase::NightWake ||
+        r.phase == Phase::NapYawn || r.phase == Phase::NightYawn ||
+        (r.phase == Phase::Theatre && r.kind == Kind::Yawn) ||
+        (r.cue_active && r.cue == Cue::Surprise));
+    ctx.thinking = r.conversation.Pose() == ConversationPose::Thinking;
+    ctx.pcm_fresh = pcm_fresh;
+    ctx.pcm_was_fresh = pcm_was_fresh;
+    return DecideMouthSurface(ctx);
+}
 
 
 // Audio-owner bridge: only the shared metadata ledger is accessed here.
@@ -1243,7 +1257,7 @@ void Stop() {
     r.RestoreNightBacklight();
     r.Release(GetStackChan(), true);
     r.FinishInterruptedCue(GetHAL().millis());
-    ReleaseDisplayFace();
+    ReleaseAllDisplayFace();
     ReleaseConversationLighting();
     r.ClearVisuals();
     event_runtime.Reset(GetHAL().millis());
@@ -1255,7 +1269,7 @@ void Stop() {
     wake_intents.store(0); sleep_wake_eligible.store(false);
     wake_sequence_active.store(false);
     wake_cleanup_active.store(false);
-    pending_voice_test = false;
+    pending_voice_test.Clear();
 }
 // Caller holds the same LVGL lock used by Update(), so scene state is serialized.
 Config GetConfig() { return r.schedule.GetConfig(); }
@@ -1303,25 +1317,18 @@ bool RequestWakeWord() {
     return true;
 }
 bool RequestVoiceTest(const char* kind, const char* text) {
-    if (!kind || !text || pending_voice_test) return false;
-    const bool monologue = std::strcmp(kind, "monologue") == 0;
-    if (!monologue && std::strcmp(kind, "test") != 0) return false;
-    const size_t len = std::strlen(text);
-    if (len < 1 || len >= sizeof(pending_voice_test_text)) return false;
+    if (!kind || !text || pending_voice_test.Active()) return false;
+    if (std::strcmp(kind, "monologue") != 0 && std::strcmp(kind, "test") != 0) return false;
     const auto* config = voice::Current();
     if (!config) return false;
     if (!IsSleepSceneActive()) return voice::Request(*config, kind, text, true);
     // Sleep preparation (drowsy/message) cannot take a wake intent yet;
     // report busy instead of speaking over the sleep face.
     if (!sleep_wake_eligible.load()) return false;
-    std::memcpy(pending_voice_test_text, text, len + 1);
-    pending_voice_test_monologue = monologue;
-    pending_voice_test_since = GetHAL().millis();
-    pending_voice_test = true;
-    if (!RequestWakeWord()) {
-        pending_voice_test = false;
-        return false;
-    }
+    if (!pending_voice_test.Queue(kind, text, GetHAL().millis())) return false;
+    // Manual wake: GreetingFor(Manual) is None, so no caption bubble
+    // without audio; the queued test speech itself follows the wake.
+    wake_intents.fetch_or(4);
     ESP_LOGI(LOG_TAG, "[SPEECH] kind=%s phase=queued_after_wake", kind);
     return true;
 }
@@ -1555,7 +1562,7 @@ bool PowerController::Tick(StackChan& sc, uint32_t now) {
         speech_effects.owns_neck = false;
         speech_effects.End(sc);
         CancelForExternalChange(sc, "low_battery");
-        ReleaseDisplayFace();
+        ReleaseAllDisplayFace();
         ReleaseConversationLighting();
         StopPersonSearch();
         tracking_controller.PausePitchAndCorrections(sc);
@@ -1667,7 +1674,8 @@ static void LogNapProgress(const State& state, unsigned chance, events::Token to
             break;
         case Phase::NapWake: {
             const char* cause = state.wake_reason == WakeReason::Timer ? "timer" :
-                state.wake_reason == WakeReason::Word ? "wake_word" : "touch";
+                state.wake_reason == WakeReason::Word ? "wake_word" :
+                state.wake_reason == WakeReason::Manual ? "manual" : "touch";
             ESP_LOGI(LOG_TAG, "[NAP] phase=woke managed_id=%u cause=%s", id, cause);
             nap_token = {};
             break;
@@ -1885,6 +1893,19 @@ void Update(StackChan& sc) {
         wake_cleanup_active.store(false);
     if (manual_sleep.Service(now))
         ESP_LOGW(LOG_TAG, "manual sleep request expired before standby");
+    // Overlay lifetime is tied to scene face ownership, checked before
+    // every early return below: a stranded rest/dream overlay would
+    // cover the avatar mouth and lip sync would animate invisibly.
+    if (!r.own_face && (r.rest || r.dream)) {
+        ESP_LOGW(LOG_TAG, "[FACE] clearing stale sleep overlay");
+        r.ClearVisuals();
+        if (r.startled_face_active) {
+            sc.avatar().leftEye().setVisible(r.startled_left_visible);
+            sc.avatar().rightEye().setVisible(r.startled_right_visible);
+            sc.avatar().mouth().setVisible(r.startled_mouth_visible);
+            r.startled_face_active = false;
+        }
+    }
     if (power_manager.Tick(sc, now)) return;
     if (test_busy) return;
     quiet_mode::Tick();
@@ -1911,7 +1932,8 @@ void Update(StackChan& sc) {
     bool event = interrupted.exchange(false);
     const uint8_t wake_bits = wake_intents.exchange(0);
     const WakeReason requested = (wake_bits & 2) ? WakeReason::Word :
-                                  (wake_bits & 1) ? WakeReason::Touch : WakeReason::None;
+                                  (wake_bits & 1) ? WakeReason::Touch :
+                                  (wake_bits & 4) ? WakeReason::Manual : WakeReason::None;
     const bool accepted_wake = requested != WakeReason::None &&
                                 r.schedule.RequestWake(requested, now);
     if (requested != WakeReason::None) dream_remark_cancel_requested.store(true);
@@ -2074,19 +2096,19 @@ void Update(StackChan& sc) {
             ESP_LOGW(LOG_TAG, "sleep prepare: settle timeout; no further home command");
     }
     VoiceTick(old_phase, state, now, scene_lease.token);
-    if (pending_voice_test) {
-        if (now - pending_voice_test_since > 20000) {
+    if (pending_voice_test.Active()) {
+        if (pending_voice_test.Expired(now)) {
             ESP_LOGW(LOG_TAG, "[SPEECH] voice test dropped: wake did not settle");
-            pending_voice_test = false;
-        } else if (state.phase == Phase::Awake && old_phase == Phase::Awake &&
+            pending_voice_test.Clear();
+        } else if ((state.phase == Phase::Awake || state.phase == Phase::NightTemporary) &&
+                   old_phase == state.phase &&
                    standby && !accepted_wake && !IsWakeSequenceActive() &&
                    !IsAutonomousSceneActive() && !IsConversationFaceActive() &&
                    !voice::IsBusy()) {
             if (const auto* config = voice::Current()) {
-                if (voice::Request(*config,
-                        pending_voice_test_monologue ? "monologue" : "test",
-                        pending_voice_test_text, true))
-                    pending_voice_test = false;
+                if (voice::Request(*config, pending_voice_test.Kind(),
+                        pending_voice_test.Text(), true))
+                    pending_voice_test.Clear();
             }
         }
     }

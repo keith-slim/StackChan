@@ -433,7 +433,7 @@ bool StackChanAvatarDisplay::ExpressionController::ShowWakeFaceSmile(StackChanAv
         // The listening pose otherwise redraws neutral eye/mouth geometry on every update.
         stackchan::stage1::SetConversationPose(sc, stackchan::stage1::ConversationPose::None);
         sc.prepareFaceTakeover();
-        if (!stackchan::stage1::AcquireDisplayFace()) { display.Unlock(); return false; }
+        if (!stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::WakeSmile)) { display.Unlock(); return false; }
         wake_face_before_ = sc.avatar().getEmotion();
         sc.avatar().setEmotion(Emotion::Happy);
         if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(display.blink_modifier_id_)))
@@ -460,6 +460,7 @@ void StackChanAvatarDisplay::ExpressionController::EndWakeFaceSmile(StackChanAva
         if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(display.blink_modifier_id_)))
             blink->resyncEyeWeights();
     }
+    stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::WakeSmile);
     // Preserve the existing listening-complete nod and thinking animation.
     if (resume_listening && Application::GetInstance().GetDeviceState() == kDeviceStateListening &&
         !stackchan::stage1::IsWakeSequenceActive())
@@ -484,7 +485,7 @@ void StackChanAvatarDisplay::FinishSpeakingAnimation()
     auto& avatar = stackchan.avatar();
     stackchan::stage1::EndSpeechEffects(stackchan);
     const bool needs_face = stackchan::stage1::IsNapSleepActive() || expressions_.Active() || speaking_animation_active_;
-    const bool face = needs_face && stackchan::stage1::AcquireDisplayFace();
+    const bool face = needs_face && stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::Emotion);
     if (face && stackchan::stage1::IsNapSleepActive() &&
         !stackchan::stage1::IsWakeSequenceActive()) {
         avatar.setEmotion(Emotion::Sleepy);
@@ -509,7 +510,7 @@ void StackChanAvatarDisplay::FinishSpeakingAnimation()
         speaking_animation_active_ = false;
         if (face) avatar.mouth().setWeight(0);
     }
-    stackchan::stage1::ReleaseDisplayFace();
+    stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::Emotion);
 }
 
 void StackChanAvatarDisplay::ReconcileIdleLifecycle(bool device_idle)
@@ -531,7 +532,9 @@ void StackChanAvatarDisplay::ReconcileIdleLifecycle(bool device_idle)
     // Requiring an earlier STANDBY callback would defeat missed-STANDBY
     // recovery and leave the nap scheduler stuck in non-standby.
     if (normal_rate) {
-        stackchan::stage1::ReleaseDisplayFace();
+        stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::Display);
+        stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::Emotion);
+        stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::Speaking);
         stackchan::stage1::OnStandby(true);
         stackchan::stage1::ReleaseConversationLighting();
     }
@@ -564,14 +567,14 @@ void StackChanAvatarDisplay::ReconcileIdleLifecycle(bool device_idle)
         const uint32_t now = GetHAL().millis();
         if (expressions_.IdleRestoreDue(now, new_idle_expression)) {
             sc.prepareFaceTakeover();
-            if (!stackchan::stage1::AcquireDisplayFace()) return;
+            if (!stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::IdleRecovery)) return;
             sc.avatar().setEmotion(Emotion::Neutral);
             sc.avatar().leftEye().setSize(0);
             sc.avatar().rightEye().setSize(0);
             if (auto* blink = static_cast<BlinkModifier*>(sc.getModifier(blink_modifier_id_)))
                 blink->resyncEyeWeights();
             expressions_.ClearIdlePending();
-            stackchan::stage1::ReleaseDisplayFace();
+            stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::IdleRecovery);
             ESP_LOGI(TAG, "[IDLE_RECOVERY] residual expression restored to neutral");
         }
     }
@@ -649,7 +652,7 @@ bool StackChanAvatarDisplay::SetEmotion(const char* emotion)
     }
     // A temporary head-pet/shake must not outlive an explicit speech emotion.
     stackchan.prepareFaceTakeover();
-    if (!stackchan::stage1::AcquireDisplayFace()) return true;
+    if (!stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::Emotion)) return true;
     // ESP_LOGE(TAG, "SetEmotion: %s", emotion);
 
     auto& avatar = stackchan.avatar();
@@ -812,7 +815,7 @@ void StackChanAvatarDisplay::SetChatMessage(
                 stackchan.avatar().getEmotion() != inferred) {
                 stackchan::stage1::PrepareSpeechExpression(stackchan, "text_emotion_fallback");
                 stackchan.prepareFaceTakeover();
-                if (stackchan::stage1::AcquireDisplayFace()) {
+                if (stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::Emotion)) {
                     expressions_.Capture(stackchan.avatar().getEmotion());
                     stackchan.avatar().setEmotion(inferred);
                     if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_)))
@@ -1076,7 +1079,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         }
         speaking_animation_active_ = false;
         expressions_.ResetSpeech();
-        stackchan::stage1::ReleaseDisplayFace();
+        stackchan::stage1::ReleaseAllDisplayFace();
         return;
     }
 
@@ -1158,7 +1161,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     } else if (strcmp(status, Lang::Strings::SPEAKING) == 0) {
         subtitles_.BeginPlayback();
         if (!stackchan::stage1::IsAutonomousSceneActive()) stackchan.prepareFaceTakeover();
-        stackchan::stage1::AcquireDisplayFace();
+        stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::Speaking);
         stackchan::speech_mouth::SetPlaying(true);
         speaking_animation_active_ = true;
         if (speaking_modifier_id_ < 0 || !stackchan.getModifier(speaking_modifier_id_)) {
@@ -1183,9 +1186,10 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     if (strcmp(status, Lang::Strings::LISTENING) == 0 && !wake_visual && !expressions_.WakeFaceActive())
         stackchan::stage1::SetConversationPose(stackchan, stackchan::stage1::ConversationPose::Listening);
     if ((strcmp(status, Lang::Strings::LISTENING) == 0 ||
-         strcmp(status, Lang::Strings::STANDBY) == 0) && stackchan::stage1::AcquireDisplayFace()) {
+         strcmp(status, Lang::Strings::STANDBY) == 0) &&
+        stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::Speaking)) {
         avatar.mouth().setWeight(0);
-        if (is_idle) stackchan::stage1::ReleaseDisplayFace();
+        stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::Speaking);
     }
 
     if (is_idle) {

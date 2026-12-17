@@ -13,7 +13,7 @@ enum class Phase : uint8_t {
 };
 enum class Kind : uint8_t { None, Sneeze, Hiccup, Hungry, Stretch, Idea, Shy, Yawn };
 // Sleep wake sources match S3 DayNap: touch/pad, wake-word, timer.
-enum class WakeReason : uint8_t { None, Touch, Word, Timer, Morning };
+enum class WakeReason : uint8_t { None, Touch, Word, Timer, Morning, Manual };
 enum class NapDraw : uint8_t { None, Missed, Won };
 struct Config {
     uint16_t wake_minute = 6 * 60;
@@ -114,7 +114,7 @@ public:
     NapNotice TakeNapNotice() { return nap_.TakeNotice(); }
     WakeReason CurrentWakeReason() const { return wake_reason_; }
     bool RequestWake(WakeReason why, uint32_t ms) {
-        if (why != WakeReason::Touch && why != WakeReason::Word) return false;
+        if (why != WakeReason::Touch && why != WakeReason::Word && why != WakeReason::Manual) return false;
         if (phase_ == Phase::NapSleep || phase_ == Phase::NapYawn) {
             wake_reason_ = why;
             Enter(Phase::NapWake, ms);

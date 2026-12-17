@@ -5,6 +5,7 @@
 #include "listening_nod.h"
 #include "avatar_config.h"
 #include "voice_client.h"
+#include "../speech_mouth.h"
 #include "quiet_mode.h"
 #include "scene_motion_controller.h"
 #include <stackchan/stackchan.h>
@@ -148,7 +149,7 @@ public:
                 feature->setVisible(false);
             if (!thinking_face)
                 thinking_face = std::make_unique<AvatarThinkingFace>(lv_screen_active());
-            thinking_face->Render(false, 0, now - conversation_at);
+            thinking_face->Render(speech_mouth::Fresh(now), speech_mouth::Opening(now), now - conversation_at);
             return;
         }
         thinking_face.reset();
@@ -163,7 +164,9 @@ public:
             eye->setWeight(blink && !nodding ? 0 : 100);
         }
         av.mouth().setPosition({0, nodding ? offset : 0});
-        av.mouth().setWeight(0);
+        // Mouth weight belongs to the PCM follower while speech flows;
+        // only close it here when no PCM is driving it.
+        if (!speech_mouth::Fresh(now)) av.mouth().setWeight(0);
     }
 private:
     ConversationPose conversation_pose = ConversationPose::None;
