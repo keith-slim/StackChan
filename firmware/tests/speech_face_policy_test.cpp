@@ -45,6 +45,36 @@ int main() {
     assert(!AvatarMouthVisible(MouthSurface::ThinkingOverlay));
     assert(!AvatarMouthVisible(MouthSurface::None));
 
+    // Lease failure must not silence audible speech on the avatar
+    // surface; overlay/none surfaces never drive the avatar mouth.
+    assert(AvatarMouthDrive(MouthSurface::Avatar, true));
+    assert(!AvatarMouthDrive(MouthSurface::Avatar, false));
+    assert(!AvatarMouthDrive(MouthSurface::RestOverlay, true));
+    assert(!AvatarMouthDrive(MouthSurface::ThinkingOverlay, true));
+    assert(!AvatarMouthDrive(MouthSurface::None, true));
+
+    // Nap test sequence, fake clock: queued during NapSleep, manual
+    // wake (no caption), pending fires only once Awake, then fresh PCM
+    // designates the avatar mouth. Each step asserts the policy state
+    // the firmware route must be in; no step may speak over the nap.
+    {
+        PendingAnnouncement pending;
+        assert(pending.Queue("monologue", "test", 0));
+        assert(GreetingFor(WakeReason::Manual) == WakeGreeting::None);
+        MouthContext nap; nap.rest_overlay = true; nap.pcm_fresh = true;
+        assert(DecideMouthSurface(nap) == MouthSurface::RestOverlay);
+        assert(!AvatarMouthDrive(DecideMouthSurface(nap), true));
+        MouthContext wake; wake.rest_overlay = true;  // startled overlay
+        assert(DecideMouthSurface(wake) == MouthSurface::RestOverlay);
+        assert(!pending.Expired(5000));               // wake settles <20s
+        MouthContext awake; awake.pcm_fresh = true;   // test speech PCM
+        assert(DecideMouthSurface(awake) == MouthSurface::Avatar);
+        assert(AvatarMouthDrive(DecideMouthSurface(awake), true));
+        assert(AvatarMouthVisible(DecideMouthSurface(awake)));
+        pending.Clear();
+        assert(!pending.Active());
+    }
+
     // Pending announcement: single slot, deadline, kind preserved.
     PendingAnnouncement p;
     assert(!p.Active());

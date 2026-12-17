@@ -81,6 +81,14 @@ inline bool AvatarMouthWritable(const MouthContext& c) {
 inline bool AvatarMouthVisible(MouthSurface surface) {
     return surface == MouthSurface::Avatar;
 }
+// Actual PCM on the designated avatar surface always drives the mouth.
+// The face lease is arbitration against other owners (idle expression,
+// gestures); it is not a gate on speech that is already audible. Gating
+// on it made lip sync silently stop whenever another owner held
+// Expression|Mouth at PCM start, with no log and no retry.
+inline bool AvatarMouthDrive(MouthSurface surface, bool pcm_fresh) {
+    return surface == MouthSurface::Avatar && pcm_fresh;
+}
 
 // ---- Face lease owners ----------------------------------------------------
 enum class FaceLeaseOwner : uint8_t {

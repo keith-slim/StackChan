@@ -1158,8 +1158,9 @@ bool DisplayFaceOwned() { return display_face.Held(); }
 bool DisplayFaceHeldBy(FaceLeaseOwner who) { return display_face.HeldBy(who); }
 void ReleaseDisplayFace(FaceLeaseOwner who) { display_face.Release(who); }
 void ReleaseAllDisplayFace() { display_face.ReleaseAll(); }
-MouthSurface CurrentMouthSurface(bool pcm_fresh, bool pcm_was_fresh) {
+MouthSurface CurrentMouthSurface(bool pcm_fresh, bool pcm_was_fresh, bool modify_locked) {
     MouthContext ctx;
+    ctx.modify_locked = modify_locked;
     ctx.rest_overlay = r.own_face && (Runtime::Sleeping(r.phase) ||
         r.phase == Phase::NapWake || r.phase == Phase::NightWake ||
         r.phase == Phase::NapYawn || r.phase == Phase::NightYawn ||

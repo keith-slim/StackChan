@@ -101,7 +101,9 @@ public:
             feature->setRotation(0);
         }
         sc.avatar().mouth().setPosition({0, y});
-        sc.avatar().mouth().setWeight(mouth);
+        // Single mouth writer: fresh PCM lip sync owns the weight.
+        if (!speech_mouth::Fresh(GetHAL().millis()))
+            sc.avatar().mouth().setWeight(mouth);
         sc.avatar().mouth().setRotation(0);
     }
 };

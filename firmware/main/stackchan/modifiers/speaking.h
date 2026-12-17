@@ -69,26 +69,45 @@ public:
             // Rest/thinking overlays draw their own mouth from the
             // same PCM level, so speech is never double-mouthed.
             const bool fresh = speech_mouth::Fresh(now);
-            const auto surface = stage1::CurrentMouthSurface(fresh, _pcm_was_fresh);
+            const auto surface = stage1::CurrentMouthSurface(
+                fresh, _pcm_was_fresh, stackchan.avatar().isModifyLocked());
             if (surface == stage1::MouthSurface::Avatar) {
+                // Revalidate the cached lease: idle recovery / low
+                // battery release the Speaking hold behind our back, and
+                // the scene-owns shortcut records no hold at all.
+                if (fresh && _lease_held &&
+                    !stage1::DisplayFaceHeldBy(stage1::FaceLeaseOwner::Speaking))
+                    _lease_held = false;
                 if (fresh && !_lease_held)
                     _lease_held = stage1::AcquireDisplayFace(stage1::FaceLeaseOwner::Speaking);
-                // Designated writer: its mouth must be visible even if a
-                // scene/pose exit missed restoring it (8d0f9d1 behavior,
-                // dropped by the surface-selection rewrite). Only while
-                // this route actually holds the face lease.
-                if (_lease_held || !fresh) {
-                    if (fresh && stage1::AvatarMouthVisible(surface))
-                        stackchan.avatar().mouth().setVisible(true);
+                if (fresh && !_pcm_was_fresh)
+                    ESP_LOGI("LIP", "[LIP] pcm fresh surface=avatar lease=%d opening=%u",
+                             _lease_held, speech_mouth::Opening(now));
+                // Designated writer: visible and driven while PCM flows,
+                // regardless of lease outcome (see AvatarMouthDrive).
+                // The closing write only runs if we drove the mouth.
+                if (stage1::AvatarMouthDrive(surface, fresh)) {
+                    stackchan.avatar().mouth().setVisible(true);
                     stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
+                    _drove_mouth = true;
+                } else if (!fresh && _drove_mouth) {
+                    stackchan.avatar().mouth().setWeight(0);
+                    _drove_mouth = false;
                 }
                 if (!fresh && _lease_held) {
                     stage1::ReleaseDisplayFace(stage1::FaceLeaseOwner::Speaking);
                     _lease_held = false;
                 }
-            } else if (_lease_held) {
-                stage1::ReleaseDisplayFace(stage1::FaceLeaseOwner::Speaking);
-                _lease_held = false;
+            } else {
+                if (fresh && !_pcm_was_fresh)
+                    ESP_LOGI("LIP", "[LIP] pcm fresh surface=%d lease=%d opening=%u",
+                             static_cast<int>(surface), _lease_held,
+                             speech_mouth::Opening(now));
+                if (_lease_held) {
+                    stage1::ReleaseDisplayFace(stage1::FaceLeaseOwner::Speaking);
+                    _lease_held = false;
+                }
+                _drove_mouth = false;
             }
             _pcm_was_fresh = fresh;
         } else if (_next_mouth_tick.Due(now)) {
@@ -171,6 +190,7 @@ private:
     bool _enable_motion        = false;
     bool _follow_pcm            = false;
     bool _pcm_was_fresh         = false;
+    bool _drove_mouth = false;
     bool _lease_held            = false;
     bool _is_mouth_open        = false;
     bool _need_get_prev_angles = true;
