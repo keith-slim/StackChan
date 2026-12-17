@@ -69,6 +69,7 @@ constexpr Rule kRules[] = {
     {"[SLEEP_DIAG] ", Group::Events, Category::Sleep},
     {"[QUIET] ", Group::Events, Category::Sleep},
     {"[TTS_DIAG] ", Group::Events, Category::Audio},
+    {"[LIP] ", Group::Events, Category::Audio},
     {"[TTS_PCM_DIAG] ", Group::Events, Category::Audio},
     {"[WS_MEM_DIAG] ", Group::Events, Category::Memory},
     {"WebSocket handshake done,", Group::Events, Category::Network},

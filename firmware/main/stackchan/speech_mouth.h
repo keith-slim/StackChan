@@ -22,9 +22,12 @@ inline void SetPlaying(bool v) {
 inline void Observe(uint32_t pcm_average, uint32_t now_ms) {
     // Actual speaker PCM is the authority, independent of whether the
     // SPEAKING status callback has been delivered yet (or at all).
-    average.store(pcm_average, std::memory_order_relaxed);
+    const uint32_t decayed = average.load(std::memory_order_relaxed) * 3 / 4;
+    average.store(pcm_average > decayed ? pcm_average : decayed,
+                  std::memory_order_relaxed);
     updated_at_ms.store(now_ms, std::memory_order_relaxed);
 }
+inline uint32_t Average() { return average.load(std::memory_order_relaxed); }
 inline bool Fresh(uint32_t now_ms) {
     const uint32_t t = updated_at_ms.load(std::memory_order_relaxed);
     return t && static_cast<uint32_t>(now_ms-t)<=250;

@@ -81,8 +81,12 @@ public:
                 if (fresh && !_lease_held)
                     _lease_held = stage1::AcquireDisplayFace(stage1::FaceLeaseOwner::Speaking);
                 if (fresh && !_pcm_was_fresh)
-                    ESP_LOGI("LIP", "[LIP] pcm fresh surface=avatar lease=%d opening=%u",
-                             _lease_held, speech_mouth::Opening(now));
+                    ESP_LOGI("LIP", "[LIP] pcm fresh surface=avatar lease=%d opening=%u avg=%lu percent=%u visible=%d weight=%d",
+                             _lease_held, speech_mouth::Opening(now),
+                             static_cast<unsigned long>(speech_mouth::Average()),
+                             speech_mouth::GetPercent(),
+                             stackchan.avatar().mouth().getVisible(),
+                             stackchan.avatar().mouth().getWeight());
                 // Designated writer: visible and driven while PCM flows,
                 // regardless of lease outcome (see AvatarMouthDrive).
                 // The closing write only runs if we drove the mouth.
@@ -100,9 +104,13 @@ public:
                 }
             } else {
                 if (fresh && !_pcm_was_fresh)
-                    ESP_LOGI("LIP", "[LIP] pcm fresh surface=%d lease=%d opening=%u",
+                    ESP_LOGI("LIP", "[LIP] pcm fresh surface=%d lease=%d opening=%u avg=%lu percent=%u visible=%d weight=%d",
                              static_cast<int>(surface), _lease_held,
-                             speech_mouth::Opening(now));
+                             speech_mouth::Opening(now),
+                             static_cast<unsigned long>(speech_mouth::Average()),
+                             speech_mouth::GetPercent(),
+                             stackchan.avatar().mouth().getVisible(),
+                             stackchan.avatar().mouth().getWeight());
                 if (_lease_held) {
                     stage1::ReleaseDisplayFace(stage1::FaceLeaseOwner::Speaking);
                     _lease_held = false;
