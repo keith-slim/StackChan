@@ -137,6 +137,14 @@ public:
         if (frontend_initialized) FrontendFreeStateContents(&frontend);
     }
     void Own(Buffer bytes) { model_bytes = std::move(bytes); }
+    void EnableAudioCapture() {
+        capture_buffer = allocate(CaptureSamples * sizeof(int16_t));
+        capture.Attach(reinterpret_cast<int16_t *>(capture_buffer.get()));
+        metrics.capture_available = capture.Available();
+    }
+    size_t CopyRecentAudio(int16_t *samples, size_t capacity) const {
+        return capture.Copy(samples, capacity);
+    }
     esp_err_t Init(const uint8_t *bytes, size_t size, size_t capacity, const char **detail = nullptr) {
         // Static stage descriptions stay valid after a failed candidate is freed.
         const auto stage = [detail](const char *name) { if (detail) *detail = name; };
@@ -226,12 +234,21 @@ public:
     }
     esp_err_t Feed(const int16_t *samples, size_t count, float threshold, bool &detected) {
         detected = false;
-        metrics.ObserveInput(samples, count, threshold, esp_timer_get_time());
+        const int64_t now = esp_timer_get_time();
+        // Do not splice together speech across a long pause in detector input.
+        // Keep the last captured phrase available during the pause itself.
+        if (count && metrics.last_feed_us >= 0 && now - metrics.last_feed_us > 250000) {
+            capture.Clear();
+            metrics.captured_samples = 0;
+        }
+        metrics.ObserveInput(samples, count, threshold, now);
         while (count) {
             size_t consumed = 0;
             trace(ProcessAudio);
             auto feature = FrontendProcessSamples(&frontend, samples, count, &consumed);
             if (!consumed || consumed > count) return ESP_FAIL;
+            capture.Append(samples, consumed);
+            metrics.captured_samples = static_cast<uint32_t>(capture.Size());
             samples += consumed;
             count -= consumed;
             if (!feature.size) continue;
@@ -278,7 +295,8 @@ public:
     Info info{};
     Metrics metrics{};
 private:
-    Buffer model_bytes, arena, variables;
+    Buffer model_bytes, arena, variables, capture_buffer;
+    AudioCapture capture;
     tflite::MicroMutableOpResolver<21> resolver;
     tflite::MicroResourceVariables *resources = nullptr;
     std::unique_ptr<tflite::MicroInterpreter> interpreter;
@@ -453,6 +471,8 @@ esp_err_t Load() {
         }
     }
     if (err == ESP_OK) {
+        // Optional diagnostics only. A failed PSRAM allocation must not fail Load.
+        candidate->EnableAudioCapture();
         std::lock_guard<std::mutex> engine_lock(engine_mutex);
         engine = std::move(candidate);
         trace_active = 1;
@@ -480,6 +500,10 @@ esp_err_t Feed(const int16_t *samples, size_t count, float threshold, bool &dete
     return engine ? engine->Feed(samples, count, threshold, detected) : ESP_ERR_INVALID_STATE;
 }
 Metrics ActiveMetrics() { std::lock_guard<std::mutex> lock(engine_mutex); return engine ? engine->metrics : Metrics{}; }
+size_t CopyRecentAudio(int16_t *samples, size_t capacity) {
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    return engine ? engine->CopyRecentAudio(samples, capacity) : 0;
+}
 void ReportPreviousCrash(int reason) {
     const bool valid = trace_magic == TraceMagic && reason != ESP_RST_POWERON;
     const uint32_t phase = valid ? trace_phase : 0, boot = valid ? trace_boot : 0;

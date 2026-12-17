@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "esp_err.h"
+#include "wake_audio_capture.h"
 
 // 16kHz mono / 30ms window / 20ms step / 40 features.
 // The detector is owned by the existing wake_word model mutex.
@@ -15,6 +16,8 @@ struct Metrics {
     float score = 0, average = 0, peak = 0;
     // Diagnostics accumulated for the lifetime of the loaded engine.
     uint32_t detections = 0, resets = 0, input_samples = 0;
+    bool capture_available = false;
+    uint32_t captured_samples = 0;
     float average_peak = 0, armed_average_peak = 0, threshold = 0;
     float input_mean_square = 0, input_mean_square_peak = 0;
     int64_t last_feed_us = -1, last_invoke_us = -1, last_detection_us = -1;
@@ -54,6 +57,8 @@ bool BootBlocked();
 void ClearBootBlock();
 void MarkBoot(uint32_t stage);
 Metrics ActiveMetrics();
+// Copies the most recent PCM consumed by the frontend, oldest sample first.
+size_t CopyRecentAudio(int16_t *samples, size_t capacity);
 esp_err_t Load();
 void Release();
 esp_err_t Reset();

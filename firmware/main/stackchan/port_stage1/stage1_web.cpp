@@ -249,6 +249,9 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div id="microDiagnostics" hidden>
 <h3 style="font-size:13px;margin:12px 0 4px">自作ウェイクワード診断（1秒更新）</h3>
 <p id="microDiagnosticText" class="status">読み込み中…</p>
+<div class="buttons"><button id="microWavDownload" type="button" disabled>検出音声WAV取得（直近2秒）</button></div>
+<p id="microWavStatus" class="status"></p>
+<small>呼びかけ直後に取得してください。検出器が実際に消費した16kHz・16bit・モノラルPCMです。待受停止中は最後の音声を保持し、長い入力中断後は新しい区間を記録します。録音はRAM内のみ。</small>
 <small>入力音量は検出器に渡されたPCMブロックのRMS。ピーク・検出回数・リセット回数はモデル読込後の累積値。全期間の平均最大値と待受準備完了後の平均最大値を区別します。</small>
 </div>
 </section>
@@ -1176,9 +1179,28 @@ const microFields=document.getElementById('microFields'),microName=document.getE
 const microDiagnostics=document.getElementById('microDiagnostics'),microDiagnosticText=document.getElementById('microDiagnosticText');
 const wakeDiagnosticPage=document.querySelector('[data-settings-page="conversation"]');
 let wakeDiagBusy=false,wakeDiagWanted=false,wakeDiagRevision=0;
+const microWavDownload=document.getElementById('microWavDownload'),microWavStatus=document.getElementById('microWavStatus');
+let microWavBusy=false,microWavReady=false;
+microWavDownload.addEventListener('click',async()=>{
+ if(microWavBusy||!microWavReady||wakeModelSave.disabled||microUpload.disabled)return;
+ microWavBusy=true;microWavDownload.disabled=true;microWavStatus.textContent='WAV取得中…';
+ try{
+  const r=await fetch('/api/stage1/wake-model/pcm.wav',{cache:'no-store'});
+  if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());
+  const blob=await r.blob();
+  if(blob.size<=44)throw Error('音声がありません');
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;a.download='stackchan-detector-'+new Date().toISOString().replace(/[:.]/g,'-')+'.wav';
+  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  microWavStatus.textContent='取得完了：'+((blob.size-44)/32000).toFixed(2)+' 秒';
+ }catch(e){microWavStatus.textContent='取得失敗: '+e.message;}
+ finally{microWavBusy=false;microWavDownload.disabled=!microWavReady;pollWakeDiagnostics();}
+});
 function renderWakeDiagnostics(d){
  wakeDiagWanted=d.selected==='micro_wake_word'||d.active==='micro_wake_word';
  microDiagnostics.hidden=!wakeDiagWanted;
+ microWavReady=d.active==='micro_wake_word'&&d.capture_available===true&&d.captured_samples>0;
+ microWavDownload.disabled=microWavBusy||!microWavReady;
  if(!wakeDiagWanted)return;
  const fmt=(v,n=0)=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(n):'—';
  const pct=v=>typeof v==='number'?fmt(v*100,1)+'%':'—';
@@ -1196,11 +1218,12 @@ function renderWakeDiagnostics(d){
   '入力音量：'+db(d.input_dbfs)+' ／ 最大入力音量：'+db(d.input_peak_dbfs)+' ／ 入力サンプル：'+fmt(d.input_samples),
   '最終入力：'+age(d.last_feed_age_ms)+' ／ 最終推論：'+age(d.last_invoke_age_ms),
   '推論時間：'+fmt(d.invoke_us/1000,2)+' ms ／ 最大：'+fmt(d.max_invoke_us/1000,2)+' ms',
-  '検出回数：'+fmt(d.detections)+' ／ 最終検出：'+age(d.last_detection_age_ms)
+  '検出回数：'+fmt(d.detections)+' ／ 最終検出：'+age(d.last_detection_age_ms),
+  '検出音声：'+(d.capture_available===true?fmt(d.captured_samples/16000,2)+' 秒保持':d.capture_available===false?'バッファ確保不可':'—')
  ].join('\n');
 }
 async function pollWakeDiagnostics(){
- if(wakeDiagBusy||!wakeDiagWanted||document.hidden||wakeDiagnosticPage.hidden||wakeModelSave.disabled||microUpload.disabled)return;
+ if(wakeDiagBusy||microWavBusy||!wakeDiagWanted||document.hidden||wakeDiagnosticPage.hidden||wakeModelSave.disabled||microUpload.disabled)return;
  wakeDiagBusy=true;
  const revision=wakeDiagRevision;
  try{
@@ -3162,6 +3185,8 @@ esp_err_t SendWakeModel(httpd_req_t* req) {
     cJSON_AddNumberToObject(json, "resets", m.resets);
     cJSON_AddNumberToObject(json, "input_samples", m.input_samples);
     cJSON_AddNumberToObject(json, "init_stack_free", m.init_stack_free);
+    cJSON_AddBoolToObject(json, "capture_available", m.capture_available);
+    cJSON_AddNumberToObject(json, "captured_samples", m.captured_samples);
     if (m.last_feed_us < 0) cJSON_AddNullToObject(json, "threshold");
     else cJSON_AddNumberToObject(json, "threshold", m.threshold);
     add_dbfs("input_dbfs", m.input_mean_square);
@@ -3177,6 +3202,36 @@ esp_err_t SendWakeModel(httpd_req_t* req) {
     return ESP_OK;
 }
 esp_err_t ReadWakeModel(httpd_req_t* req) { return SendWakeModel(req); }
+esp_err_t ReadDetectorWav(httpd_req_t* req) {
+    if (!wake_model::IsMicro(wake_model::GetStatus().active)) {
+        Reply(req, "409 Conflict", "{\"error\":\"microWakeWord is not active\"}");
+        return ESP_OK;
+    }
+    constexpr size_t capacity = micro_wake_word::CaptureSamples;
+    constexpr size_t header = micro_wake_word::WavHeaderBytes;
+    auto* bytes = static_cast<uint8_t*>(heap_caps_malloc(
+        header + capacity * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!bytes) {
+        Reply(req, "503 Service Unavailable", "{\"error\":\"audio snapshot allocation failed\"}");
+        return ESP_OK;
+    }
+    const size_t count = micro_wake_word::CopyRecentAudio(
+        reinterpret_cast<int16_t*>(bytes + header), capacity);
+    // Snapshot copy has released engine_mutex before any HTTP transmission.
+    if (!count) {
+        heap_caps_free(bytes);
+        Reply(req, "409 Conflict", "{\"error\":\"no detector PCM available\"}");
+        return ESP_OK;
+    }
+    micro_wake_word::WriteWavHeader(bytes, count);
+    httpd_resp_set_type(req, "audio/wav");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=stackchan-detector.wav");
+    const esp_err_t result = httpd_resp_send(req, reinterpret_cast<const char*>(bytes),
+                                           header + count * sizeof(int16_t));
+    heap_caps_free(bytes);
+    return result;
+}
 esp_err_t WriteWakeModel(httpd_req_t* req) {
     if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}"); return ESP_OK;
@@ -3322,7 +3377,7 @@ bool WebConfigController::Start() {
     // Keep the HTTPD/lwIP kernel and DMA-only allocations on their default heaps.
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 #if CONFIG_WAKE_WORD_SWITCHING
-    config.max_uri_handlers = 26;
+    config.max_uri_handlers = 27;
 #else
     config.max_uri_handlers = 23;
 #endif
@@ -3411,6 +3466,8 @@ bool WebConfigController::Start() {
 #if CONFIG_WAKE_WORD_SWITCHING
     httpd_uri_t wake_model_read{};
     wake_model_read.uri = "/api/stage1/wake-model"; wake_model_read.method = HTTP_GET; wake_model_read.handler = ReadWakeModel;
+    httpd_uri_t detector_wav{};
+    detector_wav.uri = "/api/stage1/wake-model/pcm.wav"; detector_wav.method = HTTP_GET; detector_wav.handler = ReadDetectorWav;
     httpd_uri_t wake_model_write{};
     wake_model_write.uri = "/api/stage1/wake-model"; wake_model_write.method = HTTP_POST; wake_model_write.handler = MonitorPost; wake_model_write.user_ctx = &posts[11];
     httpd_uri_t wake_model_upload{};
@@ -3440,7 +3497,8 @@ bool WebConfigController::Start() {
         httpd_register_uri_handler(server, &setup_read) != ESP_OK ||
         httpd_register_uri_handler(server, &setup_write) != ESP_OK
 #if CONFIG_WAKE_WORD_SWITCHING
-        || httpd_register_uri_handler(server, &wake_model_read) != ESP_OK ||
+        || httpd_register_uri_handler(server, &wake_model_read) != ESP_OK
+        || httpd_register_uri_handler(server, &detector_wav) != ESP_OK ||
         httpd_register_uri_handler(server, &wake_model_write) != ESP_OK ||
         httpd_register_uri_handler(server, &wake_model_upload) != ESP_OK
 #endif
