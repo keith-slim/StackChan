@@ -279,8 +279,21 @@ static void _stackchan_update_task(void* param)
         // Retain the existing task and audio/listening pacing. Speech
         // gets an approximately 30ms avatar update instead of 120ms.
         if (!hal_bridge::is_xiaozhi_idle()) {
-            vTaskDelay(pdMS_TO_TICKS(stackchan::speech_mouth::Playing() ||
-                                     stackchan::speech_mouth::Fresh(now) ? 10 : 100));
+            // Slice the listening pacing wait and re-check with the
+            // current time: a blind 100 ms sleep (gated on a stale
+            // timestamp) delays the first mouth frame after PCM starts.
+            const bool speaking = stackchan::speech_mouth::Playing() ||
+                                  stackchan::speech_mouth::Fresh(GetHAL().millis());
+            if (speaking) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            } else {
+                for (int i = 0; i < 10; ++i) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    if (stackchan::speech_mouth::Playing() ||
+                        stackchan::speech_mouth::Fresh(GetHAL().millis()))
+                        break;
+                }
+            }
         }
 
         LvglLockGuard lock;

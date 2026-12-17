@@ -342,9 +342,12 @@ void SubtitleController::Append(const char* content, bool pcm_sync)
 
     if (subtitle_pcm_sync_) {
         // Record main-task dispatch, not the provider's network timestamp.
-        // A real pre-write PCM notification is required to consume a page.
         RecordTrace(TraceKind::Receive, static_cast<uint32_t>(incoming.size()),
                     subtitle_latest_playback_ms_, subtitle_next_playback_ms_);
+        // The first page is due at PCM time zero; waiting for the next
+        // progress callback only adds display lag after the text arrives.
+        if (subtitle_speaking_ && !subtitle_playback_started_)
+            AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
     } else if (!subtitle_playback_started_) {
         AdvanceLiveSubtitle(subtitle_latest_playback_ms_, false);
     }

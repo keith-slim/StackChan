@@ -70,6 +70,14 @@ extern "C" void stackchan_speech_pcm_average(uint32_t average)
     stackchan::speech_mouth::Observe(average, GetHAL().millis());
 }
 
+// AFE task (prio4/core1) thins micro wake-word inference while speaker
+// PCM flows, so the prio3 update/LVGL tasks are not starved during speech.
+extern "C" bool stackchan_speech_playing()
+{
+    return stackchan::speech_mouth::Playing() ||
+           stackchan::speech_mouth::Fresh(GetHAL().millis());
+}
+
 // Have to register themes, so the asset apply can update the text font
 void StackChanAvatarDisplay::InitializeLcdThemes()
 {
@@ -758,22 +766,29 @@ void StackChanAvatarDisplay::SetChatMessage(
     if (strcmp(role, "startup_hint") == 0) {
         subtitles_.ResetSubtitleQueue();
         stackchan::stage1::NotifyExternalSpeech();
+        const uint32_t before = stackchan.avatar().speechRevision();
         stackchan.avatar().setSpeech(content);
-        subtitles_.SetHint(content);
+        // Only track the hint if it actually took the bubble; a refused
+        // presentation must not let the timeout clear someone else's text.
+        if (stackchan.avatar().speechRevision() != before)
+            subtitles_.SetHint(content);
+        else
+            subtitles_.ClearHint();
+        return;
+    }
+    // During touch wake / startup announcement, the WebSocket CONNECTING
+    // transition sends an empty system message. Keep the pending
+    // subtitle/display state (including the local startup hint bubble)
+    // intact until the first standalone subtitle arrives. This guard must
+    // run before ClearHint below.
+    if (strcmp(role, "system") == 0 && content[0] == '\0' &&
+        Application::GetInstance().IsAnnouncementActive() &&
+        (stackchan::stage1::IsWakeSequenceActive() || subtitles_.HasHint())) {
         return;
     }
     if (assistant || strcmp(role, "user") == 0 ||
         strcmp(role, "system") == 0) {
         subtitles_.ClearHint();
-    }
-
-    // During touch wake, the WebSocket CONNECTING transition sends an empty
-    // system message. Keep the pending subtitle/display state intact until
-    // the first standalone subtitle arrives.
-    if (strcmp(role, "system") == 0 && content[0] == '\0' &&
-        Application::GetInstance().IsAnnouncementActive() &&
-        stackchan::stage1::IsWakeSequenceActive()) {
-        return;
     }
 
     // System/ASR/TTS text takes precedence over the short wake greeting.
@@ -1136,7 +1151,10 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         else
             stackchan::stage1::CancelForExternalChange(stackchan, "display_status");
     }
-    if (strcmp(status, Lang::Strings::STANDBY) != 0)
+    // Keep hint tracking through the startup announcement's CONNECTING /
+    // SPEAKING transitions; its timeout is the backstop removal path.
+    if (strcmp(status, Lang::Strings::STANDBY) != 0 &&
+        !Application::GetInstance().IsAnnouncementActive())
         subtitles_.ClearHint();
 
     // Bridge the existing Xiaozhi state transitions to the S3 avatar only.

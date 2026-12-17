@@ -18,6 +18,7 @@ public:
     void RefreshVisibleGlyphs();
     bool KeepReviewOnClear() const;
     void SetHint(const char* text);
+    bool HasHint() const { return !startup_hint_text_.empty(); }
     void ClearHint() { startup_hint_text_.clear(); hint_revision_ = 0; }
     bool RemoveHint(const char* text);
     static bool PresentationPending();
