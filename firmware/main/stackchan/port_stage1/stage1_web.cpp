@@ -246,6 +246,11 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="buttons"><button id="microUpload" type="button">検証して登録</button></div>
 <p id="microInfo" class="status" role="status"></p>
 </div>
+<div id="microDiagnostics" hidden>
+<h3 style="font-size:13px;margin:12px 0 4px">自作ウェイクワード診断（1秒更新）</h3>
+<p id="microDiagnosticText" class="status">読み込み中…</p>
+<small>入力音量は検出器に渡されたPCMブロックのRMS。ピーク・検出回数・リセット回数はモデル読込後の累積値。全期間の平均最大値と待受準備完了後の平均最大値を区別します。</small>
+</div>
 </section>
 <section id="conversation" class="card"><h2>会話時の音声入力設定</h2>
 <small>会話でAIサーバーへ送る音声を調整します。ウェイクワードの閾値・DOA・マイクのハードウェアゲインは変更しません。</small>
@@ -1168,7 +1173,48 @@ wakeThresholdSave.addEventListener('click',async()=>{
 });
 const wakeModel=document.getElementById('wakeModel'),wakeModelSave=document.getElementById('wakeModelSave'),wakeModelStatus=document.getElementById('wakeModelStatus');
 const microFields=document.getElementById('microFields'),microName=document.getElementById('microName'),microFile=document.getElementById('microFile'),microUpload=document.getElementById('microUpload'),microInfo=document.getElementById('microInfo');
+const microDiagnostics=document.getElementById('microDiagnostics'),microDiagnosticText=document.getElementById('microDiagnosticText');
+const wakeDiagnosticPage=document.querySelector('[data-settings-page="conversation"]');
+let wakeDiagBusy=false,wakeDiagWanted=false,wakeDiagRevision=0;
+function renderWakeDiagnostics(d){
+ wakeDiagWanted=d.selected==='micro_wake_word'||d.active==='micro_wake_word';
+ microDiagnostics.hidden=!wakeDiagWanted;
+ if(!wakeDiagWanted)return;
+ const fmt=(v,n=0)=>typeof v==='number'&&Number.isFinite(v)?v.toFixed(n):'—';
+ const pct=v=>typeof v==='number'?fmt(v*100,1)+'%':'—';
+ const db=v=>typeof v==='number'?fmt(v,1)+' dBFS':'—';
+ const age=v=>typeof v==='number'?fmt(v)+' ms':'—';
+ if(d.active!=='micro_wake_word'){
+  microDiagnosticText.textContent='自作モデルは稼働していません：'+d.active+(d.boot_blocked?'（起動抑止中）':'');
+  return;
+ }
+ microDiagnosticText.textContent=[
+  '使用中：'+(d.micro_name||d.active)+' ／ 閾値：'+pct(d.threshold),
+  '現在値：'+pct(d.score)+' ／ 5フレーム平均：'+pct(d.average)+' ／ 瞬間最大：'+pct(d.peak),
+  '平均最大：'+pct(d.average_peak)+' ／ 待受準備完了後の平均最大：'+pct(d.armed_average_peak),
+  'warmup残数：'+fmt(d.warmup_remaining)+' ／ 処理フレーム：'+fmt(d.frames)+' ／ リセット：'+fmt(d.resets),
+  '入力音量：'+db(d.input_dbfs)+' ／ 最大入力音量：'+db(d.input_peak_dbfs)+' ／ 入力サンプル：'+fmt(d.input_samples),
+  '最終入力：'+age(d.last_feed_age_ms)+' ／ 最終推論：'+age(d.last_invoke_age_ms),
+  '推論時間：'+fmt(d.invoke_us/1000,2)+' ms ／ 最大：'+fmt(d.max_invoke_us/1000,2)+' ms',
+  '検出回数：'+fmt(d.detections)+' ／ 最終検出：'+age(d.last_detection_age_ms)
+ ].join('\n');
+}
+async function pollWakeDiagnostics(){
+ if(wakeDiagBusy||!wakeDiagWanted||document.hidden||wakeDiagnosticPage.hidden||wakeModelSave.disabled||microUpload.disabled)return;
+ wakeDiagBusy=true;
+ const revision=wakeDiagRevision;
+ try{
+  const r=await fetch('/api/stage1/wake-model',{cache:'no-store'});
+  if(!r.ok)throw Error('HTTP '+r.status);
+  const d=await r.json();
+  if(revision===wakeDiagRevision&&!document.hidden&&!wakeDiagnosticPage.hidden)renderWakeDiagnostics(d);
+ }catch(e){
+  if(revision===wakeDiagRevision)microDiagnosticText.textContent='診断情報の取得失敗: '+e.message;
+ }finally{wakeDiagBusy=false;}
+}
 function renderWakeModel(d){
+ ++wakeDiagRevision;
+ renderWakeDiagnostics(d);
  wakeModel.value=d.selected;wakeModel.disabled=false;wakeModelSave.disabled=false;
  microFields.hidden=wakeModel.value!=='micro_wake_word';
  if(d.micro_registered&&!microName.value)microName.value=d.micro_name;
@@ -1181,7 +1227,7 @@ async function wakeModelLoad(){
 }
 wakeModel.addEventListener('change',()=>{microFields.hidden=wakeModel.value!=='micro_wake_word';});
 wakeModelSave.addEventListener('click',async()=>{
- wakeModelSave.disabled=true;wakeModelStatus.textContent='保存中…';
+ ++wakeDiagRevision;wakeModelSave.disabled=true;wakeModelStatus.textContent='保存中…';
  try{
   const r=await fetch('/api/stage1/wake-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:wakeModel.value})});
   if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());
@@ -1195,7 +1241,7 @@ microUpload.addEventListener('click',async()=>{
   if(!label||!file)throw Error('呼びかけ名称と.tfliteファイルを指定してください。');
   if(new TextEncoder().encode(label).length>63)throw Error('呼びかけ名称は63バイト以内にしてください。');
   if(file.size<16||file.size>120*1024)throw Error('モデル容量は120KiB以内にしてください。');
-  microUpload.disabled=true;microInfo.textContent='検証してFlashに登録しています…';
+  ++wakeDiagRevision;microUpload.disabled=true;microInfo.textContent='検証してFlashに登録しています…';
   const labelBytes=new TextEncoder().encode(label),bytes=new Uint8Array(1+labelBytes.length+file.size);
   bytes[0]=labelBytes.length;bytes.set(labelBytes,1);bytes.set(new Uint8Array(await file.arrayBuffer()),1+labelBytes.length);
   const r=await fetch('/api/stage1/wake-model/upload',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:bytes});
@@ -1205,6 +1251,9 @@ microUpload.addEventListener('click',async()=>{
  finally{microUpload.disabled=false;}
 });
 wakeModelLoad();
+setInterval(pollWakeDiagnostics,1000);
+window.addEventListener('hashchange',pollWakeDiagnostics);
+document.addEventListener('visibilitychange',pollWakeDiagnostics);
 const convGain=document.getElementById('convGain'),convVad=document.getElementById('convVad'),convAgc=document.getElementById('convAgc');
 const convSave=document.getElementById('convSave'),convReset=document.getElementById('convReset'),convStatus=document.getElementById('convStatus');
 const convResetButtons=[...document.querySelectorAll('[data-conv-reset]')];
@@ -3094,6 +3143,32 @@ esp_err_t SendWakeModel(httpd_req_t* req) {
     cJSON_AddNumberToObject(json, "arena_capacity", status.metrics.arena_capacity);
     cJSON_AddNumberToObject(json, "invoke_us", status.metrics.invoke_us);
     cJSON_AddNumberToObject(json, "max_invoke_us", status.metrics.max_invoke_us);
+    const auto& m = status.metrics;
+    const int64_t now = esp_timer_get_time();
+    const auto add_age = [&](const char* key, int64_t when) {
+        if (when < 0) cJSON_AddNullToObject(json, key);
+        else cJSON_AddNumberToObject(json, key, static_cast<double>(now - when) / 1000.0);
+    };
+    const auto add_dbfs = [&](const char* key, float mean_square) {
+        if (!m.input_samples) cJSON_AddNullToObject(json, key);
+        else cJSON_AddNumberToObject(json, key,
+            mean_square > 1.0e-12f ? 10.0 * std::log10(mean_square) : -120.0);
+    };
+    cJSON_AddNumberToObject(json, "frames", m.frames);
+    cJSON_AddNumberToObject(json, "warmup_remaining", m.warmup_remaining);
+    cJSON_AddNumberToObject(json, "average_peak", m.average_peak);
+    cJSON_AddNumberToObject(json, "armed_average_peak", m.armed_average_peak);
+    cJSON_AddNumberToObject(json, "detections", m.detections);
+    cJSON_AddNumberToObject(json, "resets", m.resets);
+    cJSON_AddNumberToObject(json, "input_samples", m.input_samples);
+    cJSON_AddNumberToObject(json, "init_stack_free", m.init_stack_free);
+    if (m.last_feed_us < 0) cJSON_AddNullToObject(json, "threshold");
+    else cJSON_AddNumberToObject(json, "threshold", m.threshold);
+    add_dbfs("input_dbfs", m.input_mean_square);
+    add_dbfs("input_peak_dbfs", m.input_mean_square_peak);
+    add_age("last_feed_age_ms", m.last_feed_us);
+    add_age("last_invoke_age_ms", m.last_invoke_us);
+    add_age("last_detection_age_ms", m.last_detection_us);
     char* text = cJSON_PrintUnformatted(json);
     cJSON_Delete(json);
     if (!text) { Reply(req, "503 Service Unavailable", "{\"error\":\"low memory\"}"); return ESP_OK; }

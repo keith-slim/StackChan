@@ -221,10 +221,12 @@ public:
         next = used = 0;
         metrics.warmup_remaining = WarmupFrames;
         metrics.score = metrics.average = 0;
+        ++metrics.resets;
         return ESP_OK;
     }
     esp_err_t Feed(const int16_t *samples, size_t count, float threshold, bool &detected) {
         detected = false;
+        metrics.ObserveInput(samples, count, threshold, esp_timer_get_time());
         while (count) {
             size_t consumed = 0;
             trace(ProcessAudio);
@@ -245,7 +247,8 @@ public:
             trace(Invoke);
             const auto started = esp_timer_get_time();
             if (interpreter->Invoke() != kTfLiteOk) return ESP_FAIL;
-            metrics.invoke_us = static_cast<uint32_t>(esp_timer_get_time() - started);
+            metrics.last_invoke_us = esp_timer_get_time();
+            metrics.invoke_us = static_cast<uint32_t>(metrics.last_invoke_us - started);
             metrics.max_invoke_us = std::max(metrics.max_invoke_us, metrics.invoke_us);
             ++metrics.frames;
             metrics.score = (static_cast<int>(output->data.uint8[0]) - output->params.zero_point)
@@ -261,7 +264,13 @@ public:
                 float sum = 0;
                 for (float score : scores) sum += score;
                 metrics.average = sum / scores.size();
-                if (!warming && metrics.average >= threshold) { detected = true; break; }
+                metrics.ObserveAverage(warming);
+                if (!warming && metrics.average >= threshold) {
+                    ++metrics.detections;
+                    metrics.last_detection_us = metrics.last_invoke_us;
+                    detected = true;
+                    break;
+                }
             }
         }
         return ESP_OK;
