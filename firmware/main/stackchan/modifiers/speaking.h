@@ -73,7 +73,15 @@ public:
             if (surface == stage1::MouthSurface::Avatar) {
                 if (fresh && !_lease_held)
                     _lease_held = stage1::AcquireDisplayFace(stage1::FaceLeaseOwner::Speaking);
-                stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
+                // Designated writer: its mouth must be visible even if a
+                // scene/pose exit missed restoring it (8d0f9d1 behavior,
+                // dropped by the surface-selection rewrite). Only while
+                // this route actually holds the face lease.
+                if (_lease_held || !fresh) {
+                    if (fresh && stage1::AvatarMouthVisible(surface))
+                        stackchan.avatar().mouth().setVisible(true);
+                    stackchan.avatar().mouth().setWeight(speech_mouth::Opening(now));
+                }
                 if (!fresh && _lease_held) {
                     stage1::ReleaseDisplayFace(stage1::FaceLeaseOwner::Speaking);
                     _lease_held = false;

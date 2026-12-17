@@ -30,6 +30,21 @@ int main() {
     c.thinking = false; c.modify_locked = true;   // IMU/low battery
     assert(DecideMouthSurface(c) == MouthSurface::None);
 
+    // Standalone monologue while awake: no scene owns the face
+    // (own_face=false, phase Awake), no conversation pose, no overlay;
+    // fresh PCM designates the avatar mouth, and it must be visible.
+    MouthContext monologue;
+    monologue.pcm_fresh = true;
+    assert(DecideMouthSurface(monologue) == MouthSurface::Avatar);
+    assert(AvatarMouthWritable(monologue));
+    assert(AvatarMouthVisible(DecideMouthSurface(monologue)));
+    monologue.pcm_fresh = false; monologue.pcm_was_fresh = true;
+    assert(DecideMouthSurface(monologue) == MouthSurface::Avatar); // closing write
+    // Overlay surfaces keep the avatar mouth hidden (single writer).
+    assert(!AvatarMouthVisible(MouthSurface::RestOverlay));
+    assert(!AvatarMouthVisible(MouthSurface::ThinkingOverlay));
+    assert(!AvatarMouthVisible(MouthSurface::None));
+
     // Pending announcement: single slot, deadline, kind preserved.
     PendingAnnouncement p;
     assert(!p.Active());

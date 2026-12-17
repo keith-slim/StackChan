@@ -1185,11 +1185,16 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     // restored as a stationary open mouth after speech ends.
     if (strcmp(status, Lang::Strings::LISTENING) == 0 && !wake_visual && !expressions_.WakeFaceActive())
         stackchan::stage1::SetConversationPose(stackchan, stackchan::stage1::ConversationPose::Listening);
+    // Close the mouth under the Speaking hold, but only release a hold
+    // taken here: the SPEAKING status / speaking modifier may own it.
+    const bool speaking_held =
+        stackchan::stage1::DisplayFaceHeldBy(stackchan::stage1::FaceLeaseOwner::Speaking);
     if ((strcmp(status, Lang::Strings::LISTENING) == 0 ||
          strcmp(status, Lang::Strings::STANDBY) == 0) &&
         stackchan::stage1::AcquireDisplayFace(stackchan::stage1::FaceLeaseOwner::Speaking)) {
         avatar.mouth().setWeight(0);
-        stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::Speaking);
+        if (!speaking_held)
+            stackchan::stage1::ReleaseDisplayFace(stackchan::stage1::FaceLeaseOwner::Speaking);
     }
 
     if (is_idle) {

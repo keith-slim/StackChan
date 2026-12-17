@@ -9,8 +9,9 @@
 //    writes the mouth per tick (avatar, rest overlay, thinking
 //    overlay, or none). Visibility is owned by scene enter/exit,
 //    never by the PCM follower.
-//  - Face lease: owner-tagged holds (see PresentationLease); a
-//    release only drops the caller's own hold.
+//  - Face lease: owner-tagged hold set (see PresentationLease);
+//    Acquire is idempotent per owner, a release only drops the
+//    caller's own hold.
 //  - Pending announcement: one bounded slot with a deadline, used
 //    by manual voice tests queued behind a wake.
 #include <cstdint>
@@ -72,6 +73,14 @@ inline MouthSurface DecideMouthSurface(const MouthContext& c) {
 inline bool AvatarMouthWritable(const MouthContext& c) {
     return DecideMouthSurface(c) == MouthSurface::Avatar;
 }
+// The designated writer's mouth must be visible. Scene/pose enter-exit
+// hides the avatar mouth (startled, thinking overlay); if that restore
+// is missed, PCM lip sync animates an invisible mouth (standalone
+// monologue after a conversation). Visibility therefore follows the
+// surface selection, not only scene enter/exit.
+inline bool AvatarMouthVisible(MouthSurface surface) {
+    return surface == MouthSurface::Avatar;
+}
 
 // ---- Face lease owners ----------------------------------------------------
 enum class FaceLeaseOwner : uint8_t {
@@ -108,6 +117,28 @@ private:
     bool monologue_ = false;
     uint32_t since_ = 0;
     char text_[kTextCapacity] = {};
+};
+
+// ---- Deferred manual sleep scene ------------------------------------------
+// A manual sleep request is admitted (clock enters NapDrowsy) before the
+// scene resources are known free: conversation face/lighting holds may
+// still be draining. The deferred scene is protected until this deadline
+// so trailing conversation callbacks, interrupts and scene resets cannot
+// silently drop the explicit request; it retries each tick and expires
+// instead of sleeping much later than asked.
+class ManualScenePending {
+public:
+    static constexpr uint32_t kDeadlineMs = 60001; // ManualSleepEvent::kWaitMs
+    void Arm(uint32_t now) { deadline_ = now + kDeadlineMs; active_ = true; }
+    bool Active() const { return active_; }
+    bool Protected(uint32_t now) const {
+        return active_ && static_cast<int32_t>(deadline_ - now) > 0;
+    }
+    bool Expired(uint32_t now) const { return active_ && !Protected(now); }
+    void Clear() { active_ = false; }
+private:
+    bool active_ = false;
+    uint32_t deadline_ = 0;
 };
 
 } // namespace stackchan::stage1

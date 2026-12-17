@@ -213,8 +213,25 @@ struct SceneLeaseState {
     bool handoff = false;
     std::optional<State> pending;
     std::atomic<bool> pending_active{false};
-    void ClearPending() { pending.reset(); predecessor = {}; pending_active.store(false); }
-    void Defer(const State& state) { pending = state; pending_active.store(true); }
+    ManualScenePending manual; // admitted manual sleep awaiting resources
+    void ClearPending() {
+        pending.reset(); predecessor = {}; pending_active.store(false);
+        manual.Clear();
+    }
+    // Interrupt/reset paths: a protected manual scene survives; only
+    // scene start, deadline expiry, Stop and low battery clear it.
+    bool DropPending(uint32_t now) {
+        if (manual.Protected(now)) return false;
+        ClearPending();
+        return true;
+    }
+    void Defer(const State& state, uint32_t now, bool manual_admitted = false) {
+        if (manual_admitted) manual.Arm(now);
+        else if (manual.Active() && pending && pending->phase != state.phase)
+            manual.Clear(); // superseded by a different deferred scene
+        pending = state;
+        pending_active.store(true);
+    }
     template<class Work>
     void TrackMotion(StackChan& sc, uint32_t now, Work work) {
         auto& m = sc.motion();
@@ -357,7 +374,9 @@ struct Runtime {
             FinishInterruptedCue(now);
             queued_cue.store(-1);
             phase = Phase::Boot;
-            schedule.ResetScene();
+            // A deferred manual sleep retries after this conversation;
+            // resetting the clock here would drop the explicit request.
+            if (!scene_lease.manual.Protected(now)) schedule.ResetScene();
             if (!AcquireDisplayFace(FaceLeaseOwner::Conversation)) return;
             conversation.Capture(sc);
         }
@@ -418,7 +437,7 @@ struct Runtime {
         owns_auto.store(false);
     }
     void Release(StackChan& sc, bool restore) {
-        scene_lease.ClearPending();
+        scene_lease.DropPending(GetHAL().millis());
         if (scene_lease.token) {
             const uint32_t now = GetHAL().millis();
             scene_lease.TrackMotion(sc, now, [&] { ReleaseRaw(sc, restore); });
@@ -735,7 +754,7 @@ struct Runtime {
             cue_active = false;
             Release(sc, true);
             phase = Phase::Boot;
-            schedule.ResetScene();
+            if (!scene_lease.manual.Protected(now)) schedule.ResetScene();
             if (cue_event) event_runtime.manager.Complete(cue_event, now);
             cue_event = {};
         }
@@ -756,10 +775,10 @@ SceneEvent* SceneFor(Phase phase) {
 bool StopScene(void* owner, const events::Context& context, events::Result) {
     auto& sc = *static_cast<StackChan*>(owner);
     if (!scene_lease.cleaned) {
-        scene_lease.ClearPending();
+        const bool dropped = scene_lease.DropPending(context.now);
         scene_lease.TrackMotion(sc, context.now, [&] { r.ReleaseRaw(sc, true); });
         r.phase = Phase::Boot;
-        r.schedule.ResetScene();
+        if (dropped) r.schedule.ResetScene();
         scene_lease.cleaned = true;
     }
     if (!scene_lease.handoff)
@@ -849,7 +868,7 @@ bool TryStartGesture(StackChan& sc, Cue cue, uint32_t now) {
             r.cue_active = false;
             r.Release(stackchan, true);
             r.phase = Phase::Boot;
-            r.schedule.ResetScene();
+            if (!scene_lease.manual.Protected(context.now)) r.schedule.ResetScene();
         }
         // The controller's final target/restore may still be moving after
         // the visual sequence ends. Retain the lease until its exact command
@@ -1136,6 +1155,7 @@ bool AcquireDisplayFace(FaceLeaseOwner who) {
            display_face.Acquire(event_runtime.manager, who);
 }
 bool DisplayFaceOwned() { return display_face.Held(); }
+bool DisplayFaceHeldBy(FaceLeaseOwner who) { return display_face.HeldBy(who); }
 void ReleaseDisplayFace(FaceLeaseOwner who) { display_face.Release(who); }
 void ReleaseAllDisplayFace() { display_face.ReleaseAll(); }
 MouthSurface CurrentMouthSurface(bool pcm_fresh, bool pcm_was_fresh) {
@@ -1256,6 +1276,7 @@ void Stop() {
     CancelDreamRemark();
     r.RestoreNightBacklight();
     r.Release(GetStackChan(), true);
+    scene_lease.ClearPending(); // teardown overrides manual protection
     r.FinishInterruptedCue(GetHAL().millis());
     ReleaseAllDisplayFace();
     ReleaseConversationLighting();
@@ -1375,7 +1396,9 @@ void CancelForExternalChange(StackChan& sc, const char* source) {
     r.FinishInterruptedCue(GetHAL().millis());
     queued_cue.store(-1); // New explicit motion must not be followed by a stale gesture.
     r.phase = Phase::Boot;
-    r.schedule.ResetScene();
+    // Trailing callbacks of the finished conversation must not drop a
+    // deferred manual sleep; it retries once resources drain.
+    if (!scene_lease.manual.Protected(GetHAL().millis())) r.schedule.ResetScene();
     interrupted.store(true); // Reset the idle scene even if the caller is a touch event.
 }
 void NotifyManualMotion() {
@@ -1562,6 +1585,7 @@ bool PowerController::Tick(StackChan& sc, uint32_t now) {
         speech_effects.owns_neck = false;
         speech_effects.End(sc);
         CancelForExternalChange(sc, "low_battery");
+        scene_lease.ClearPending(); // shutdown overrides manual protection
         ReleaseAllDisplayFace();
         ReleaseConversationLighting();
         StopPersonSearch();
@@ -1692,6 +1716,17 @@ static void LogNapProgress(const State& state, unsigned chance, events::Token to
 
 bool DetectionTestActive() { return detection_test_state.load()==DetectionTestState::Running; }
 bool DetectionTestBusy() { return detection_test_state.load()!=DetectionTestState::Idle; }
+// CoreP4X excludes stackchan_perception.cc (no built-in camera yet);
+// detection-test calls must still link with perception disabled.
+#if CONFIG_STACKCHAN_PERCEPTION_ENABLED
+static bool PerceptionStartTest() { return StackChanPerception::StartTest(); }
+static void PerceptionStopTest() { StackChanPerception::StopTest(); }
+static bool PerceptionTestWorkerRunning() { return StackChanPerception::TestWorkerRunning(); }
+#else
+static bool PerceptionStartTest() { return false; }
+static void PerceptionStopTest() {}
+static bool PerceptionTestWorkerRunning() { return false; }
+#endif
 DetectionTestState GetDetectionTestState() { return detection_test_state.load(); }
 uint32_t DetectionTestOwner() { return detection_test_owner; }
 DetectionTestConfig GetDetectionTestConfig() {
@@ -1765,7 +1800,7 @@ bool StartDetectionTest(uint32_t client, const DetectionTestConfig& config) {
         wake_reply_play_allowed.store(false);
         tracking_controller.Invalidate();
         detection_test_state.store(DetectionTestState::Running);
-        if (!StackChanPerception::StartTest()) {
+        if (!PerceptionStartTest()) {
             app.EndPerceptionTest();
             ClearDetectionTest();
             return;
@@ -1800,7 +1835,7 @@ bool StopDetectionTest(uint32_t client) {
     detection_test_state.store(DetectionTestState::Stopping);
     detection_test_state_since=GetHAL().millis();
     tracking_controller.Invalidate();
-    StackChanPerception::StopTest();
+    PerceptionStopTest();
     detection_test_hold_pending=true;
     return true;
 }
@@ -1825,7 +1860,7 @@ static bool TickDetectionTest(StackChan& sc, uint32_t now) {
         manual_motion.load() || !WifiManager::GetInstance().IsConnected()) {
         StopDetectionTest(detection_test_owner);
     }
-    if (DetectionTestActive() && !StackChanPerception::TestWorkerRunning())
+    if (DetectionTestActive() && !PerceptionTestWorkerRunning())
         StopDetectionTest(detection_test_owner);
     if (!DetectionTestBusy()) return false;
     if (detection_test_hold_pending && sc.hasAvatar()) {
@@ -1854,7 +1889,7 @@ static bool TickDetectionTest(StackChan& sc, uint32_t now) {
             tracking_controller.ServiceFaceEvent(sc,now);
             event_runtime.manager.ServiceCleanup(now);
         }
-        if (!StackChanPerception::TestWorkerRunning() &&
+        if (!PerceptionTestWorkerRunning() &&
             (!sc.hasAvatar() || low_battery::Active() ||
              event_runtime.manager.Status(events::Id(events::EventType::FaceTracking))==events::State::Idle))
             FinishDetectionTest();
@@ -1893,6 +1928,11 @@ void Update(StackChan& sc) {
         wake_cleanup_active.store(false);
     if (manual_sleep.Service(now))
         ESP_LOGW(LOG_TAG, "manual sleep request expired before standby");
+    if (scene_lease.manual.Expired(now)) {
+        ESP_LOGW(LOG_TAG, "manual sleep scene expired before resources freed");
+        scene_lease.ClearPending();
+        r.schedule.ResetScene();
+    }
     // Overlay lifetime is tied to scene face ownership, checked before
     // every early return below: a stranded rest/dream overlay would
     // cover the avatar mouth and lip sync would animate invisibly.
@@ -1954,7 +1994,7 @@ void Update(StackChan& sc) {
         r.Release(sc, true); // explicit LED/neck ownership is respected by Release
         r.FinishInterruptedCue(now);
         r.phase = Phase::Boot;
-        r.schedule.ResetScene();
+        if (!scene_lease.manual.Protected(now)) r.schedule.ResetScene();
     }
     int cue = queued_cue.exchange(-1);
     if (cue >= 0 && cue < static_cast<int>(Cue::Count)) {
@@ -2019,6 +2059,15 @@ void Update(StackChan& sc) {
         sc.motion().isModifyLocked(), sc.avatar().isModifyLocked(), false);
     if (!nap_blocked && r.schedule.NapDue(now) && r.phase == Phase::Awake)
         nap_blocked = sc.motion().isMoving();
+    if (scene_lease.pending && scene_lease.manual.Protected(now) &&
+        r.schedule.CurrentPhase() == scene_lease.pending->phase &&
+        (!valid || (!pose_standby && !wake_sequence_active.load()))) {
+        // Manual sleep admitted but conversation is still draining:
+        // keep the deferred scene and retry, bounded by its deadline.
+        LogNapSchedule(r.schedule);
+        automatic_events.Tick({r.phase, now, weather_check_due, false, false}, false);
+        return;
+    }
     if (scene_lease.pending && (r.schedule.CurrentPhase() != scene_lease.pending->phase ||
         !valid || (!pose_standby && !wake_sequence_active.load()))) {
         scene_lease.ClearPending();
@@ -2032,11 +2081,13 @@ void Update(StackChan& sc) {
                                    linked_event_pending, sleep_home_ready, nap_blocked});
     // Keep S3's explicit "寝て良いよ" separate from temporary quiet mode.
     // Never turn off the face/neck while the Live reply is still speaking.
+    bool manual_admitted = false;
     if (!delayed && manual_sleep.TryStart(r.schedule, now, minute, valid,
             standby && !event && !accepted_wake &&
             !IsWakeSequenceActive() && !voice::CurrentActivity().AudioReserved() &&
             wake_intents.load() == 0 && !r.cue_active &&
             r.conversation.Pose() == ConversationPose::None)) {
+        manual_admitted = true;
         state = r.schedule.Step({now,minute,true,true,false,esp_random(),false,false,sleep_home_ready});
         ESP_LOGI(LOG_TAG, "manual sleep started: phase=%d", static_cast<int>(state.phase));
     }
@@ -2046,7 +2097,9 @@ void Update(StackChan& sc) {
         if (const auto* config = voice::Current()) FinishNapSpeech(*config, now);
     const auto previous_dream = completed_dream.Dream();
     if (!BeginManagedScene(sc, state, now)) {
-        scene_lease.Defer(state);
+        scene_lease.Defer(state, now, manual_admitted);
+        if (manual_admitted)
+            ESP_LOGI(LOG_TAG, "manual sleep scene deferred: phase=%d", static_cast<int>(state.phase));
         if (state.phase == Phase::NapWake || state.phase == Phase::NightWake || state.phase == Phase::MorningWake)
             wake_sequence_active.store(true);
         // Existing clock selection remains valid; no repeat of the nap draw.

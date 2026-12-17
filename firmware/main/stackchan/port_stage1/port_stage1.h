@@ -26,6 +26,7 @@ bool IsConversationFaceActive();
 // Caller holds the existing LVGL lock; scene-owned visuals are delegated.
 bool AcquireDisplayFace(FaceLeaseOwner who = FaceLeaseOwner::Display);
 bool DisplayFaceOwned();
+bool DisplayFaceHeldBy(FaceLeaseOwner who);
 void ReleaseDisplayFace(FaceLeaseOwner who = FaceLeaseOwner::Display);
 void ReleaseAllDisplayFace(); // Stop/low-battery teardown only.
 // Mouth arbitration: the single surface allowed to write the mouth now.
