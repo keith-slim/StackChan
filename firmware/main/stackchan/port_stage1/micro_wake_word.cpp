@@ -114,6 +114,39 @@ Buffer allocate(size_t bytes) {
         16, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
 }
 
+// All recorder state is serialized by engine_mutex. No allocation or
+// network I/O in the AFE task. A completed WAV remains immutable.
+constexpr int64_t RecordingGapUs = 250000;
+constexpr size_t RecordingReserveBytes = 1024 * 1024;
+struct TrainingRecorder {
+    Buffer bytes;
+    LinearAudioCapture pcm;
+    size_t target = 0;
+    int64_t last_us = 0, deadline_us = 0;
+    bool active = false, borrowed = false, rearm = false;
+    const char* reason = "idle";
+    void Clear() {
+        bytes.reset(); pcm.Attach(nullptr, 0);
+        target = 0; active = false; reason = "idle";
+    }
+    void Finish(const char* why) {
+        if (!active) return;
+        active = false; reason = why; rearm = true;
+        if (pcm.Size()) WriteWavHeader(bytes.get(), pcm.Size());
+        else { bytes.reset(); pcm.Attach(nullptr, 0); }
+    }
+    void Expire(int64_t now) {
+        if (active && (now - last_us > RecordingGapUs || now > deadline_us))
+            Finish("interrupted");
+    }
+    void Append(const int16_t* samples, size_t count, int64_t now) {
+        if (!active) return;
+        pcm.Append(samples, count); last_us = now;
+        if (pcm.Full()) Finish("complete");
+    }
+};
+TrainingRecorder recorder;
+
 // Restrict the interpreter to streaming microWakeWord operations rather than
 // linking every TFLite Micro kernel. Models with other operations are rejected.
 bool register_ops(tflite::MicroMutableOpResolver<21> &r) {
@@ -232,7 +265,8 @@ public:
         ++metrics.resets;
         return ESP_OK;
     }
-    esp_err_t Feed(const int16_t *samples, size_t count, float threshold, bool &detected) {
+    esp_err_t Feed(const int16_t *samples, size_t count, float threshold, bool &detected,
+                   bool training_recording) {
         detected = false;
         const int64_t now = esp_timer_get_time();
         // Do not splice together speech across a long pause in detector input.
@@ -248,6 +282,7 @@ public:
             auto feature = FrontendProcessSamples(&frontend, samples, count, &consumed);
             if (!consumed || consumed > count) return ESP_FAIL;
             capture.Append(samples, consumed);
+            if (training_recording) recorder.Append(samples, consumed, now);
             metrics.captured_samples = static_cast<uint32_t>(capture.Size());
             samples += consumed;
             count -= consumed;
@@ -282,7 +317,7 @@ public:
                 for (float score : scores) sum += score;
                 metrics.average = sum / scores.size();
                 metrics.ObserveAverage(warming);
-                if (!warming && metrics.average >= threshold) {
+                if (!training_recording && !warming && metrics.average >= threshold) {
                     ++metrics.detections;
                     metrics.last_detection_us = metrics.last_invoke_us;
                     detected = true;
@@ -474,6 +509,8 @@ esp_err_t Load() {
         // Optional diagnostics only. A failed PSRAM allocation must not fail Load.
         candidate->EnableAudioCapture();
         std::lock_guard<std::mutex> engine_lock(engine_mutex);
+        recorder.Finish("interrupted");
+        recorder.rearm = false; // new engine is already reset
         engine = std::move(candidate);
         trace_active = 1;
         const auto &m = engine->metrics;
@@ -486,23 +523,108 @@ esp_err_t Load() {
 }
 void Release() {
     std::lock_guard<std::mutex> lock(engine_mutex);
+    recorder.Finish("interrupted");
+    recorder.rearm = false;
     if (engine) { TraceScope scope(ReleaseModel); engine.reset(); }
     trace_active = 0;
 }
 esp_err_t Reset() {
     std::lock_guard<std::mutex> lock(engine_mutex);
     TraceScope scope(ResetState);
+    recorder.Finish("interrupted");
+    recorder.rearm = false;
     return engine ? engine->Reset() : ESP_ERR_INVALID_STATE;
 }
 esp_err_t Feed(const int16_t *samples, size_t count, float threshold, bool &detected) {
     std::lock_guard<std::mutex> lock(engine_mutex);
     TraceScope scope(ProcessAudio);
-    return engine ? engine->Feed(samples, count, threshold, detected) : ESP_ERR_INVALID_STATE;
+    if (!engine) return ESP_ERR_INVALID_STATE;
+    recorder.Expire(esp_timer_get_time());
+    // Discard recognition state accumulated during recording before
+    // returning to ordinary detection, including the normal warmup.
+    if (recorder.rearm && !recorder.active) {
+        recorder.rearm = false;
+        if (engine->Reset() != ESP_OK) return ESP_FAIL;
+    }
+    const auto result = engine->Feed(samples, count, threshold, detected, recorder.active);
+    if (result != ESP_OK) recorder.Finish("error");
+    return result;
 }
 Metrics ActiveMetrics() { std::lock_guard<std::mutex> lock(engine_mutex); return engine ? engine->metrics : Metrics{}; }
 size_t CopyRecentAudio(int16_t *samples, size_t capacity) {
     std::lock_guard<std::mutex> lock(engine_mutex);
     return engine ? engine->CopyRecentAudio(samples, capacity) : 0;
+}
+static bool RecordingCanStart(int64_t now) {
+    return engine && engine->metrics.last_feed_us >= 0 &&
+        now - engine->metrics.last_feed_us <= RecordingGapUs &&
+        !recorder.active && !recorder.borrowed;
+}
+esp_err_t StartRecording(unsigned seconds) {
+    if (seconds != 5 && seconds != 10 && seconds != 30 && seconds != 60)
+        return ESP_ERR_INVALID_ARG;
+    const size_t target = static_cast<size_t>(seconds) * 16000;
+    const size_t bytes = WavHeaderBytes + target * sizeof(int16_t);
+    {
+        std::lock_guard<std::mutex> lock(engine_mutex);
+        const auto now = esp_timer_get_time();
+        recorder.Expire(now);
+        if (!RecordingCanStart(now)) return ESP_ERR_INVALID_STATE;
+    }
+    // Preserve PSRAM headroom for the running application; never fall
+    // back to internal RAM. Allocate outside the detector mutex.
+    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) <
+        bytes + RecordingReserveBytes) return ESP_ERR_NO_MEM;
+    auto buffer = allocate(bytes);
+    if (!buffer) return ESP_ERR_NO_MEM;
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    const auto now = esp_timer_get_time();
+    if (!RecordingCanStart(now)) return ESP_ERR_INVALID_STATE;
+    // Replace a previous recording only after the new allocation succeeds.
+    recorder.Clear();
+    recorder.bytes = std::move(buffer);
+    recorder.pcm.Attach(reinterpret_cast<int16_t*>(recorder.bytes.get() + WavHeaderBytes), target);
+    recorder.target = target;
+    recorder.last_us = now;
+    recorder.deadline_us = now + static_cast<int64_t>(seconds + 2) * 1000000;
+    recorder.active = true;
+    recorder.reason = "recording";
+    return ESP_OK;
+}
+void StopRecording() {
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    recorder.Finish("stopped");
+}
+esp_err_t DiscardRecording() {
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    if (recorder.borrowed || recorder.active) return ESP_ERR_INVALID_STATE;
+    recorder.Clear();
+    return ESP_OK;
+}
+RecordingStatus GetRecordingStatus() {
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    const auto now = esp_timer_get_time();
+    recorder.Expire(now);
+    return {recorder.pcm.Size(), recorder.target, recorder.active,
+            !recorder.active && !recorder.borrowed && recorder.pcm.Size() != 0,
+            RecordingCanStart(now), recorder.reason};
+}
+const uint8_t* BeginRecordingDownload(size_t &size) {
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    size = 0;
+    recorder.Expire(esp_timer_get_time());
+    if (recorder.active || recorder.borrowed || !recorder.pcm.Size()) return nullptr;
+    recorder.borrowed = true;
+    size = WavHeaderBytes + recorder.pcm.Size() * sizeof(int16_t);
+    return recorder.bytes.get();
+}
+void EndRecordingDownload(bool sent) {
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    if (!recorder.borrowed) return;
+    recorder.borrowed = false;
+    // Free the large PSRAM buffer after successful transfer. Retain on
+    // transport error so the user can retry.
+    if (sent) recorder.Clear();
 }
 void ReportPreviousCrash(int reason) {
     const bool valid = trace_magic == TraceMagic && reason != ESP_RST_POWERON;

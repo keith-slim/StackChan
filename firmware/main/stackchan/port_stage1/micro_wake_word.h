@@ -59,6 +59,19 @@ void MarkBoot(uint32_t stage);
 Metrics ActiveMetrics();
 // Copies the most recent PCM consumed by the frontend, oldest sample first.
 size_t CopyRecentAudio(int16_t *samples, size_t capacity);
+// Explicit training recording; only active during detector PCM input.
+// A borrowed WAV is immutable until EndRecordingDownload() is called.
+struct RecordingStatus {
+    size_t samples = 0, target_samples = 0;
+    bool recording = false, available = false, can_start = false;
+    const char* reason = "idle";
+};
+esp_err_t StartRecording(unsigned seconds);
+void StopRecording();
+esp_err_t DiscardRecording();
+RecordingStatus GetRecordingStatus();
+const uint8_t* BeginRecordingDownload(size_t &size);
+void EndRecordingDownload(bool sent);
 esp_err_t Load();
 void Release();
 esp_err_t Reset();

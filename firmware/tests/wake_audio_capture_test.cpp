@@ -31,6 +31,24 @@ int main() {
     ring.Append(source.data(), source.size());
     assert(ring.Copy(output.data(), output.size()) == CaptureSamples);
     assert(std::equal(output.begin(), output.end(), source.end() - CaptureSamples));
+    // A training recording stops at capacity and keeps the oldest samples.
+    LinearAudioCapture linear;
+    int16_t guarded[7] = {-123, 0, 0, 0, 0, 0, -456};
+    const int16_t first[] = {1, 2, 3};
+    const int16_t second[] = {4, 5, 6, 7};
+    linear.Append(first, 3);
+    assert(linear.Size() == 0 && !linear.Full());
+    linear.Attach(guarded + 1, 5);
+    linear.Append(first, 3);
+    assert(linear.Size() == 3 && !linear.Full());
+    linear.Append(second, 4);
+    assert(linear.Size() == 5 && linear.Full());
+    linear.Append(second, 4);
+    const int16_t expected[] = {1, 2, 3, 4, 5};
+    assert(std::equal(guarded + 1, guarded + 6, expected));
+    assert(guarded[0] == -123 && guarded[6] == -456);
+    linear.Attach(nullptr, 5);
+    assert(linear.Size() == 0 && linear.Capacity() == 0 && !linear.Full());
     uint8_t header[WavHeaderBytes]{};
     WriteWavHeader(header, CaptureSamples);
     const auto u32 = [&](size_t pos) {
@@ -44,5 +62,9 @@ int main() {
     assert(u32(4) == 64036 && u32(16) == 16 && u32(24) == 16000);
     assert(u32(28) == 32000 && u32(40) == 64000);
     assert(header[20] == 1 && header[22] == 1 && header[32] == 2 && header[34] == 16);
+    WriteWavHeader(header, 5);
+    assert(u32(4) == 46 && u32(40) == 10);
+    WriteWavHeader(header, 60 * 16000);
+    assert(u32(4) == 1920036 && u32(40) == 1920000);
     return 0;
 }

@@ -132,10 +132,47 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
  main{padding:12px}
 }
 @media(max-width:440px){.fields{grid-template-columns:1fr}}
+
+/* Compact ordinary settings only; preserve the dedicated face-monitor rules. */
+.sidebar{overflow-y:auto}
+nav .nav-group{min-width:0}
+nav .nav-group summary{cursor:pointer;color:#c6d5eb;font-size:12px;font-weight:600;padding:5px 8px}
+nav .nav-group a{padding:5px 9px 5px 16px;margin:1px 0;border-radius:4px}
+.app:not(:has(#faceMonitor:not([hidden]))){grid-template-columns:180px minmax(0,1fr)}
+.app:not(:has(#faceMonitor:not([hidden]))) .sidebar{padding:12px 8px}
+.app:not(:has(#faceMonitor:not([hidden]))) .brand{padding:0 8px 8px;font-size:16px}
+.app:not(:has(#faceMonitor:not([hidden]))) main{padding:10px;line-height:1.35}
+.app:not(:has(#faceMonitor:not([hidden]))) main h1{font-size:18px;margin:0 0 8px}
+.app:not(:has(#faceMonitor:not([hidden]))) main h2{font-size:14px;margin:0 0 6px}
+.app:not(:has(#faceMonitor:not([hidden]))) main h3{font-size:13px;margin:6px 0 4px}
+.app:not(:has(#faceMonitor:not([hidden]))) main .card{padding:8px 10px;margin-bottom:6px;border-radius:4px}
+.app:not(:has(#faceMonitor:not([hidden]))) main .fields{gap:5px 12px}
+.app:not(:has(#faceMonitor:not([hidden]))) main label{margin:0 0 4px}
+.app:not(:has(#faceMonitor:not([hidden]))) main label:has(>input:is([type=number],[type=time],[type=text],[type=password])),.app:not(:has(#faceMonitor:not([hidden]))) main label:has(>select){display:grid;grid-template-columns:minmax(0,1fr) minmax(70px,10rem);align-items:center;gap:6px}
+.app:not(:has(#faceMonitor:not([hidden]))) main :is(input:not([type=range]):not([type=checkbox]),select,button){font:inherit;min-height:28px;padding:3px 7px;border-radius:4px;max-width:100%}
+.app:not(:has(#faceMonitor:not([hidden]))) main :is(input:not([type=range]):not([type=checkbox]):not([type=file]),select){border:1px solid #bac5d6;background:#fff;color:inherit}
+.app:not(:has(#faceMonitor:not([hidden]))) main textarea{font:inherit;min-height:44px;padding:4px 6px;border-radius:4px}
+.app:not(:has(#faceMonitor:not([hidden]))) main :is(.range-item,.setup-row,.setup-ro,.wifi-network,.wifi-static,.wifi-action,.save){margin:5px 0;gap:5px}
+.app:not(:has(#faceMonitor:not([hidden]))) main .setup-row label{flex:0 1 26rem}
+.app:not(:has(#faceMonitor:not([hidden]))) main .range-row,.app:not(:has(#faceMonitor:not([hidden]))) main .buttons{gap:5px}
+.app:not(:has(#faceMonitor:not([hidden]))) main .check{margin:0 0 5px;gap:5px}
+.app:not(:has(#faceMonitor:not([hidden]))) main :is(p,.status){margin:4px 0}
+.app:not(:has(#faceMonitor:not([hidden]))) main small{font-size:10.5px;line-height:1.4}
+.app:not(:has(#faceMonitor:not([hidden]))) main .log-table :is(th,td){padding:3px 5px}
+.app:not(:has(#faceMonitor:not([hidden]))) main .log-controls{margin-bottom:5px}
+.record-tools{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.record-tools label{display:flex!important;align-items:center;gap:6px;margin:0!important}
+.record-tools progress{width:8rem;height:10px}
+@media(max-width:740px){nav .nav-group{flex:1 1 130px}nav .nav-group a{padding:4px 8px}.app:not(:has(#faceMonitor:not([hidden]))) main{padding:8px}}
+@media(max-width:440px){.app:not(:has(#faceMonitor:not([hidden]))) main label:has(>input:is([type=number],[type=time],[type=text],[type=password])),.app:not(:has(#faceMonitor:not([hidden]))) main label:has(>select){grid-template-columns:1fr;gap:2px}}
 </style></head><body>
 <div class="app"><aside class="sidebar"><strong class="brand">StackChan</strong>
 <nav aria-label="設定メニュー">
-<a href="#daily" data-page="daily">日常・睡眠</a><a href="#voice" data-page="voice">音声・文言</a><a href="#conversation" data-page="conversation">会話・音声入力</a><a href="#quiet" data-page="quiet">お黙り</a><a href="#environment" data-page="environment">天気・位置</a><a href="#actions" data-page="actions">実機テスト</a><a href="#face-monitor" data-page="face-monitor">顔追従モニター</a><a href="#sensors" data-page="sensors">照度・カメラ</a><a href="#logs" data-page="logs">動作履歴</a><a href="#wifi" data-page="wifi">ネットワーク</a><a href="#device" data-page="device">デバイス・AI</a><a href="#deviceInfo" data-page="deviceInfo">端末情報</a>
+<details class="nav-group" open><summary>日常・生活</summary><a href="#daily" data-page="daily">日常・睡眠</a><a href="#quiet" data-page="quiet">お黙りモード</a><a href="#environment" data-page="environment">天気・位置情報</a></details>
+<details class="nav-group"><summary>音声・会話</summary><a href="#conversation" data-page="conversation">音声入力</a><a href="#audio-output" data-page="audio-output">音声出力</a><a href="#wakeword" data-page="wakeword">ウェイクワード</a><a href="#voice" data-page="voice">会話・返事</a><a href="#spontaneous" data-page="spontaneous">自発的な発話</a></details>
+<details class="nav-group"><summary>センサー・検知</summary><a href="#face-monitor" data-page="face-monitor">顔追従モニター</a><a href="#sensors" data-page="sensors">照度・カメラ</a></details>
+<details class="nav-group"><summary>テスト・診断</summary><a href="#actions" data-page="actions">サーボ・LEDテスト</a><a href="#logs" data-page="logs">動作履歴・ログ</a></details>
+<details class="nav-group"><summary>システム</summary><a href="#wifi" data-page="wifi">ネットワーク</a><a href="#device" data-page="device">デバイス・AI</a><a href="#deviceInfo" data-page="deviceInfo">端末情報</a></details>
 </nav></aside><main>
 <h1 id="pageTitle">日常・睡眠</h1>
 <div class="settings-page" data-settings-page="daily">
@@ -164,13 +201,20 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="save"><button type="submit">保存して反映</button>
 <p id="status" class="status" role="status">読み込み中…</p></div>
 </form></div>
+<form id="voiceSettings" novalidate>
 <div class="settings-page" data-settings-page="voice" hidden>
-<form id="voiceSettings">
 <section id="voice" class="card"><h2>Gemini Live発話・文言（既存WebSocket 12800）</h2>
 <small>音声は既存の会話サーバーと接続設定を共有します。別の発話用サーバー・ポート設定は不要です。</small></section>
 <section class="card"><h2>呼びかけへの返事</h2>
 <label>通常のウェイクワード受信時<textarea name="wake_reply" rows="2"></textarea></label>
 <small>最大128バイト。空欄は返事なし。文言を変更して音声設定を保存すると音源を作成します。会話中などは終了まで保留し、作成完了後すぐに使用できます。SDへの保存は空き時間に行います。作成失敗・中断時は設定を再保存してください。</small><p id="wakeReplyStatus" class="status" role="status">音源状態を確認中…</p></section>
+<section class="card"><h2>さっきの話のひと言</h2>
+<label>発生率（%）<input name="conversation_remark_percent" type="number" min="0" max="100" step="1" value="5" required></label>
+<small>通常会話終了後45～75秒で1回抽選します。0%で無効、100%で発話条件を満たす場合に毎回発生。独り言無効・お黙りモード中は発生しません。</small>
+</section>
+<div class="save voice-save"><button type="submit">音声設定を保存</button><p id="voiceStatus" class="status" role="status">読み込み中…</p></div>
+</div>
+<div class="settings-page" data-settings-page="spontaneous" hidden>
 <section class="card"><h2>朝・夜の文言</h2><div class="fields">
 <label>朝の定時起床<textarea name="morning" rows="2"></textarea></label>
 <label>夜の就寝案内<textarea name="bedtime" rows="2"></textarea></label>
@@ -202,29 +246,27 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="buttons"><button type="button" id="testMonologue">独り言を今すぐテスト</button></div>
 <p id="testMonologueStatus" class="status" role="status">待機中</p>
 </section>
-<section class="card"><h2>さっきの話のひと言</h2>
-<label>発生率（%）<input name="conversation_remark_percent" type="number" min="0" max="100" step="1" value="5" required></label>
-<small>通常会話終了後45～75秒で1回抽選します。0%で無効、100%で発話条件を満たす場合に毎回発生。独り言無効・お黙りモード中は発生しません。</small>
-</section>
+<div class="save voice-save"><button type="submit">音声設定を保存</button></div>
+</div></form>
+<div class="settings-page" data-settings-page="audio-output" hidden>
+<section class="card"><h2>スピーカー音量</h2><div id="setupAudioFields"></div><small>本体SETUPと共通の保存値です。</small></section>
 <section class="card"><h2>口パク大きさ</h2>
 <label for="mouthPercent">PCM連動の口の開き具合 <output id="mouthValue">100%</output></label>
-<input name="mouth_percent" id="mouthPercent" type="range" min="30" max="100" step="1" value="100" style="width:100%;max-width:19rem">
+<input name="mouth_percent" form="voiceSettings" id="mouthPercent" type="range" min="30" max="100" step="1" value="100" style="width:100%;max-width:19rem">
 <small>S3と同じ30〜100%。確定時にNVSへ保存、既存SDバックアップにも反映します。</small>
 <p id="mouthStatus" class="status" role="status"></p></section>
-<div class="save"><button type="submit">音声設定を保存</button><p id="voiceStatus" class="status" role="status">読み込み中…</p></div>
-</form>
 <section class="card"><h2>音声テスト（AIサーバー 12800）</h2>
 <label for="testSpeechText">読み上げる文章</label><textarea id="testSpeechText" rows="2" placeholder="テスト発話の文章"></textarea>
 <div class="buttons"><button type="button" id="testSpeech">読み上げテスト</button></div>
 <small>12800の既存Gemini Live音声・字幕経路を使用。通常会話中は開始しません。</small>
 <p id="testSpeechStatus" class="status" role="status">待機中</p></section>
 </div>
-<div class="settings-page" data-settings-page="conversation" hidden>
+<div class="settings-page" data-settings-page="wakeword" hidden>
 <section class="card"><h2>ウェイクワード感度</h2>
 <label class="check"><input id="wakeThresholdDefault" type="checkbox" checked disabled>モデル標準値を使用</label>
 <label for="wakeThreshold">検出閾値 <output id="wakeThresholdValue">0.55</output></label>
 <input id="wakeThreshold" type="range" min="40" max="90" step="1" value="55" disabled style="width:100%;max-width:19rem">
-<small>左（0.40）：高感度／右（0.90）：低感度。低いほど反応しやすくなりますが、誤検出も増える場合があります。WakeNetのみ対象です。</small>
+<small>左（0.40）：高感度／右（0.90）：低感度。低いほど反応しやすくなりますが、誤検出も増える場合があります。</small>
 <div class="buttons"><button id="wakeThresholdSave" type="button" disabled>感度を保存</button></div>
 <p id="wakeThresholdStatus" class="status" role="status">読み込み中…</p>
 <small>保存後、次のウェイクワード待受処理で適用します。再起動は不要です。標準値に戻すこともできます。microWakeWord選択時は標準値=0.60として使います。</small>
@@ -241,20 +283,30 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="buttons"><button id="wakeModelSave" type="button" disabled>モデルを保存</button></div>
 <p id="wakeModelStatus" class="status" role="status">読み込み中…</p>
 <div id="microFields" hidden>
-<label for="microName">呼びかけ名称</label><input id="microName" maxlength="63" placeholder="スタックちゃん">
+<label for="microName">呼びかけ名称</label><input id="microName" type="text" maxlength="63" placeholder="スタックちゃん">
 <label for="microFile">モデルファイル（.tflite、120KiB以内）</label><input id="microFile" type="file" accept=".tflite">
 <div class="buttons"><button id="microUpload" type="button">検証して登録</button></div>
 <p id="microInfo" class="status" role="status"></p>
 </div>
-<div id="microDiagnostics" hidden>
-<h3 style="font-size:13px;margin:12px 0 4px">自作ウェイクワード診断（1秒更新）</h3>
+</section>
+<section id="microDiagnostics" class="card" hidden>
+<h2>自作ウェイクワード診断（1秒更新）</h2>
 <p id="microDiagnosticText" class="status">読み込み中…</p>
 <div class="buttons"><button id="microWavDownload" type="button" disabled>検出音声WAV取得（直近2秒）</button></div>
 <p id="microWavStatus" class="status"></p>
 <small>呼びかけ直後に取得してください。検出器が実際に消費した16kHz・16bit・モノラルPCMです。待受停止中は最後の音声を保持し、長い入力中断後は新しい区間を記録します。録音はRAM内のみ。</small>
 <small>入力音量は検出器に渡されたPCMブロックのRMS。ピーク・検出回数・リセット回数はモデル読込後の累積値。全期間の平均最大値と待受準備完了後の平均最大値を区別します。</small>
-</div>
 </section>
+<section class="card"><h2>学習用録音</h2>
+<div class="record-tools"><label>録音時間<select id="recordSeconds"><option value="5">5秒</option><option value="10">10秒</option><option value="30" selected>30秒</option><option value="60">60秒</option></select></label>
+<button id="recordStart" type="button" disabled>録音開始</button><button id="recordStop" type="button" disabled>停止</button>
+<button id="recordDownload" type="button" disabled>WAV保存</button><button id="recordDiscard" type="button" disabled>破棄</button>
+<progress id="recordProgress" max="1" value="0"></progress><output id="recordTime">0.0 / 0.0 秒</output></div>
+<p id="recordStatus" class="status" role="status">読み込み中…</p>
+<small>自作モデルの待受PCM（16kHz・16bit・モノラル）をRAMに録音します。録音中のみウェイクワードによる会話起動を抑止します。サーボ動作と画面移動は通常どおり。待受入力が途切れた場合は途中まで保存します。新しい録音で前回分を上書きし、WAV保存成功後はRAMを解放します。</small>
+</section>
+</div>
+<div class="settings-page" data-settings-page="conversation" hidden>
 <section id="conversation" class="card"><h2>会話時の音声入力設定</h2>
 <small>会話でAIサーバーへ送る音声を調整します。ウェイクワードの閾値・DOA・マイクのハードウェアゲインは変更しません。</small>
 <div class="range-item"><label for="convGain">マイク入力ゲイン（デジタル） <output id="convGainValue">0 dB</output></label>
@@ -398,13 +450,15 @@ button:hover{background:#204bb4}button:disabled{opacity:.45;cursor:default}
 <div class="buttons"><button id="sensorSave_camera" type="submit" disabled>カメラ設定を保存</button><button id="sensorReload_camera" type="button" disabled>再読込</button></div>
 <p id="sensorStatus_camera" class="status" role="status">読み込み中…</p>
 </form>
+</div>
+<div class="settings-page" id="logPage" data-settings-page="logs" hidden>
 <form id="sensorSettings_log" class="card"><h2>ログ採取</h2><label class="check"><input id="sensor_log_enabled" type="checkbox">サーボログへ記録</label>
 <label>記録間隔（秒）<input id="sensor_log_seconds" type="number" min="10" max="3600" step="1" required></label>
 <small>通常ログには記録しません。サーボログ／SD履歴へ保存します。</small>
 <div class="buttons"><button id="sensorSave_log" type="submit" disabled>ログ設定を保存</button><button id="sensorReload_log" type="button" disabled>再読込</button></div>
 <p id="sensorStatus_log" class="status" role="status">読み込み中…</p>
-</form></div>
-<div class="settings-page" id="logPage" data-settings-page="logs" hidden><section class="card">
+</form>
+<section class="card">
 <div class="buttons log-controls" role="group" aria-label="ログの種類">
 <button type="button" data-log-group="events" aria-pressed="true">通常ログ</button><button type="button" data-log-group="servo" aria-pressed="false">サーボログ</button>
 <button type="button" id="logRefresh">更新</button><button type="button" id="logDownload">SD履歴をダウンロード</button>
@@ -442,7 +496,7 @@ Webとの接続が切れた場合は新しいIPアドレスから開き直して
 <div class="settings-page" data-settings-page="device" hidden>
 <section id="device" class="card"><h2>デバイス設定</h2>
 <div id="setupDeviceFields"></div>
-<small>明るさ・音量は本体と同じ値を保存して反映します。タイムゾーンも本体SETUPと同じ選択肢です。</small></section>
+<small>明るさは本体と同じ値を保存して反映します。音量は「音声出力」にあります。タイムゾーンも本体SETUPと同じ選択肢です。</small></section>
 <section id="chargeSetup" class="card"><h2>バッテリー充電保護</h2>
 <div class="setup-row"><label>充電保護 <select id="chargeEnabled" disabled><option value="true">有効</option><option value="false">無効</option></select></label></div>
 <div class="setup-row"><label>充電再開（%） <input id="chargeLow" type="number" min="10" max="95" step="1" value="30" disabled></label></div>
@@ -721,6 +775,7 @@ function showSettingsPage(){
  const hash=location.hash.slice(1),requested=pageAliases[hash]||hash;
  const selected=pageLinks.find(a=>a.dataset.page===requested)||pageLinks[0];
  const key=selected.dataset.page;
+ const group=selected.closest("details");if(group)group.open=true;
  pages.forEach(p=>{p.hidden=p.dataset.settingsPage!==key;});
  pageLinks.forEach(a=>{if(a===selected)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
  const monitorSelected=key==='face-monitor';
@@ -741,7 +796,11 @@ function showSettingsPage(){
  }else{
   faceMonitorFrame.replaceChildren();
  }
- document.getElementById('setupSharedStatus').hidden=!['conversation','wifi','device','deviceInfo'].includes(key);
+ if(key==='voice'||key==='spontaneous'){
+  const save=pages.find(p=>p.dataset.settingsPage===key).querySelector('.voice-save');
+  save.append(document.getElementById('voiceStatus'));
+ }
+ document.getElementById('setupSharedStatus').hidden=!['conversation','wakeword','audio-output','wifi','device','deviceInfo'].includes(key);
  window.scrollTo(0,0);
 }
 window.addEventListener('hashchange',showSettingsPage);
@@ -878,7 +937,14 @@ v.mouth_percent.addEventListener('change',async()=>{
  mouthSaving=false;
 });
 voiceForm.addEventListener('submit',async e=>{
- e.preventDefault();if(!voiceForm.reportValidity())return;
+ e.preventDefault();
+ for(const field of voiceFields){
+  const el=v[field];if(el.checkValidity())continue;
+  voiceStatus.textContent='入力値が不正です: '+field;
+  const page=el.closest('[data-settings-page]');
+  if(page&&page.hidden)location.hash=page.dataset.settingsPage;
+  setTimeout(()=>el.reportValidity(),0);return;
+ }
   for(const [low,high] of [['snore_min','snore_max'],['talk_min','talk_max'],['monologue_min','monologue_max']]){
   if(Number(v[low].value)>Number(v[high].value)){voiceStatus.textContent='最短間隔は最長以下にしてください';return;}
  }
@@ -889,8 +955,8 @@ voiceForm.addEventListener('submit',async e=>{
  }
   const data={};for(const field of voiceFields)data[field]=field==='monologue_enabled'?v[field].checked:
    ['snore_min','snore_max','talk_min','talk_max','monologue_min','monologue_max','mouth_percent','conversation_remark_percent'].includes(field)?Number(v[field].value):v[field].value;
- const submit=voiceForm.querySelector('button[type="submit"]');
- submit.disabled=true;
+ const submits=[...voiceForm.querySelectorAll('button[type="submit"]')];
+ submits.forEach(b=>b.disabled=true);
  ++wakeReplyPoll;
  voiceStatus.textContent='保存中…';
  wakeReplyStatus.textContent='設定保存中…';
@@ -904,7 +970,7 @@ voiceForm.addEventListener('submit',async e=>{
  }catch(error){
   voiceStatus.textContent='保存失敗: '+error.message;
   wakeReplyStatus.textContent='音源状態未確認（設定を再保存してください）';
- }finally{submit.disabled=false;}
+ }finally{submits.forEach(b=>b.disabled=false);}
 });
 const testSpeech=document.getElementById('testSpeech');
 testSpeech.addEventListener('click',async()=>{
@@ -1177,7 +1243,7 @@ wakeThresholdSave.addEventListener('click',async()=>{
 const wakeModel=document.getElementById('wakeModel'),wakeModelSave=document.getElementById('wakeModelSave'),wakeModelStatus=document.getElementById('wakeModelStatus');
 const microFields=document.getElementById('microFields'),microName=document.getElementById('microName'),microFile=document.getElementById('microFile'),microUpload=document.getElementById('microUpload'),microInfo=document.getElementById('microInfo');
 const microDiagnostics=document.getElementById('microDiagnostics'),microDiagnosticText=document.getElementById('microDiagnosticText');
-const wakeDiagnosticPage=document.querySelector('[data-settings-page="conversation"]');
+const wakeDiagnosticPage=document.querySelector('[data-settings-page="wakeword"]');
 let wakeDiagBusy=false,wakeDiagWanted=false,wakeDiagRevision=0;
 const microWavDownload=document.getElementById('microWavDownload'),microWavStatus=document.getElementById('microWavStatus');
 let microWavBusy=false,microWavReady=false;
@@ -1277,6 +1343,64 @@ wakeModelLoad();
 setInterval(pollWakeDiagnostics,1000);
 window.addEventListener('hashchange',pollWakeDiagnostics);
 document.addEventListener('visibilitychange',pollWakeDiagnostics);
+
+const recordEls=Object.fromEntries(['Seconds','Start','Stop','Download','Discard','Progress','Time','Status'].map(k=>[k,document.getElementById('record'+k)]));
+const recordApi='/api/stage1/wake-model/recording';
+let recordState=null,recordBusy=false,recordPolling=null,recordNotice='';
+function renderRecording(){
+ const d=recordState||{},active=d.recording===true,ready=d.available===true;
+ const n=Number(d.samples)||0,total=Number(d.target_samples)||0;
+ recordEls.Seconds.disabled=recordBusy||active;
+ recordEls.Start.disabled=recordBusy||active||d.can_start!==true;
+ recordEls.Stop.disabled=recordBusy||!active;
+ recordEls.Download.disabled=recordBusy||!ready;
+ recordEls.Discard.disabled=recordBusy||!ready;
+ recordEls.Progress.max=Math.max(1,total);recordEls.Progress.value=n;
+ recordEls.Time.textContent=(n/16000).toFixed(1)+' / '+(total/16000).toFixed(1)+' 秒';
+ const labels={recording:'録音中（ウェイクワードによる会話起動を一時停止）',complete:'録音完了',stopped:'停止しました',interrupted:'待受入力が中断されました',error:'検出器エラーで録音を停止しました',idle:d.can_start?'録音できます':'自作モデルの待受中に録音できます'};
+ recordEls.Status.textContent=(recordNotice?recordNotice+' ／ ':'')+(labels[d.reason]||'録音状態を確認中')+(ready?'：WAV保存できます':'');
+}
+async function pollRecording(){
+ if(recordBusy||document.hidden||(wakeDiagnosticPage.hidden&&!(recordState&&recordState.recording)))return;
+ if(recordPolling)return recordPolling;
+ recordPolling=(async()=>{
+  try{const r=await fetch(recordApi,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);recordState=await r.json();renderRecording();}
+  catch(e){recordEls.Status.textContent='録音状態取得失敗: '+e.message;}
+ })();
+ try{await recordPolling;}finally{recordPolling=null;}
+}
+async function recordCommand(seconds){
+ if(recordBusy)return;recordBusy=true;recordNotice='';renderRecording();
+ try{
+  if(recordPolling)await recordPolling;
+  const r=await fetch(recordApi,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds})});
+  if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());recordState=await r.json();
+ }catch(e){recordNotice='操作失敗: '+e.message;}
+ finally{recordBusy=false;renderRecording();pollRecording();}
+}
+recordEls.Start.addEventListener('click',()=>recordCommand(Number(recordEls.Seconds.value)));
+recordEls.Stop.addEventListener('click',()=>recordCommand(0));
+recordEls.Discard.addEventListener('click',()=>recordCommand(-1));
+recordEls.Download.addEventListener('click',async()=>{
+ if(recordBusy||!recordState||!recordState.available)return;
+ recordBusy=true;recordNotice='WAV取得中…';renderRecording();
+ try{
+  if(recordPolling)await recordPolling;
+  const r=await fetch(recordApi+'.wav',{cache:'no-store'});
+  if(!r.ok)throw Error('HTTP '+r.status+': '+await r.text());
+  const blob=await r.blob();if(blob.size<=44)throw Error('音声がありません');
+  const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;
+  a.download='stackchan-training-'+new Date().toISOString().replace(/[:.]/g,'-')+'.wav';
+  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  recordNotice='WAV保存完了: '+((blob.size-44)/32000).toFixed(1)+'秒';
+  recordState=null;
+ }catch(e){recordNotice='取得失敗: '+e.message;}
+ finally{recordBusy=false;renderRecording();pollRecording();}
+});
+setInterval(pollRecording,1000);
+window.addEventListener('hashchange',pollRecording);
+document.addEventListener('visibilitychange',pollRecording);
+pollRecording();
 const convGain=document.getElementById('convGain'),convVad=document.getElementById('convVad'),convAgc=document.getElementById('convAgc');
 const convSave=document.getElementById('convSave'),convReset=document.getElementById('convReset'),convStatus=document.getElementById('convStatus');
 const convResetButtons=[...document.querySelectorAll('[data-conv-reset]')];
@@ -1455,11 +1579,12 @@ async function setupLoad(){
   if(!response.ok)throw Error('HTTP '+response.status+': '+await response.text());
   const d=await response.json();
   const device=document.getElementById('setupDeviceFields');device.replaceChildren();
+  const audio=document.getElementById('setupAudioFields');audio.replaceChildren();
   const ai=document.getElementById('setupAiFields');ai.replaceChildren();
   const apps=document.getElementById('setupAppFields');apps.replaceChildren();
   document.getElementById('setupInfoRows').replaceChildren();
   setupField(device,'brightness','画面の明るさ',[1,15,30,45,60,75,90,100].map(n=>[n,n+'%']),d.brightness);
-  setupField(device,'volume','スピーカー音量',Array.from({length:21},(_,i)=>[i*5,i*5+'%']),d.volume);
+  setupField(audio,'volume','スピーカー音量',Array.from({length:21},(_,i)=>[i*5,i*5+'%']),d.volume);
   setupField(device,'timezone','タイムゾーン',setupTz,d.timezone);
   setupField(ai,'idle_movement','待機中のランダム動作',[[0,'なし'],[1,'少なめ'],[2,'普通'],[3,'多め']],d.idle_movement);
   setupField(ai,'start_ai_on_boot','起動時にAIを自動開始',[[false,'無効'],[true,'有効']],d.start_ai_on_boot);
@@ -2117,6 +2242,7 @@ const sensorGroups={"ltr":["ltr_enabled","als_gain","als_ms","proximity_threshol
 const sensorKeys=Object.values(sensorGroups).flat(),sensorChecks=new Set(["ltr_enabled","camera_monitor","camera_override","auto_exposure","log_enabled"]);
 const sensorEl=k=>document.getElementById('sensor_'+k);
 const sensorPage=document.querySelector('[data-settings-page="sensors"]');
+const sensorLogPage=document.querySelector('[data-settings-page="logs"]');
 const sensorStatus=g=>document.getElementById('sensorStatus_'+g);
 const sensorButtons=g=>[document.getElementById('sensorSave_'+g),document.getElementById('sensorReload_'+g)];
 let sensorLoaded=false,sensorBusy=false,sensorLatest=null,sensorSaved=null,sensorPoll=null;
@@ -2196,7 +2322,7 @@ async function readSensors(reloadGroup=null){
   finally{sensorSetBusy(false);}
   return;
  }
- if(sensorPoll||sensorPage.hidden||document.hidden|| (sensorLoaded&&!sensorMonitoring()))return;
+ if(sensorPoll||document.hidden||(sensorPage.hidden&&(sensorLoaded||sensorLogPage.hidden))||(sensorLoaded&&!sensorMonitoring()))return;
  const first=!sensorLoaded;
  sensorPoll=fetchSensors();
  try{await sensorPoll;}
@@ -3232,6 +3358,59 @@ esp_err_t ReadDetectorWav(httpd_req_t* req) {
     heap_caps_free(bytes);
     return result;
 }
+
+esp_err_t ReadTrainingRecording(httpd_req_t* req) {
+    const auto r = micro_wake_word::GetRecordingStatus();
+    char body[256];
+    std::snprintf(body, sizeof(body),
+        "{\"samples\":%u,\"target_samples\":%u,\"recording\":%s,\"available\":%s,\"can_start\":%s,\"reason\":\"%s\"}",
+        static_cast<unsigned>(r.samples), static_cast<unsigned>(r.target_samples),
+        r.recording ? "true" : "false", r.available ? "true" : "false",
+        r.can_start ? "true" : "false", r.reason);
+    Reply(req, "200 OK", body);
+    return ESP_OK;
+}
+esp_err_t WriteTrainingRecording(httpd_req_t* req) {
+    if (!stackchan::web::HasJsonContentType(req)) {
+        Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}"); return ESP_OK;
+    }
+    char body[64]{};
+    if (req->content_len < 1 || req->content_len >= sizeof(body) ||
+        !stackchan::web::ReadBody(req, body, sizeof(body))) {
+        Reply(req, "400 Bad Request", "{\"error\":\"invalid size\"}"); return ESP_OK;
+    }
+    cJSON* root = cJSON_ParseWithLength(body, req->content_len);
+    const cJSON* value = root ? cJSON_GetObjectItemCaseSensitive(root, "seconds") : nullptr;
+    const int seconds = cJSON_IsNumber(value) ? value->valueint : -2;
+    const bool valid = cJSON_IsNumber(value) && value->valuedouble == seconds &&
+        (seconds == -1 || seconds == 0 || seconds == 5 || seconds == 10 || seconds == 30 || seconds == 60);
+    cJSON_Delete(root);
+    if (!valid) { Reply(req, "400 Bad Request", "{\"error\":\"invalid seconds\"}"); return ESP_OK; }
+    esp_err_t err = ESP_OK;
+    if (seconds == -1) err = micro_wake_word::DiscardRecording();
+    else if (!seconds) micro_wake_word::StopRecording();
+    else if (!wake_model::IsMicro(wake_model::GetStatus().active)) err = ESP_ERR_INVALID_STATE;
+    else err = micro_wake_word::StartRecording(static_cast<unsigned>(seconds));
+    if (err == ESP_ERR_NO_MEM) {
+        Reply(req, "503 Service Unavailable", "{\"error\":\"PSRAM insufficient; choose a shorter recording\"}"); return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        Reply(req, "409 Conflict", "{\"error\":\"recording unavailable or detector not waiting\"}"); return ESP_OK;
+    }
+    return ReadTrainingRecording(req);
+}
+esp_err_t ReadTrainingWav(httpd_req_t* req) {
+    size_t size = 0;
+    const auto* data = micro_wake_word::BeginRecordingDownload(size);
+    if (!data) { Reply(req, "409 Conflict", "{\"error\":\"no completed recording\"}"); return ESP_OK; }
+    httpd_resp_set_type(req, "audio/wav");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=stackchan-training.wav");
+    // Borrow immutable PSRAM; no mutex held while transmitting.
+    const esp_err_t result = httpd_resp_send(req, reinterpret_cast<const char*>(data), size);
+    micro_wake_word::EndRecordingDownload(result == ESP_OK);
+    return result;
+}
 esp_err_t WriteWakeModel(httpd_req_t* req) {
     if (!stackchan::web::HasJsonContentType(req)) {
         Reply(req, "415 Unsupported Media Type", "{\"error\":\"JSON required\"}"); return ESP_OK;
@@ -3377,7 +3556,7 @@ bool WebConfigController::Start() {
     // Keep the HTTPD/lwIP kernel and DMA-only allocations on their default heaps.
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 #if CONFIG_WAKE_WORD_SWITCHING
-    config.max_uri_handlers = 27;
+    config.max_uri_handlers = 30;
 #else
     config.max_uri_handlers = 23;
 #endif
@@ -3409,6 +3588,7 @@ bool WebConfigController::Start() {
 #if CONFIG_WAKE_WORD_SWITCHING
         {"wake_model", WriteWakeModel},
         {"wake_model_upload", UploadWakeModel},
+        {"wake_recording", WriteTrainingRecording},
 #endif
     };
     httpd_uri_t page{};
@@ -3468,6 +3648,12 @@ bool WebConfigController::Start() {
     wake_model_read.uri = "/api/stage1/wake-model"; wake_model_read.method = HTTP_GET; wake_model_read.handler = ReadWakeModel;
     httpd_uri_t detector_wav{};
     detector_wav.uri = "/api/stage1/wake-model/pcm.wav"; detector_wav.method = HTTP_GET; detector_wav.handler = ReadDetectorWav;
+    httpd_uri_t recording_read{};
+    recording_read.uri = "/api/stage1/wake-model/recording"; recording_read.method = HTTP_GET; recording_read.handler = ReadTrainingRecording;
+    httpd_uri_t recording_write{};
+    recording_write.uri = "/api/stage1/wake-model/recording"; recording_write.method = HTTP_POST; recording_write.handler = MonitorPost; recording_write.user_ctx = &posts[13];
+    httpd_uri_t recording_wav{};
+    recording_wav.uri = "/api/stage1/wake-model/recording.wav"; recording_wav.method = HTTP_GET; recording_wav.handler = ReadTrainingWav;
     httpd_uri_t wake_model_write{};
     wake_model_write.uri = "/api/stage1/wake-model"; wake_model_write.method = HTTP_POST; wake_model_write.handler = MonitorPost; wake_model_write.user_ctx = &posts[11];
     httpd_uri_t wake_model_upload{};
@@ -3498,7 +3684,10 @@ bool WebConfigController::Start() {
         httpd_register_uri_handler(server, &setup_write) != ESP_OK
 #if CONFIG_WAKE_WORD_SWITCHING
         || httpd_register_uri_handler(server, &wake_model_read) != ESP_OK
-        || httpd_register_uri_handler(server, &detector_wav) != ESP_OK ||
+        || httpd_register_uri_handler(server, &detector_wav) != ESP_OK
+        || httpd_register_uri_handler(server, &recording_read) != ESP_OK
+        || httpd_register_uri_handler(server, &recording_write) != ESP_OK
+        || httpd_register_uri_handler(server, &recording_wav) != ESP_OK ||
         httpd_register_uri_handler(server, &wake_model_write) != ESP_OK ||
         httpd_register_uri_handler(server, &wake_model_upload) != ESP_OK
 #endif

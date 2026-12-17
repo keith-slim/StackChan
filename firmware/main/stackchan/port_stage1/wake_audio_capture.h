@@ -46,6 +46,26 @@ private:
     size_t write_ = 0, used_ = 0;
 };
 
+// Fixed-length recording; unlike the recent-audio ring it never overwrites.
+class LinearAudioCapture {
+public:
+    void Attach(int16_t* data, size_t capacity) {
+        data_ = data; capacity_ = data ? capacity : 0; used_ = 0;
+    }
+    size_t Size() const { return used_; }
+    size_t Capacity() const { return capacity_; }
+    bool Full() const { return capacity_ && used_ == capacity_; }
+    void Append(const int16_t* src, size_t count) {
+        if (!data_ || !src || !count) return;
+        const size_t n = std::min(count, capacity_ - used_);
+        if (n) std::memcpy(data_ + used_, src, n * sizeof(int16_t));
+        used_ += n;
+    }
+private:
+    int16_t* data_ = nullptr;
+    size_t capacity_ = 0, used_ = 0;
+};
+
 // Explicit little-endian PCM RIFF header, independent of struct packing.
 inline void WriteWavHeader(uint8_t* header, size_t samples) {
     const uint32_t bytes = static_cast<uint32_t>(samples * sizeof(int16_t));
