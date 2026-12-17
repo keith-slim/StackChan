@@ -306,7 +306,7 @@ int main()
     // The sleep-talk prompt must use only a dream actually visible at the
     // moment of admission, not the motif that was visible earlier.
     using namespace avatar_dream;
-    static_assert(COUNT == 10, "S3 includes the car dream");
+    static_assert(COUNT == 11, "music dream included");
     Begin();
     Observe(static_cast<unsigned>(Motif::Car));
     assert(Visible() == Motif::Car);

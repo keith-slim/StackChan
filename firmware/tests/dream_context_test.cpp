@@ -3,7 +3,8 @@
 #include <cstring>
 using namespace avatar_dream;
 int main() {
-    static_assert(COUNT==10 && static_cast<unsigned>(Motif::Computer)==5);
+    static_assert(COUNT==11 && static_cast<unsigned>(Motif::Computer)==5);
+    assert(std::strcmp(Name(Motif::Music),"音楽")==0);
     assert(std::strcmp(Name(Motif::Computer),"パソコン")==0);
     for(unsigned i=0;i<COUNT;++i) assert(Name(static_cast<Motif>(i)));
     Begin(); Observe(static_cast<unsigned>(Motif::Computer));

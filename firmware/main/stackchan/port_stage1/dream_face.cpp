@@ -102,7 +102,7 @@ void AvatarDreamFace::Render(uint32_t elapsed_ms)
         return;
     }
     if(!Reached(elapsed_ms,next_dream_ms_))return;
-    const unsigned next=esp_random()%MOTIF_COUNT; // S3と同じ10種類の夢から選ぶ。
+    const unsigned next=esp_random()%MOTIF_COUNT; // 全モチーフから選ぶ。
     dream_visible_=true;hide_dream_ms_=elapsed_ms+DREAM_DISPLAY_MS;next_dream_ms_=elapsed_ms+RandomDreamInterval();
     lv_obj_set_hidden(root_,false);
     avatar_dream::Observe(next); // 睡眠中に実際に表示した絵柄だけを寝言へ渡す。
@@ -323,6 +323,16 @@ void AvatarDreamFace::DrawIllustration(lv_event_t *event)
         triangle(16,19,20,19,18,21,0xe38b9b);
         stroke({{1,18},{8,19}},0xbda28f);stroke({{1,22},{8,21}},0xbda28f);
         stroke({{28,19},{35,18}},0xbda28f);stroke({{28,21},{35,22}},0xbda28f);
+    }else if(self->motif_index_==static_cast<unsigned>(avatar_dream::Motif::Music)){
+        // 連桁の八分音符：既存の透過fill_描画のみを使い、新規LVGL部品を増やさない。
+        rounded(4,20,14,28,4,0x7c5cd6,0xffffff);
+        rounded(22,16,32,24,4,0x7c5cd6,0xffffff);
+        stroke({{13,23},{13,4}},0x7c5cd6);
+        stroke({{31,19},{31,2}},0x7c5cd6);
+        triangle(12,2,32,0,32,6,0x9a7fe0);
+        triangle(12,2,32,6,12,8,0x9a7fe0);
+        rounded(7,22,10,24,1,0xd9ceff);
+        rounded(25,18,28,20,1,0xd9ceff);
     }else{
         // S3's car motif reuses the existing fill and LVGL drawing layer.
         rounded(9,6,27,17,5,0x5da9e9,0x2e6f9e);

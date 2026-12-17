@@ -5,8 +5,8 @@
 
 // 描画済みの夢だけを小さな値で共有する。ワーカーからLVGLの部品を参照しない。
 namespace avatar_dream {
-enum class Motif : uint8_t { Heart, Star, Meat, Coffee, Pudding, Computer, Fries, Dog, Cat, Car, None=255 };
-inline constexpr unsigned COUNT=10;
+enum class Motif : uint8_t { Heart, Star, Meat, Coffee, Pudding, Computer, Fries, Dog, Cat, Car, Music, None=255 };
+inline constexpr unsigned COUNT=11;
 namespace detail {
 inline constexpr unsigned ACTIVE=0x100, VISIBLE=0x200, TALK_LOCK=0x400, SUPPRESSED=0x800;
 inline std::atomic<unsigned> state{static_cast<unsigned>(Motif::None)};
@@ -85,7 +85,7 @@ inline Motif End()
 }
 inline const char *Name(Motif motif)
 {
-    static constexpr const char *names[]={"ハート","星","骨付き肉","コーヒー","プリン","パソコン","フライドポテト","犬","猫","車"};
+    static constexpr const char *names[]={"ハート","星","骨付き肉","コーヒー","プリン","パソコン","フライドポテト","犬","猫","車","音楽"};
     const auto index=static_cast<unsigned>(motif);return index<COUNT?names[index]:nullptr;
 }
 }
