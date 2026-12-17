@@ -2080,6 +2080,7 @@ void Update(StackChan& sc) {
             pending_voice_test = false;
         } else if (state.phase == Phase::Awake && old_phase == Phase::Awake &&
                    standby && !accepted_wake && !IsWakeSequenceActive() &&
+                   !IsAutonomousSceneActive() && !IsConversationFaceActive() &&
                    !voice::IsBusy()) {
             if (const auto* config = voice::Current()) {
                 if (voice::Request(*config,
