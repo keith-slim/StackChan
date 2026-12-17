@@ -49,6 +49,7 @@ bool CanRunRgbTest(); // existing Web test admission and resume policy; under LV
 bool IsIdleServoMotionBlocked(); // Under LVGL lock: active scenes + first 3s of each skit.
 bool RequestCue(const char* id); // Validated named action; future Live integration.
 bool RequestSleep(); // Queue manual sleep until active speech/conversation drains.
+bool RequestVoiceTest(const char* kind, const char* text); // Caller holds LVGL lock; wakes first during sleep.
 // Queue a bounded relative neck correction from Xavier perception. The actual
 // servo write is serialized by Update() under the existing LVGL/motion lock.
 void RequestWakeSearchPitch(); // Queue absolute 10-degree pitch once per wake.

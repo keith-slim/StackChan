@@ -3060,8 +3060,7 @@ esp_err_t TriggerVoiceTest(httpd_req_t* req) {
     bool accepted = false;
     if (valid) {
         LvglLockGuard lock;
-        const auto* config = voice::Current();
-        if (config) accepted = voice::Request(*config, kind, content, true);
+        accepted = RequestVoiceTest(kind, content);
     }
     cJSON_Delete(root);
     heap_caps_free(body);

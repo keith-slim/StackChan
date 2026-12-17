@@ -86,6 +86,12 @@ std::atomic<bool> sleep_wake_eligible{false};
 std::atomic<bool> wake_reply_prepare_allowed{false};
 std::atomic<bool> wake_reply_play_allowed{false};
 std::atomic<bool> wake_sequence_active{false};
+// Manual Web voice test requested during sleep: wake first, then speak with
+// the awake face instead of speaking over the sleep face and waking after.
+bool pending_voice_test = false;
+bool pending_voice_test_monologue = false;
+char pending_voice_test_text[513] = {};
+uint32_t pending_voice_test_since = 0;
 // Visual release can precede physical/child cleanup. Keep automatic admission
 // blocked until the exact WakeUp lifecycle is terminal.
 std::atomic<bool> wake_cleanup_active{false};
@@ -1249,6 +1255,7 @@ void Stop() {
     wake_intents.store(0); sleep_wake_eligible.store(false);
     wake_sequence_active.store(false);
     wake_cleanup_active.store(false);
+    pending_voice_test = false;
 }
 // Caller holds the same LVGL lock used by Update(), so scene state is serialized.
 Config GetConfig() { return r.schedule.GetConfig(); }
@@ -1293,6 +1300,29 @@ bool RequestWakeWord() {
     }
     if (!sleep_wake_eligible.load()) return false;
     wake_intents.fetch_or(2);
+    return true;
+}
+bool RequestVoiceTest(const char* kind, const char* text) {
+    if (!kind || !text || pending_voice_test) return false;
+    const bool monologue = std::strcmp(kind, "monologue") == 0;
+    if (!monologue && std::strcmp(kind, "test") != 0) return false;
+    const size_t len = std::strlen(text);
+    if (len < 1 || len >= sizeof(pending_voice_test_text)) return false;
+    const auto* config = voice::Current();
+    if (!config) return false;
+    if (!IsSleepSceneActive()) return voice::Request(*config, kind, text, true);
+    // Sleep preparation (drowsy/message) cannot take a wake intent yet;
+    // report busy instead of speaking over the sleep face.
+    if (!sleep_wake_eligible.load()) return false;
+    std::memcpy(pending_voice_test_text, text, len + 1);
+    pending_voice_test_monologue = monologue;
+    pending_voice_test_since = GetHAL().millis();
+    pending_voice_test = true;
+    if (!RequestWakeWord()) {
+        pending_voice_test = false;
+        return false;
+    }
+    ESP_LOGI(LOG_TAG, "[SPEECH] kind=%s phase=queued_after_wake", kind);
     return true;
 }
 extern "C" bool stackchan_wake_reply_prepare_allowed() {
@@ -2044,6 +2074,21 @@ void Update(StackChan& sc) {
             ESP_LOGW(LOG_TAG, "sleep prepare: settle timeout; no further home command");
     }
     VoiceTick(old_phase, state, now, scene_lease.token);
+    if (pending_voice_test) {
+        if (now - pending_voice_test_since > 20000) {
+            ESP_LOGW(LOG_TAG, "[SPEECH] voice test dropped: wake did not settle");
+            pending_voice_test = false;
+        } else if (state.phase == Phase::Awake && old_phase == Phase::Awake &&
+                   standby && !accepted_wake && !IsWakeSequenceActive() &&
+                   !voice::IsBusy()) {
+            if (const auto* config = voice::Current()) {
+                if (voice::Request(*config,
+                        pending_voice_test_monologue ? "monologue" : "test",
+                        pending_voice_test_text, true))
+                    pending_voice_test = false;
+            }
+        }
+    }
     const bool monologue_eligible = ActivityPolicy::IndependentVoiceAllowed(
         CurrentResources(), valid, event, accepted_wake,
         state.phase == Phase::Awake && old_phase == Phase::Awake);
