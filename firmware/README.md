@@ -59,6 +59,24 @@ The dependency script refuses a dirty pinned checkout or a non-fast-forward
 update. Preserve local changes and inspect the history instead of forcing it.
 Documentation-only commits do not require rebuilding or updating dependencies.
 
+### Per-device Gemini Live model and voice
+
+In the CoreS3 settings Web UI, open **デバイス・AI** and find **Gemini Live
+デバイス別モデル・音声**. Enter the normal AI-Server management Web UI URL
+and its management Settings token (not the conversation/OTA URL or device
+connection token), then select **モデル・音声を取得**. You can choose a model
+from Google's Live catalog (or the server's fallback catalog), one of the
+14 female / 16 male voices with Japanese descriptions, or inherit either
+shared setting. **AI-Serverへ保存** writes only this device's model and voice
+overrides, effective on the next conversation session/reconnection.
+
+This requires the AI-Server `ja-localization` branch at
+[`2a92be1`](https://github.com/keith-slim/stackchan-ai-server/commit/2a92be156084a0e7fbaa510128c5bfb16355e9dc)
+or a compatible later revision, with a management Settings token configured.
+The browser calls the dedicated Bearer-authenticated endpoint directly; it
+retains only the management URL, not the token, in local storage. No API key or
+management token is sent to or persisted by the firmware. HTTPS is recommended.
+
 ### Speech and audio lifecycle
 
 Normal conversation, autonomous speech, wake greetings and sleep sounds use

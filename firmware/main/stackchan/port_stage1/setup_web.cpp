@@ -8,6 +8,7 @@
 #include "wake_net_threshold.h"
 #include "conversation_audio_settings.h"
 #include "application.h"
+#include "system_info.h"
 #include <atomic>
 #include <hal/hal.h>
 #include <hal/hal_toggles.h>
@@ -250,6 +251,9 @@ esp_err_t Read(httpd_req_t* request) {
     cJSON_AddStringToObject(root, "firmware_version", version.c_str());
     const std::string mac = hal.getFactoryMacString(":");
     cJSON_AddStringToObject(root, "mac", mac.c_str());
+    // Use the same identifier as the Xiaozhi WebSocket Device-Id header.
+    const std::string device_id = SystemInfo::GetMacAddress();
+    cJSON_AddStringToObject(root, "device_id", device_id.c_str());
     cJSON_AddNumberToObject(root, "battery", hal.getBatteryLevel());
     AddBool(root, "charging", hal.isBatteryCharging());
     AddBool(root, "sd_pending", stackchan_sd_nvs_backup_pending());
@@ -260,7 +264,7 @@ esp_err_t Read(httpd_req_t* request) {
         "brightness", "volume", "timezone", "idle_movement", "start_ai_on_boot",
         "server_base_url", "wake_threshold",
         "app_visibility_loaded",
-        "firmware_version", "mac", "battery", "charging", "sd_pending"
+        "firmware_version", "mac", "device_id", "battery", "charging", "sd_pending"
     };
     for (const char* key : required) {
         if (!cJSON_GetObjectItemCaseSensitive(root, key)) {

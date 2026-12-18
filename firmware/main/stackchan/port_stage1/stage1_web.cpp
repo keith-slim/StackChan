@@ -507,6 +507,19 @@ Webとの接続が切れた場合は新しいIPアドレスから開き直して
 <section id="aiSetup" class="card"><h2>AI設定</h2>
 <div id="setupAiFields"></div>
 <small>本体SETUPの「General」と共通の設定値です。保存後は次回の本体起動時に確実に適用されます。</small></section>
+<section class="card" id="geminiProfile"><h2>Gemini Live デバイス別モデル・音声</h2>
+<div class="setup-ro"><b>Device-Id</b><span id="profileDeviceId">取得中…</span></div>
+<small>この端末のAI-Serverプロファイルだけを変更します。Gemini APIキーはサーバー側の共通設定を使います。</small>
+<div class="setup-row"><label>AI-Server 管理画面URL<input id="profileUrl" type="url" maxlength="512" autocomplete="off" placeholder="https://ai-server.example/"></label></div>
+<small>通常の管理画面URLを指定してください（会話・OTA URLとは別です）。HTTPSを推奨します。URLだけをこのブラウザーに記憶します。</small>
+<div class="setup-row"><label>管理用Settings token<input id="profileToken" type="password" maxlength="512" autocomplete="off"></label><button id="profileLoad" type="button" disabled>モデル・音声を取得</button></div>
+<small>端末接続トークンとは別です。管理用トークンは本体・ブラウザーの永続ストレージに保存しません。</small>
+<div class="setup-row"><label>Gemini Live モデル<select id="profileModel" disabled><option value="">共通設定に従う</option></select></label></div>
+<div class="setup-row"><label>音声（女声・男声）<select id="profileVoice" disabled><option value="">共通設定に従う</option></select></label></div>
+<small id="profileVoiceDetail" aria-live="polite"></small><small id="profileCatalogStatus" role="status"></small>
+<div class="buttons"><button id="profileSave" type="button" disabled>AI-Serverへ保存</button></div>
+<p id="profileState" class="status" role="status">管理画面URLとSettings tokenを入力して読み込んでください。</p>
+</section>
 <section id="appsSetup" class="card"><h2>アプリの表示・非表示</h2>
 <div id="setupAppFields"></div>
 <small>ランチャーのアイコン表示だけを変更します。AI自動起動とは別設定です。SETUPは非表示になりません。</small></section>
@@ -1572,12 +1585,123 @@ function setupInfo(label,value){
  const text=document.createElement('span');text.textContent=value??'—';
  row.append(title,text);document.getElementById('setupInfoRows').append(row);
 }
+// The browser talks directly to the dedicated AI-Server endpoint. No management
+// token reaches the firmware, its NVS/SD backup, or the conversation transport.
+const geminiProfile=(()=>{
+ const el=id=>document.getElementById(id);
+ const deviceId=el('profileDeviceId'),url=el('profileUrl'),token=el('profileToken');
+ const load=el('profileLoad'),save=el('profileSave'),model=el('profileModel'),voice=el('profileVoice');
+ const state=el('profileState'),catalog=el('profileCatalogStatus'),detail=el('profileVoiceDetail');
+ const urlKey='stackchan-ai-server-settings-url';
+ let device='',loaded=null,busy=false,generation=0;
+ try{url.value=localStorage.getItem(urlKey)||'';}catch{}
+ function updateButtons(){
+  url.disabled=token.disabled=busy;
+  load.disabled=busy||!device||!url.value.trim()||!token.value.trim();
+  save.disabled=model.disabled=voice.disabled=busy||!loaded;
+ }
+ function addOption(parent,value,label){
+  const option=document.createElement('option');option.value=value;option.textContent=label;parent.append(option);
+ }
+ function resetChoices(){
+  catalog.textContent=detail.textContent='';model.replaceChildren();voice.replaceChildren();
+  addOption(model,'','共通設定に従う');addOption(voice,'','共通設定に従う');
+ }
+ function invalidate(){
+  ++generation;loaded=null;resetChoices();
+  state.textContent=device?'モデル・音声を取得してください。':'Device-Idを取得できません。';updateButtons();
+ }
+ function setDevice(id){
+  // Do not substitute the display MAC or accept a user-supplied device ID.
+  const valid=typeof id==='string'&&/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(id)?id:'';
+  deviceId.textContent=valid||'取得できません';
+  if(device!==valid){device=valid;invalidate();}else updateButtons();
+ }
+ function requestInfo(){
+  if(!device||!token.value.trim())throw Error('Device-IdとSettings tokenを確認してください。');
+  const base=new URL(url.value.trim());
+  if(!['http:','https:'].includes(base.protocol)||base.username||base.password||base.search||base.hash)
+   throw Error('管理画面URLにはHTTP/HTTPSのベースURLを入力してください。');
+  if(!base.pathname.endsWith('/'))base.pathname+='/';
+  const endpoint=new URL('api/device-gemini-profile',base);
+  endpoint.searchParams.set('device_id',device);
+  return{endpoint:endpoint.href,base:base.href,device,token:token.value.trim()};
+ }
+ async function request(info,method,body){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);
+  try{
+   const r=await fetch(info.endpoint,{method,credentials:'omit',redirect:'error',cache:'no-store',signal:controller.signal,
+    headers:{Authorization:'Bearer '+info.token,...(body?{'Content-Type':'application/json'}:{})},
+    ...(body?{body:JSON.stringify(body)}:{})});
+   if(!r.ok){
+    const reasons={401:'Settings tokenを確認してください。',403:'AI-Serverの管理用Settings tokenが設定されていません。',404:'管理画面URLとAI-Serverの更新状況を確認してください。',409:'保存済みプロファイルを確認してください。',429:'認証試行が多すぎます。しばらく待ってください。'};
+    throw Error(reasons[r.status]||('HTTP '+r.status));
+   }
+   return await r.json();
+  }finally{clearTimeout(timer);}
+ }
+ function restore(select,value){
+  if(value&&![...select.options].some(o=>o.value===value))addOption(select,value,value+'（設定済み・一覧外）');
+  select.value=value||'';
+ }
+ function describeVoice(){
+  const option=voice.selectedOptions[0];
+  detail.textContent=option?(option.value&&option.parentElement.tagName==='OPTGROUP'?option.parentElement.label+'｜':'')+option.textContent:'';
+ }
+ function render(result){
+  if(result.device_id!==device||!Array.isArray(result.voice_groups)||!Array.isArray(result.models)||!Array.isArray(result.fallback_models))
+   throw Error('AI-Serverのプロファイル応答が不正です。');
+  model.replaceChildren();voice.replaceChildren();
+  addOption(model,'','共通設定に従う（'+(result.default_model||'未設定')+'）');
+  addOption(voice,'','共通設定に従う（'+(result.default_voice||'未設定')+'）');
+  const official=!result.catalog_error&&result.models.length>0;
+  const ids=new Set((official?result.models.map(item=>item.id):result.fallback_models).filter(id=>typeof id==='string'&&id));
+  for(const id of ids)addOption(model,id,id);
+  for(const group of result.voice_groups){
+   const optgroup=document.createElement('optgroup');optgroup.label=group.label;
+   for(const [id,description] of group.voices)addOption(optgroup,id,id+' — '+description);
+   voice.append(optgroup);
+  }
+  restore(model,result.gemini_model);restore(voice,result.gemini_voice);describeVoice();
+  catalog.textContent=official?'Google公式一覧：'+ids.size+'種類（実際の会話動作は未確認）':'Google一覧を取得できないため固定一覧を表示しています。';
+  if(result.provider!=='gemini')catalog.textContent+=' 現在のProviderはGeminiではありません。Gemini使用時に反映されます。';
+ }
+ async function run(action){
+  if(busy)return false;
+  busy=true;const current=++generation;updateButtons();
+  try{return await action(current);}
+  catch(error){if(current===generation)state.textContent='操作失敗：'+error.message;return false;}
+  finally{busy=false;updateButtons();}
+ }
+ url.addEventListener('input',invalidate);token.addEventListener('input',invalidate);
+ voice.addEventListener('change',describeVoice);
+ load.addEventListener('click',()=>run(async current=>{
+  loaded=null;resetChoices();state.textContent='AI-Serverから取得中…';
+  const info=requestInfo(),result=await request(info,'GET');
+  if(current!==generation)return false;
+  render(result);loaded=info;
+  try{localStorage.setItem(urlKey,info.base);}catch{}
+  state.textContent='選択すると、この端末のプロファイルだけを変更できます。';return true;
+ }));
+ save.addEventListener('click',()=>run(async current=>{
+  if(!loaded)return false;
+  const info=loaded,selection={gemini_model:model.value,gemini_voice:voice.value};
+  state.textContent='AI-Serverへ保存中…';
+  const result=await request(info,'PUT',selection);
+  if(current!==generation)return false;
+  if(!result.ok)throw Error('保存結果を確認できませんでした。');
+  state.textContent='保存しました。新しい会話セッション・再接続後に反映されます。';return true;
+ }));
+ updateButtons();
+ return {setDevice};
+})();
 async function setupLoad(){
  setupStatus.textContent='本体SETUPの設定を読み込み中…';
  try{
   const response=await fetch('/api/stage1/setup',{cache:'no-store'});
   if(!response.ok)throw Error('HTTP '+response.status+': '+await response.text());
   const d=await response.json();
+  geminiProfile.setDevice(d.device_id);
   const device=document.getElementById('setupDeviceFields');device.replaceChildren();
   const audio=document.getElementById('setupAudioFields');audio.replaceChildren();
   const ai=document.getElementById('setupAiFields');ai.replaceChildren();
@@ -1611,7 +1735,7 @@ async function setupLoad(){
   setupInfo('バッテリー',d.battery+'%'+(d.charging?'（充電中）':''));
   setupStatus.textContent=d.sd_pending?'読み込み完了 / SDバックアップ同期待ち':'読み込み完了';
   return true;
- }catch(e){setupStatus.textContent='読込失敗: '+e.message;return false;}
+ }catch(e){geminiProfile.setDevice('');setupStatus.textContent='読込失敗: '+e.message;return false;}
 }
 document.getElementById('setupReload').addEventListener('click',setupLoad);
 const logPage=document.getElementById('logPage'),logEntries=document.getElementById('logEntries');
