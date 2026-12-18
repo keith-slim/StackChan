@@ -88,6 +88,11 @@ target_include_directories(random_led_test PRIVATE ../main)
 target_compile_features(random_led_test PRIVATE cxx_std_20)
 add_test(NAME random_led_test COMMAND $<TARGET_FILE:random_led_test>)
 
+add_executable(conversation_lighting_request_test conversation_lighting_request_test.cpp)
+target_include_directories(conversation_lighting_request_test PRIVATE ../main)
+target_compile_features(conversation_lighting_request_test PRIVATE cxx_std_17)
+add_test(NAME conversation_lighting_request_test COMMAND $<TARGET_FILE:conversation_lighting_request_test>)
+
 # The lifecycle test shares the pinned firmware dependency's real header.
 # Standalone host-only checkouts may not have fetched that dependency yet.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xiaozhi-esp32/main/speech_event_lifecycle.h")

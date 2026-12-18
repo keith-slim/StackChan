@@ -87,9 +87,9 @@ public:
         if (index >= kCount) return;
         std::lock_guard<std::mutex> lock(mutex_);
         base_[index] = rgb;
-        // A pending base fade must not erase a speech random effect. Explicit
-        // manual LED requests call CancelRandom before taking base ownership.
-        if (!conversation_random_) conversation_owned_ = false;
+        // A pending base fade must not erase either solid or random
+        // conversation lighting. Explicit manual commands release the
+        // conversation layer before changing the base colour.
     }
 
     void SetConversation(Rgb rgb) {

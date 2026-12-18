@@ -65,6 +65,7 @@ constexpr Rule kRules[] = {
     {"[GAZE] phase=", Group::Events, Category::Gaze},
     {"[GAZE] ", Group::Events, Category::Conversation},
     {"[IDLE_RECOVERY] ", Group::Events, Category::Conversation},
+    {"[LED] ", Group::Events, Category::Conversation},
     {"[NAP] phase=", Group::Events, Category::Sleep},
     {"[SLEEP_DIAG] ", Group::Events, Category::Sleep},
     {"[QUIET] ", Group::Events, Category::Sleep},

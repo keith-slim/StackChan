@@ -41,6 +41,18 @@ int main() {
     tick(110); assert(output==saved && refreshes==count);
     tick(130,false); assert(output[0]==solid);
     c.SetConversation(speech); flush(); assert(output[0]==speech);
+    // An already-running base fade may write all twelve pixels after the
+    // LISTENING state sets its green layer. It must remain visible until an
+    // explicit release, not vanish at the next fade update.
+    const Rgb listening{0,50,0};
+    c.SetConversation(listening); flush();
+    for(unsigned i=0;i<c.kCount;++i) c.SetBase(i,off);
+    flush(); for(auto p:output) assert(p==listening);
+    c.SetSleepBlackout(true); flush(); for(auto p:output) assert(p==off);
+    c.SetSleepBlackout(false); flush(); for(auto p:output) assert(p==listening);
+    c.ReleaseConversation(); flush(); for(auto p:output) assert(p==off);
+    for(unsigned i=0;i<c.kCount;++i) c.SetBase(i,solid);
+    c.SetConversation(speech); flush(); assert(output[0]==speech);
     c.SetConversationRandom(); tick(160,false); tick(260,false); assert(output[0]!=speech);
     c.SetBase(0,solid); flush(); assert(output[0]!=solid);
     c.ReleaseConversation(); tick(300,false); assert(output[0]==solid);

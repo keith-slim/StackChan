@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string_view>
 #include <stackchan/stackchan.h>
+#include <stackchan/controllers/lighting/lighting_controller.h>
 #include <hal/hal.h>
 
 // Single palette and LED operation for the local SETUP and Web tests.
@@ -28,6 +29,9 @@ inline const Color* Find(std::string_view name)
 inline void Apply(const Color& color)
 {
     GetHAL().cancelRandomRgb();
+    // Explicit SETUP/Web colour commands still override the conversation
+    // layer, including a deferred request. Base animation writes do not.
+    stackchan::stage1::ReleaseConversationLighting();
     GetStackChan().leftNeonLight().setColor(color.r, color.g, color.b);
     GetStackChan().rightNeonLight().setColor(color.r, color.g, color.b);
 }
