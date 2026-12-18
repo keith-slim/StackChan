@@ -15,6 +15,10 @@ description below is retained for reference.
 - Self-hosted Gemini Live voice interaction, autonomous utterances, quiet mode,
   sleep/wake greetings, sleep talk and dream remarks.
 - Managed speech, face, subtitle and motion lifecycles; event-oriented diagnostics.
+- Per-device Gemini Live model and voice selection from the CoreS3 settings Web UI,
+  using the AI-Server management token rather than the device connection token.
+- Conversation LED acquisition retries when lighting is busy; fixed listening
+  colours survive background fades, with LED lifecycle events available for diagnosis.
 - Dream remarks are generated from the most recent eligible dream and actual
   successfully played sleep-talk transcript, not fixed phrases. Natural timer
   wake and the existing 30% conditional selection are retained.

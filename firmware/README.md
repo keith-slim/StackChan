@@ -19,7 +19,8 @@ idf.py build
 
 ### Host-side tests
 
-The motion coordinate helpers can be tested without ESP-IDF hardware:
+The host-side regression suite, including motion and conversation LED helpers,
+can be tested without ESP-IDF hardware:
 
 ```bash
 cmake -S tests -B build-host-tests
@@ -67,15 +68,21 @@ and its management Settings token (not the conversation/OTA URL or device
 connection token), then select **モデル・音声を取得**. You can choose a model
 from Google's Live catalog (or the server's fallback catalog), one of the
 14 female / 16 male voices with Japanese descriptions, or inherit either
-shared setting. **AI-Serverへ保存** writes only this device's model and voice
-overrides, effective on the next conversation session/reconnection.
+shared setting (**共通設定に従う**). **AI-Serverへ保存** writes only this device's
+`gemini_model` and `gemini_voice` overrides, preserving its VAD, prompt and other
+profile settings. Changes take effect on the next conversation session or
+reconnection when the provider is Gemini. Device-Id is read from this CoreS3;
+the browser retains a previously configured model even if it is not in the
+catalog. The fallback list is not a guarantee of Google model availability.
 
 This requires the AI-Server `ja-localization` branch at
 [`2a92be1`](https://github.com/keith-slim/stackchan-ai-server/commit/2a92be156084a0e7fbaa510128c5bfb16355e9dc)
 or a compatible later revision, with a management Settings token configured.
 The browser calls the dedicated Bearer-authenticated endpoint directly; it
 retains only the management URL, not the token, in local storage. No API key or
-management token is sent to or persisted by the firmware. HTTPS is recommended.
+management token is sent to or persisted by the firmware. HTTPS is recommended
+for the management URL; the browser must be able to reach that URL directly.
+A missing or rejected management token cannot be replaced by a device token.
 
 ### Speech and audio lifecycle
 
@@ -93,6 +100,31 @@ WebSocket opening for StackChan. Connection workers prefer PSRAM stacks; a
 synchronous fallback remains if worker allocation fails. The TCP connect and
 physical close operations are not guaranteed to be instantly cancelable.
 The main audio queue capacities and Opus frame duration are unchanged.
+
+### Conversation LED arbitration
+
+- When the conversation cannot acquire the lighting resource, it keeps only
+  the newest solid or random LED request and retries through the existing
+  periodic update (at least 100 ms between attempts, subject to update cadence).
+  No extra timer or task is introduced. A Web random test is suspended while
+  the conversation request is pending.
+- Base-colour animations and fades no longer remove the conversation layer:
+  the fixed green listening indication remains until it is explicitly released
+  or replaced. Explicit manual/SETUP/Web colour changes cancel the layer and
+  pending requests; the existing sleep blackout remains the highest layer.
+- Ending the conversation releases the layer and discards pending requests.
+  Shutdown also cancels any pending retry, so an old colour cannot reappear
+  after it is no longer needed.
+
+The event log includes `[LED] phase=deferred` (lighting resource busy),
+`phase=applied`, `phase=recovered`, `phase=release` and `phase=cancel` (shutdown).
+Successful application/recovery records the requested colour/mode and elapsed
+milliseconds. These events describe the controller, not a physical LED sensor.
+
+Host regression tests `conversation_lighting_request_test` and `random_led_test`
+passed for the retry, replacement/cancellation, fade and sleep-blackout cases.
+The corresponding ESP-IDF build and physical LED behaviour must still be verified.
+The LED fix is firmware-only; it does not require an AI-Server update.
 
 ### Dream remarks (Gemini Live)
 
@@ -133,8 +165,8 @@ locally displayed fixed remark.
 
 ### Diagnostics and regression checks
 
-Inspect grouped speech events and `[SPEECH]`, `[SUBTITLE]`, `[WS_CONNECT]`
-and audio/memory diagnostics for connection, playback and cleanup. A successful
+Inspect grouped speech events and `[SPEECH]`, `[SUBTITLE]`, `[WS_CONNECT]`,
+`[LED]` and audio/memory diagnostics for connection, playback and cleanup. A successful
 request or server stream completion alone does not prove physical playback.
 Check the exact event's terminal playback result.
 
