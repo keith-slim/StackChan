@@ -60,6 +60,23 @@ The dependency script refuses a dirty pinned checkout or a non-fast-forward
 update. Preserve local changes and inspect the history instead of forcing it.
 Documentation-only commits do not require rebuilding or updating dependencies.
 
+### microWakeWord standby: microphone preprocessing
+
+microWakeWord-only standby disables AFE echo cancellation (AEC), avoiding
+aggressive AEC residual processing on the detector PCM. WakeNet, fallback
+to WakeNet, and active conversation processing (including overlapping wake
+and voice processing) retain their previous AEC policy. Switching detectors
+restores the corresponding policy without changing the stored conversation
+AEC setting. The detector still receives the AFE's mono PCM, not raw I2S
+microphone samples. No trainer, model, gain, or wake threshold changes are
+required. During standalone speaker playback the detector can hear the
+speaker more clearly; susceptibility to self-trigger and the reported
+high-frequency artifact require device verification.
+
+The voice dependency policy test covers all 16 combinations of wake,
+microWakeWord, voice processing and device AEC settings. ESP-IDF build and
+physical-device audio verification are still required.
+
 ### Per-device Gemini Live model and voice
 
 In the CoreS3 settings Web UI, open **デバイス・AI** and find **Gemini Live
