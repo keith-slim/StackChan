@@ -60,22 +60,29 @@ The dependency script refuses a dirty pinned checkout or a non-fast-forward
 update. Preserve local changes and inspect the history instead of forcing it.
 Documentation-only commits do not require rebuilding or updating dependencies.
 
-### microWakeWord standby: microphone preprocessing
+### Wake-word audio path and reply handoff
 
-microWakeWord-only standby disables AFE echo cancellation (AEC), avoiding
-aggressive AEC residual processing on the detector PCM. WakeNet, fallback
-to WakeNet, and active conversation processing (including overlapping wake
-and voice processing) retain their previous AEC policy. Switching detectors
-restores the corresponding policy without changing the stored conversation
-AEC setting. The detector still receives the AFE's mono PCM, not raw I2S
-microphone samples. No trainer, model, gain, or wake threshold changes are
-required. During standalone speaker playback the detector can hear the
-speaker more clearly; susceptibility to self-trigger and the reported
-high-frequency artifact require device verification.
+microWakeWord-only **idle** standby with no queued or in-flight playback
+disables AFE echo cancellation (AEC). Standalone speech, notification playback,
+WakeNet (including fallback), and active conversation processing retain their
+previous AEC policy. The policy is re-evaluated when the playback/idle state
+changes even if the wake detector stays enabled. The detector receives the AFE's
+mono PCM, not raw I2S microphone samples. The stored conversation AEC setting,
+wake model, gain, threshold and trainer are unchanged.
 
-The voice dependency policy test covers all 16 combinations of wake,
-microWakeWord, voice processing and device AEC settings. ESP-IDF build and
-physical-device audio verification are still required.
+A locally accepted wake reply is handed off to the existing conversation
+action only after all of that reply's PCM has been submitted to the codec
+under the same playback generation. A decoder reset, discarded queue or partial
+reply is not successful playback: the existing failure cleanup returns to
+standby. The existing no-reply setting and fallback when a reply cannot be
+started are unchanged. The event log records the reason for this fallback
+(`kind=wake_reply phase=fallback`) separately from successful playback
+and handoff.
+
+Host regression tests cover the 32 AEC policy combinations and local reply
+completion, cancellation, partial output and generation mismatches.
+ESP-IDF build, physical speaker playback, detector noise and real-world
+false-trigger behavior still require device verification.
 
 ### Per-device Gemini Live model and voice
 
